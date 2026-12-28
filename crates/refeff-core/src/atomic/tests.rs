@@ -477,6 +477,10 @@ fn sample_soldir_setup_fixture() -> SoldirSetupFixture {
 }
 
 fn sample_intdir_fixture() -> IntdirFixture {
+    // A one-ulp difference in the synthetic source can change which root
+    // SOLDIR finds. Use the same rounded trig inputs on native and WASI.
+    use pxfm::{f_cos, f_sin};
+
     let speed_of_light = 137.0373;
     let step = 0.05;
     let nuclear_charge = 8.0;
@@ -495,11 +499,11 @@ fn sample_intdir_fixture() -> IntdirFixture {
         }),
         large_source: Array1::from_shape_fn(251, |row| {
             let index = (row + 1) as Real;
-            0.001 * (0.17 * index).sin() + 0.0002 * (0.03 * index).cos()
+            0.001 * f_sin(0.17 * index) + 0.0002 * f_cos(0.03 * index)
         }),
         small_source: Array1::from_shape_fn(251, |row| {
             let index = (row + 1) as Real;
-            0.0007 * (0.11 * index).cos() - 0.0001 * (0.05 * index).sin()
+            0.0007 * f_cos(0.11 * index) - 0.0001 * f_sin(0.05 * index)
         }),
         large_coefficients: Array1::from_shape_fn(10, |row| {
             let index = (row + 1) as Real;

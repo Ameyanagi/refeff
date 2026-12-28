@@ -71,10 +71,10 @@ FEFF10's real-space LU uses `cgetrf` and `cgetrs` in `FMS/gglu.f90`. Both the CP
 
 * Apple M4, four performance and six efficiency cores, 32 GB RAM, macOS 27.0.1, Rust 1.95.0, release profile and eight Rust workers.
 * The baseline used disk and the current build used `--in-memory`. The harness rotated execution order, disabled fast cache hits with `REFEFF_CACHE=audit` and included process startup plus final publication. It checked the output after each run. Input copying and numerical comparisons were outside the timer.
-* The original FEFF10 serial executables at source revision `0a4fbd7` provided independent reference spectra. All 125 complete runs of the five stock cases passed the spectral comparison. Discarded 2 serial FEFF10 attempts after a known MKGTR `gg.bin` header read failure. Each attempt was restarted in a new directory.
+* The original FEFF10 serial executables at source revision `0a4fbd7` provided independent reference spectra. All 125 complete runs of the five stock cases passed the spectral comparison. In two GeCl₄ runs, serial FEFF10 stopped on an unreadable `gg.bin` header in MKGTR. The harness excluded both incomplete attempts and restarted each in a fresh directory.
 * All 4,027 GPU-enabled release tests passed. The WASI library and execution tests passed all 20 cases. The additional BN geometry checks above used archived FEFF10 output for each input and are excluded from the five-round timing table.
 
-The optional WASI core suite passed 1,429 of 1,431 tests. Two synthetic atomic Dirac tests also failed on `b34fc71` with the same values. One took 26 matching attempts where the native test expects 41. In the other, an unconverged energy differs from the expected value by 3.34 × 10⁻⁷. The base comparison disabled Criterion’s unsupported parallel statistics on WASI. The scientific assertions are unchanged.
+All 1,431 WASI core tests passed. Two synthetic Dirac tests previously failed on WASI, including on `b34fc71`. A one-unit change in the last place of a source value changed the matching trajectory. Replaying identical input arrays produced identical orbitals on macOS and WASI. The test fixture now uses the same sine and cosine implementation on both platforms. The solver, reference values and tolerances are unchanged.
 
 ## Reproduce the comparison
 
