@@ -1,14 +1,15 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ndarray::{Array1, Array2, Array4, Axis, Slice};
+use ndarray::{Array1, Array2, Array3, Array4, Axis, Slice};
 use num_complex::Complex64;
 use refeff_core::{
-    ComptonRhorrpDensityInput, FovrgDiracSolverInput, LdosRholChannelInput, LdosRholDensityInput,
-    LdosRholTableDriver, LdosRholTableDriverInput, RhorrpAtomicDensityInput,
-    RhorrpWavefunctionSetupInput, ldos_rhol_channel, ldos_rhol_density, ldos_rhol_table_driver,
-    rhorrp_atomic_density, rhorrp_photoelectron_kappa, rhorrp_prepare_wavefunction_grids,
-    rhorrp_wavefunction_setup, screen_radial_grid,
+    ComptonRhorrpDensityInput, FovrgDiracSolverInput, LdosRholChannelInput, LdosRholDensityGrid,
+    LdosRholDensityInput, LdosRholTableDriverInput, RhorrpAtomicDensityInput,
+    RhorrpWavefunctionSetupInput, ldos_rhol_channel, ldos_rhol_density, rhorrp_atomic_density,
+    rhorrp_density_reference_energy_hartree, rhorrp_photoelectron_kappa,
+    rhorrp_prepare_wavefunction_grids, rhorrp_wavefunction_setup, screen_radial_grid,
 };
 use refeff_io::{
     ConfigDatData, DensityGrid, DensityInput, FmsInput, GeomDat, GlobalInput, HubbardVnlmBinData,
@@ -39,7 +40,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF RHORRP run can be satisfied from caches or handoff files.
 pub(crate) fn has_supported_rhorrp_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("density.inp").is_file() {
+    if !work_dir.join("density.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -66,7 +67,7 @@ pub(crate) fn has_supported_rhorrp_output(work_dir: &Path) -> Result<bool> {
 /// available. Missing non-core grids are generated from the ported RHORRP
 /// same-point density path when FEFF's RHORRP handoff files are available.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
-    if !work_dir.join("density.inp").is_file() {
+    if !work_dir.join("density.inp").is_artifact() {
         return Ok(0);
     }
 
@@ -187,7 +188,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 
 fn read_input(work_dir: &Path) -> Result<DensityInput> {
     let input_path = work_dir.join("density.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     DensityInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -250,7 +251,7 @@ fn cached_output_states(outputs: &[CachedOutputPath]) -> Vec<CachedOutputState> 
 }
 
 fn cached_output_state(output: &CachedOutputPath) -> CachedOutputState {
-    if !output.path.is_file() {
+    if !output.path.is_artifact() {
         return CachedOutputState::Missing;
     }
     if cached_output_is_valid(output) {
@@ -306,7 +307,7 @@ fn density_outputs_are_available(
 }
 
 fn has_core_density_source(work_dir: &Path) -> bool {
-    work_dir.join("pot.bin").is_file() && work_dir.join("geom.dat").is_file()
+    work_dir.join("pot.bin").is_artifact() && work_dir.join("geom.dat").is_artifact()
 }
 
 fn can_use_core_density_source(work_dir: &Path) -> bool {
@@ -324,7 +325,7 @@ fn has_table_density_source(work_dir: &Path) -> bool {
         "gg_diag.bin",
     ]
     .iter()
-    .all(|name| work_dir.join(name).is_file())
+    .all(|name| work_dir.join(name).is_artifact())
 }
 
 fn can_use_table_density_source(work_dir: &Path) -> bool {
@@ -362,29 +363,13 @@ fn optional_table_density_source_for_cache_comparison(
 }
 
 fn cached_output_is_valid(output: &CachedOutputPath) -> bool {
-    if !output.path.is_file() {
+    if !output.path.is_artifact() {
         return false;
     }
     match output.kind {
         CachedOutputKind::Text => read_rhorrp_density_text(&output.path).is_ok(),
         CachedOutputKind::Binary => read_rhorrp_density_bin(&output.path).is_ok(),
     }
-}
-
-pub(crate) fn has_rhorrp_density_callback_source(work_dir: &Path) -> bool {
-    has_declared_rhorrp_density_callback_source(work_dir)
-        && read_rhorrp_density_callback_source(work_dir).is_ok()
-}
-
-pub(crate) fn validate_declared_rhorrp_density_callback_source(work_dir: &Path) -> Result<()> {
-    if has_declared_rhorrp_density_callback_source(work_dir) {
-        read_rhorrp_density_callback_source(work_dir)?;
-    }
-    Ok(())
-}
-
-fn has_declared_rhorrp_density_callback_source(work_dir: &Path) -> bool {
-    has_table_density_source(work_dir) && work_dir.join("gg_slice.bin").is_file()
 }
 
 #[derive(Debug)]
@@ -409,15 +394,16 @@ pub(crate) struct TableDensitySource {
 
 #[derive(Debug)]
 pub(crate) struct LdosWavefunctionSource {
-    pub(crate) phase: RhorrpPhaseBinHandoff,
     pub(crate) wavefunctions: RhorrpWavefunctionTablesHandoff,
     pub(crate) norman_radii_bohr: Vec<f64>,
 }
 
-pub(crate) struct LdosRholSourceTable {
-    pub(crate) potential_index: usize,
+pub(crate) struct LdosRholSource {
+    pub(crate) energies_hartree: Array1<Complex64>,
     pub(crate) chemical_potential_hartree: f64,
-    pub(crate) table: LdosRholTableDriver,
+    pub(crate) reference_hartree: Complex64,
+    pub(crate) phase_shifts: Array3<Complex64>,
+    pub(crate) densities: Vec<LdosRholDensityGrid>,
 }
 
 pub(crate) struct HubbardLdosRholSourceTable {
@@ -462,37 +448,10 @@ impl TableDensitySource {
     }
 }
 
-pub(crate) fn read_ldos_wavefunction_source_on_energy_grid(
-    work_dir: &Path,
-    energies_hartree: Array1<Complex64>,
-    angular_count: usize,
-) -> Result<LdosWavefunctionSource> {
-    read_ldos_wavefunction_source_with_energy_grid(
-        work_dir,
-        Some(energies_hartree),
-        None,
-        Some(angular_count),
-    )
-}
-
 pub(crate) fn read_ldos_wavefunction_source_on_energy_grid_for_spin(
     work_dir: &Path,
     energies_hartree: Array1<Complex64>,
     spin_selector: i32,
-) -> Result<LdosWavefunctionSource> {
-    read_ldos_wavefunction_source_with_energy_grid(
-        work_dir,
-        Some(energies_hartree),
-        Some(spin_selector),
-        None,
-    )
-}
-
-fn read_ldos_wavefunction_source_with_energy_grid(
-    work_dir: &Path,
-    energies_hartree: Option<Array1<Complex64>>,
-    spin_selector_override: Option<i32>,
-    angular_count_override: Option<usize>,
 ) -> Result<LdosWavefunctionSource> {
     let pot_path = work_dir.join("pot.bin");
     let pot = read_pot_bin(&pot_path)
@@ -500,35 +459,22 @@ fn read_ldos_wavefunction_source_with_energy_grid(
     let norman_radii_bohr = pot.norman_radii.to_vec();
     let config = read_config(work_dir)?;
     let controls = read_pot_controls(work_dir)?;
-    let mut phase = match spin_selector_override {
-        Some(spin_selector) => {
-            let phase_path = work_dir.join("phase.bin");
-            let phase = read_phase_bin(&phase_path)
-                .with_context(|| format!("failed to read {}", phase_path.display()))?;
-            rhorrp_phase_handoff_from_phase_bin(&phase, spin_selector).with_context(|| {
-                format!(
-                    "failed to build spin {spin_selector} RHORRP phase handoff from {}",
-                    phase_path.display()
-                )
-            })?
-        }
-        None => read_phase_handoff(work_dir)?,
-    };
-    if let Some(energies_hartree) = energies_hartree {
-        phase.energies_hartree = energies_hartree;
-        phase.real_axis_count = phase.energies_hartree.len();
-    }
+    let phase_path = work_dir.join("phase.bin");
+    let phase = read_phase_bin(&phase_path)
+        .with_context(|| format!("failed to read {}", phase_path.display()))?;
+    let mut phase =
+        rhorrp_phase_handoff_from_phase_bin(&phase, spin_selector).with_context(|| {
+            format!(
+                "failed to build spin {spin_selector} RHORRP phase handoff from {}",
+                phase_path.display()
+            )
+        })?;
+    phase.energies_hartree = energies_hartree;
+    phase.real_axis_count = phase.energies_hartree.len();
     let mut fms = read_fms_handoff(work_dir, pot.potential_count())?;
-    if let Some(angular_count) = angular_count_override {
-        fms.max_angular_momentum = angular_count
-            .checked_sub(1)
-            .context("LDOS angular channel count must be positive")?;
-        fms.angular_momentum_count = angular_count;
-    } else {
-        // Spin/Hubbard LDOS still uses the full l=0..3 work table.
-        fms.max_angular_momentum = fms.max_angular_momentum.max(3);
-        fms.angular_momentum_count = fms.angular_momentum_count.max(4);
-    }
+    // Spin/Hubbard LDOS uses the full l=0..3 work table.
+    fms.max_angular_momentum = fms.max_angular_momentum.max(3);
+    fms.angular_momentum_count = fms.angular_momentum_count.max(4);
     let wavefunctions =
         rhorrp_wavefunction_tables_from_handoffs(RhorrpWavefunctionTablesHandoffInput {
             pot: &pot,
@@ -541,18 +487,19 @@ fn read_ldos_wavefunction_source_with_energy_grid(
         .context("failed to build LDOS wavefunction tables from handoff files")?;
 
     Ok(LdosWavefunctionSource {
-        phase,
         wavefunctions,
         norman_radii_bohr,
     })
 }
 
-pub(crate) fn read_no_fms_ldos_rhol_source_tables(
+/// LDOSSUB uses RHOL for both the embedded density and the phase shifts
+/// passed to FMSDOS. Unlike RHORRP, RHOL leaves the irregular s wave intact.
+pub(crate) fn read_ldos_rhol_source(
     work_dir: &Path,
-    relative_energy_grid_hartree: Array1<Complex64>,
-    potential_indices: &[usize],
+    solver_energy_grid: Array1<Complex64>,
+    potential_count: usize,
     angular_count: usize,
-) -> Result<Vec<LdosRholSourceTable>> {
+) -> Result<LdosRholSource> {
     let pot_path = work_dir.join("pot.bin");
     let pot = read_pot_bin(&pot_path)
         .with_context(|| format!("failed to read {}", pot_path.display()))?;
@@ -570,7 +517,6 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
     ))
     .context("failed to prepare LDOS rhol source wavefunction grids")?;
 
-    let solver_energy_grid = relative_energy_grid_hartree;
     let source_potential_count = pot_handoff
         .potential_count()
         .min(config.potential_count())
@@ -578,13 +524,12 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
         .min(prepared.potential_count())
         .min(orbital_tables.bound_orbital_counts.len());
     let zero = Complex64::new(0.0, 0.0);
-    let mut tables = Vec::new();
-
-    for &potential_index in potential_indices {
-        if potential_index >= source_potential_count {
-            continue;
-        }
-
+    let potential_count = potential_count.min(source_potential_count);
+    let mut densities = Vec::with_capacity(potential_count);
+    let mut phase_shifts =
+        Array3::zeros((solver_energy_grid.len(), angular_count, potential_count));
+    let scattering_trace = Array2::zeros((angular_count, solver_energy_grid.len()));
+    for potential_index in 0..potential_count {
         let radial_match_index = prepared.reference_indices_1based[potential_index]
             .checked_sub(2)
             .context("LDOS rhol source reference index precedes FOVRG match row")?;
@@ -614,7 +559,8 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
             .bound_small_components
             .index_axis(Axis(2), potential_index);
 
-        let mut solvers = Vec::with_capacity(solver_energy_grid.len() * angular_count);
+        let mut solvers = Vec::with_capacity(angular_count);
+        let mut kinetic_energies = Vec::with_capacity(solver_energy_grid.len());
         let mut wave_numbers = Vec::with_capacity(solver_energy_grid.len());
         for energy_index in 0..solver_energy_grid.len() {
             let setup = rhorrp_wavefunction_setup(RhorrpWavefunctionSetupInput {
@@ -633,7 +579,13 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
                 )
             })?;
             wave_numbers.push(setup.wave_number);
+            kinetic_energies.push(setup.kinetic_energy_hartree);
 
+            // The last radial index depends on the Norman radius and grid,
+            // and the exchange cycle count depends only on the selector.
+            if energy_index != 0 {
+                continue;
+            }
             for angular in 0..angular_count {
                 solvers.push(FovrgDiracSolverInput {
                     exchange_cycle_count: setup.dirac_cycle_count,
@@ -663,8 +615,7 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
             }
         }
         let wave_numbers = Array1::from_vec(wave_numbers);
-        let scattering_trace = Array2::zeros((angular_count, solver_energy_grid.len()));
-        let table = ldos_rhol_table_driver(LdosRholTableDriverInput {
+        let table = LdosRholTableDriverInput {
             solvers: &solvers,
             energy_grid_hartree: solver_energy_grid.view(),
             wave_numbers: wave_numbers.view(),
@@ -673,19 +624,25 @@ pub(crate) fn read_no_fms_ldos_rhol_source_tables(
             norman_radius,
             angular_count,
             apply_scattering: false,
-        })
+        }
+        .solve_with_kinetic_energies(&kinetic_energies)
         .with_context(|| {
             format!("failed to solve LDOS rhol source table for potential {potential_index}")
         })?;
 
-        tables.push(LdosRholSourceTable {
-            potential_index,
-            chemical_potential_hartree: phase.chemical_potential_hartree,
-            table,
-        });
+        phase_shifts
+            .index_axis_mut(Axis(2), potential_index)
+            .assign(&table.phase_shifts.t());
+        densities.push(table.density_grid);
     }
 
-    Ok(tables)
+    Ok(LdosRholSource {
+        energies_hartree: solver_energy_grid,
+        chemical_potential_hartree: phase.chemical_potential_hartree,
+        reference_hartree: rhorrp_density_reference_energy_hartree(&prepared)?,
+        phase_shifts,
+        densities,
+    })
 }
 
 pub(crate) fn read_hubbard_ldos_rhol_source_tables(
@@ -919,7 +876,7 @@ fn read_core_density_source(work_dir: &Path) -> Result<CoreDensitySource> {
 
 fn read_geom_dat(work_dir: &Path) -> Result<GeomDat> {
     let geom_path = work_dir.join("geom.dat");
-    let geom_text = std::fs::read_to_string(&geom_path)
+    let geom_text = refeff_io::fs::read_to_string(&geom_path)
         .with_context(|| format!("failed to read {}", geom_path.display()))?;
     GeomDat::parse_str(&geom_path, &geom_text)
         .with_context(|| format!("failed to parse {}", geom_path.display()))
@@ -965,12 +922,16 @@ fn read_table_density_source(work_dir: &Path) -> Result<TableDensitySource> {
     })
 }
 
-pub(crate) fn read_rhorrp_density_callback_source(work_dir: &Path) -> Result<TableDensitySource> {
+/// A declared but unreadable callback must invalidate cached COMPTON results.
+pub(crate) fn density_callback_source(work_dir: &Path) -> Result<Option<TableDensitySource>> {
+    if !has_table_density_source(work_dir) || !work_dir.join("gg_slice.bin").is_artifact() {
+        return Ok(None);
+    }
     let source = read_table_density_source(work_dir)?;
     if source.central_scattering_matrices.is_none() {
         bail!("COMPTON RHORRP density callback requires gg_slice.bin");
     }
-    Ok(source)
+    Ok(Some(source))
 }
 
 fn read_config(work_dir: &Path) -> Result<ConfigDatData> {
@@ -980,7 +941,7 @@ fn read_config(work_dir: &Path) -> Result<ConfigDatData> {
 
 fn read_pot_controls(work_dir: &Path) -> Result<refeff_io::RhorrpPotInputControls> {
     let path = work_dir.join("pot.inp");
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = PotInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1003,7 +964,7 @@ fn read_phase_handoff(work_dir: &Path) -> Result<RhorrpPhaseBinHandoff> {
 
 fn read_fms_handoff(work_dir: &Path, potential_count: usize) -> Result<RhorrpFmsInputHandoff> {
     let path = work_dir.join("fms.inp");
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = FmsInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1013,10 +974,10 @@ fn read_fms_handoff(work_dir: &Path, potential_count: usize) -> Result<RhorrpFms
 
 fn read_spin_selector(work_dir: &Path) -> Result<i32> {
     let path = work_dir.join("global.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = GlobalInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1040,7 +1001,7 @@ fn read_central_scattering_matrices(
     angular_momentum_count: usize,
 ) -> Result<Option<Array4<Complex64>>> {
     let path = work_dir.join("gg_slice.bin");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
     let data = read_rhorrp_gg_slice_bin(&path)
@@ -1196,7 +1157,7 @@ fn cached_output_matches_generated(
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -1205,7 +1166,7 @@ fn write_optional_module_log(path: &Path) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path, input: &DensityInput) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     let data = generated_rhorrp_module_log(input)?;
@@ -1249,7 +1210,7 @@ fn density_grid_point_count(grid: &DensityGrid) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_rhorrp_density_callback_source, has_supported_rhorrp_output, run_in_dir};
+    use super::{density_callback_source, has_supported_rhorrp_output, run_in_dir};
     use anyhow::{Context, Result};
     use ndarray::{Array1, Array2, Array3, Array4, arr1, arr2};
     use num_complex::{Complex32, Complex64};
@@ -1592,7 +1553,7 @@ mod tests {
         write_table_density_callback_handoffs(temp.path())?;
         std::fs::write(temp.path().join("phase.bin"), "not phase.bin\n")?;
 
-        assert!(!has_rhorrp_density_callback_source(temp.path()));
+        assert!(density_callback_source(temp.path()).is_err());
         Ok(())
     }
 

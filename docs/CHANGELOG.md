@@ -5,6 +5,33 @@ project README under "Current Status". README.md now carries a condensed,
 generated per-module support table instead; this file preserves the detailed
 history verbatim for reference.
 
+## 0.5.0 — Faster fresh calculations and BN LDOS corrections (2026-12-28)
+
+The `refeff` library is 0.5.0. The CLI and component crates are 0.4.0.
+
+- Corrected the momentum selection and radial matching in BN LDOS and POT.
+  The worst LDOS column error on the standard BN example fell from 222 to
+  2.66 parts per million against FEFF10.
+- Added `--fms-backend auto|dense|gpu` and `Runner::with_fms_backend`.
+  Automatic selection uses symmetry and angular reductions when applicable.
+  Accelerated solves check each requested column against the original
+  equations and fall back to full CPU LU when necessary. The optional
+  `gpu` feature supports native Metal and Vulkan adapters.
+- Added `--in-memory` and `Runner::with_memory_staging` for fresh file
+  calculations. The engine can pass typed handoffs in memory and reuse a
+  runner’s worker pool. Changes to the solver or reciprocal inputs
+  invalidate managed SCF potentials.
+- Reduced repeated work in potential, scattering, reciprocal-space and
+  path calculations. Added a prepared API for ordinary EXAFS paths.
+  See the [fresh calculation report](FRESH_PERFORMANCE.md) for measurements,
+  tolerances and commands to reproduce them.
+- Made the synthetic Dirac source consistent between native and WASI
+  tests without changing the numerical assertions.
+
+When constructing `refeff_engine::execution::ExecutionOptions` directly,
+set the new `fms_backend` field or use `..Default::default()` to select
+`Auto`. The existing file-based CLI defaults remain available.
+
 ## 0.4.0 — WebAssembly and local browser execution (2026-09-13)
 
 The public `refeff` crate is 0.4.0; component crates and the CLI are 0.3.0.

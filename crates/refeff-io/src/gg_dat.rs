@@ -238,9 +238,7 @@ fn write_canonical_section_prefix(out: &mut String, section: &GgDatSection) -> R
 /// decodes the file lossily because the parser only relies on ASCII section
 /// markers and numeric rows.
 pub fn read_gg_dat(path: impl AsRef<Path>) -> Result<GgDatData> {
-    let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
-    parse_gg_dat_bytes(&bytes)
+    crate::handoffs::read_gg(path).map(std::sync::Arc::unwrap_or_clone)
 }
 
 /// Read FEFF `gg.bin` from a file.
@@ -254,7 +252,7 @@ pub fn read_gg_bin(path: impl AsRef<Path>) -> Result<GgDatData> {
 /// Write FEFF `gg.dat` text to a file.
 pub fn write_gg_dat(path: impl AsRef<Path>, data: &GgDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, gg_dat_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, gg_dat_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `gg.bin` text to a file.
@@ -621,9 +619,7 @@ fn is_header_line(line: &str) -> bool {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 

@@ -1,6 +1,6 @@
 use ndarray::ArrayView1;
 
-use crate::interpolation::polynomial_interpolate_complex;
+use crate::interpolation::InterpolationWindow;
 use crate::{Complex, Real};
 
 use super::constants::{
@@ -21,124 +21,134 @@ pub fn rhorrp_integrate_density(
     input: RhorrpDensityIntegrationInput<'_>,
 ) -> Result<Real, RhorrpError> {
     validate_density_integration_input(input)?;
-
-    let mut fermi = rhorrp_fermi_distribution(RhorrpFermiDistributionInput {
-        energy_hartree: input.energies_hartree[0],
-        chemical_potential_hartree: input.chemical_potential_hartree,
-        temperature_hartree: input.temperature_hartree,
-        chemical_potential_override_hartree: input.chemical_potential_override_hartree,
-    })?;
-    let mut integrated = input.energies_hartree[0] * input.energy_density[0] * fermi;
-    let mut previous_density = input.energy_density[0];
-    let mut previous_fermi = fermi;
-    let mut horizontal_start = None;
-
-    for energy_index in 1..input.real_axis_count {
-        let delta = input.energies_hartree[energy_index] - input.energies_hartree[energy_index - 1];
-        if delta.re > DENSITY_INTEGRATION_HORIZONTAL_EPSILON {
-            horizontal_start = Some(energy_index - 1);
-            break;
-        }
-
-        fermi = rhorrp_fermi_distribution(RhorrpFermiDistributionInput {
-            energy_hartree: input.energies_hartree[energy_index],
-            chemical_potential_hartree: input.chemical_potential_hartree,
-            temperature_hartree: input.temperature_hartree,
-            chemical_potential_override_hartree: input.chemical_potential_override_hartree,
-        })?;
-        let density = input.energy_density[energy_index];
-        integrated += (previous_density * previous_fermi + density * fermi) * 0.5 * delta;
-        previous_density = density;
-        previous_fermi = fermi;
-    }
-
-    let horizontal_start = horizontal_start.ok_or(RhorrpError::MissingDensityIntegrationCorner)?;
-    let horizontal_points = input.real_axis_count - horizontal_start;
-    let required = DENSITY_INTEGRATION_INTERPOLATION_ORDER + 1;
-    if horizontal_points < required {
-        return Err(RhorrpError::InsufficientDensityIntegrationPoints {
-            points: horizontal_points,
-            required,
-        });
-    }
-
-    for energy_index in (horizontal_start + 1)..input.real_axis_count {
-        let delta = (input.energies_hartree[energy_index]
-            - input.energies_hartree[energy_index - 1])
-            / DENSITY_INTEGRATION_SUBDIVISIONS as Real;
-        for subdivision in 1..=DENSITY_INTEGRATION_SUBDIVISIONS {
-            let energy = input.energies_hartree[energy_index - 1] + delta * subdivision as Real;
-            fermi = rhorrp_fermi_distribution(RhorrpFermiDistributionInput {
-                energy_hartree: energy,
-                chemical_potential_hartree: input.chemical_potential_hartree,
-                temperature_hartree: input.temperature_hartree,
-                chemical_potential_override_hartree: input.chemical_potential_override_hartree,
-            })?;
-            let density = interpolate_density_contour(
-                input.energies_hartree,
-                input.energy_density,
-                horizontal_start,
-                input.real_axis_count,
-                energy.re,
-            )?;
-            integrated += (previous_density * previous_fermi + density * fermi) * 0.5 * delta;
-            previous_density = density;
-            previous_fermi = fermi;
-        }
-    }
-
-    for energy_index in input.real_axis_count..input.energies_hartree.len() {
-        integrated += Complex::new(0.0, -2.0 * std::f64::consts::PI * input.temperature_hartree)
-            * input.energy_density[energy_index];
-    }
-
-    validate_scalar("integrated_density", 0, integrated.im)?;
-    Ok(integrated.im)
+    let contour = DensityContour::new(
+        input.energies_hartree,
+        input.real_axis_count,
+        input.chemical_potential_hartree,
+        input.temperature_hartree,
+        input.chemical_potential_override_hartree,
+    )?;
+    contour.integrate(input.energy_density)
 }
 
-fn interpolate_density_contour(
-    energies: ArrayView1<'_, Complex>,
-    density: ArrayView1<'_, Complex>,
-    horizontal_start: usize,
+/// The contour, interpolation coordinates and occupations are identical
+/// for all point pairs, even though their density values differ.
+pub(super) struct DensityContour {
+    first: Complex,
+    first_fermi: Complex,
+    vertical: Vec<(Complex, Complex)>,
+    horizontal: Vec<(Complex, Complex, InterpolationWindow<3>)>,
     real_axis_count: usize,
-    energy: Real,
-) -> Result<Complex, RhorrpError> {
-    let located = locate_density_contour_below(energies, horizontal_start, real_axis_count, energy);
-    let local_len = real_axis_count - horizontal_start;
-    let start_1based = (located.saturating_sub(DENSITY_INTEGRATION_INTERPOLATION_ORDER / 2))
-        .clamp(1, local_len - DENSITY_INTEGRATION_INTERPOLATION_ORDER);
-    let start = horizontal_start + start_1based - 1;
-    let interpolation_energies = [
-        energies[start].re,
-        energies[start + 1].re,
-        energies[start + 2].re,
-    ];
-    let values = [density[start], density[start + 1], density[start + 2]];
-    Ok(
-        polynomial_interpolate_complex(&interpolation_energies, &values, energy)
-            .map_err(|source| RhorrpError::DensityIntegrationInterpolation { source })?
-            .value,
-    )
+    pole: Complex,
 }
 
-fn locate_density_contour_below(
-    energies: ArrayView1<'_, Complex>,
-    start: usize,
-    end: usize,
-    energy: Real,
-) -> usize {
-    let mut lower = 0;
-    let mut upper = end - start + 1;
-
-    while upper - lower > 1 {
-        let middle = (upper + lower) / 2;
-        let middle_value = energies[start + middle - 1].re;
-        if energy < middle_value {
-            upper = middle;
-        } else {
-            lower = middle;
+impl DensityContour {
+    pub(super) fn new(
+        energies: ArrayView1<'_, Complex>,
+        real_axis_count: usize,
+        chemical_potential_hartree: Real,
+        temperature_hartree: Real,
+        chemical_potential_override_hartree: Option<Real>,
+    ) -> Result<Self, RhorrpError> {
+        let occupation = |energy_hartree| {
+            rhorrp_fermi_distribution(RhorrpFermiDistributionInput {
+                energy_hartree,
+                chemical_potential_hartree,
+                temperature_hartree,
+                chemical_potential_override_hartree,
+            })
+        };
+        let first = energies[0];
+        let first_fermi = occupation(first)?;
+        let mut vertical = Vec::new();
+        for i in 1..real_axis_count {
+            let delta = energies[i] - energies[i - 1];
+            if delta.re > DENSITY_INTEGRATION_HORIZONTAL_EPSILON {
+                break;
+            }
+            vertical.push((delta, occupation(energies[i])?));
         }
+
+        let corner = vertical.len();
+        if corner + 1 == real_axis_count {
+            return Err(RhorrpError::MissingDensityIntegrationCorner);
+        }
+        let points = real_axis_count - corner;
+        let required = DENSITY_INTEGRATION_INTERPOLATION_ORDER + 1;
+        if points < required {
+            return Err(RhorrpError::InsufficientDensityIntegrationPoints { points, required });
+        }
+        let axis: Vec<_> = (corner..real_axis_count).map(|i| energies[i].re).collect();
+        let mut horizontal = Vec::with_capacity((points - 1) * DENSITY_INTEGRATION_SUBDIVISIONS);
+        for i in corner + 1..real_axis_count {
+            let delta = (energies[i] - energies[i - 1]) / DENSITY_INTEGRATION_SUBDIVISIONS as Real;
+            for step in 1..=DENSITY_INTEGRATION_SUBDIVISIONS {
+                let energy = energies[i - 1] + delta * step as Real;
+                let fermi = occupation(energy)?;
+                let window = InterpolationWindow::new(&axis, energy.re)
+                    .map_err(|source| RhorrpError::DensityIntegrationInterpolation { source })?;
+                horizontal.push((delta, fermi, window));
+            }
+        }
+        Ok(Self {
+            first,
+            first_fermi,
+            vertical,
+            horizontal,
+            real_axis_count,
+            pole: Complex::new(0.0, -std::f64::consts::TAU * temperature_hartree),
+        })
     }
 
-    lower
+    /// Fold each trapezoid's half-width into the occupation at both
+    /// endpoints. COMPTON evaluates many independent densities on this
+    /// contour, so the horizontal interpolation can be projected once.
+    pub(super) fn weights(&self, energy_count: usize) -> Vec<Complex> {
+        let mut weights = vec![Complex::default(); self.real_axis_count];
+        weights[0] = self.first * self.first_fermi;
+        let mut previous = self.first_fermi;
+        for (i, &(delta, fermi)) in self.vertical.iter().enumerate() {
+            weights[i] += previous * 0.5 * delta;
+            weights[i + 1] += fermi * 0.5 * delta;
+            previous = fermi;
+        }
+
+        let corner = self.vertical.len();
+        weights[corner] += previous * 0.5 * self.horizontal[0].0;
+        let mut horizontal = self.horizontal.iter().peekable();
+        while let Some(&(delta, fermi, ref window)) = horizontal.next() {
+            let width = horizontal.peek().map_or(delta, |next| delta + next.0);
+            window.add_weights(&mut weights[corner..], fermi * 0.5 * width);
+        }
+        weights.resize(energy_count, self.pole);
+        weights
+    }
+
+    pub(super) fn integrate(&self, values: ArrayView1<'_, Complex>) -> Result<Real, RhorrpError> {
+        let owned;
+        let density = if let Some(slice) = values.as_slice() {
+            slice
+        } else {
+            owned = values.to_vec();
+            &owned
+        };
+        let mut sum = self.first * density[0] * self.first_fermi;
+        let mut previous = density[0] * self.first_fermi;
+        for (&(delta, fermi), &value) in self.vertical.iter().zip(&density[1..]) {
+            let current = value * fermi;
+            sum += (previous + current) * 0.5 * delta;
+            previous = current;
+        }
+        let axis = &density[self.vertical.len()..self.real_axis_count];
+        for (delta, fermi, window) in &self.horizontal {
+            let current = window.value(axis) * *fermi;
+            sum += (previous + current) * 0.5 * *delta;
+            previous = current;
+        }
+        for &value in &density[self.real_axis_count..] {
+            sum += self.pole * value;
+        }
+        validate_scalar("integrated_density", 0, sum.im)?;
+        Ok(sum.im)
+    }
 }

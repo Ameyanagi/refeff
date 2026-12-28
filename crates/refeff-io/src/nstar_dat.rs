@@ -158,13 +158,13 @@ pub fn parse_nstar_dat(text: &str) -> Result<NStarDatData> {
 /// Write FEFF `nstar.dat` text to a file.
 pub fn write_nstar_dat(path: impl AsRef<Path>, data: &NStarDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, nstar_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, nstar_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `nstar.dat` text from a file.
 pub fn read_nstar_dat(path: impl AsRef<Path>) -> Result<NStarDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_nstar_dat(&text)
 }
 

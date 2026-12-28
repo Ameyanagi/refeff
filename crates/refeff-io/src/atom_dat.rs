@@ -123,7 +123,7 @@ pub fn atom_dat_string(data: &AtomDatData) -> Result<String> {
 /// Write one FEFF-compatible `atomNN.dat` file.
 pub fn write_atom_dat(path: impl AsRef<std::path::Path>, data: &AtomDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, atom_dat_string(data)?)
+    crate::fs::write(path, atom_dat_string(data)?)
         .map_err(|source| crate::error::IoError::io(path, source))
 }
 

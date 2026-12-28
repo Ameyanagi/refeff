@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ndarray::{Array1, Array2, Array3, Axis};
+use rayon::prelude::*;
 use refeff_core::{
     FEFF_HARTREE_EV, RixsFinalSpectrum, RixsFinalSpectrumInput, RixsPoleNormalizationInput,
     RixsSatelliteSpectrumInput, rixs_final_spectrum, rixs_normalize_poles, rixs_satellite_spectrum,
@@ -306,24 +307,57 @@ pub fn rixs_dat_from_final_spectrum(
 pub fn rixs_map_string(data: &RixsMapData) -> Result<String> {
     validate_rixs_map(data)?;
 
-    let mut out = String::new();
+    let rows = data.point_count();
+    let row_bytes = 30 * (data.channel_count() + 2) + 1;
+    let mut block_ends = Vec::with_capacity(data.block_lengths.len().max(1));
+    let mut end = 0;
+    for &length in &data.block_lengths {
+        end += length;
+        block_ends.push(end);
+    }
+    if block_ends.is_empty() {
+        block_ends.push(rows);
+    }
+
+    let mut out = String::with_capacity(rows * row_bytes + 2 * block_ends.len());
     for line in &data.header_lines {
         writeln!(out, "{line}")?;
     }
 
-    let block_lengths = normalized_block_lengths(data.block_lengths.as_slice(), data.point_count());
-    let mut row_index = 0_usize;
-    for block_len in block_lengths {
-        for _ in 0..block_len {
-            write_fortran_zero_scaled_exp(&mut out, data.first_energy_ev[row_index], 30, 15)?;
-            write_fortran_zero_scaled_exp(&mut out, data.second_energy_ev[row_index], 30, 15)?;
-            for value in data.channels.index_axis(Axis(0), row_index) {
-                write_fortran_zero_scaled_exp(&mut out, *value, 30, 15)?;
+    // Use the same row formatter for both execution modes. A batch can
+    // split a block, so emit the separator at its absolute end row.
+    let write_rows = |out: &mut String, range: std::ops::Range<usize>| -> std::fmt::Result {
+        let mut block = block_ends.partition_point(|&end| end <= range.start);
+        for i in range {
+            write_fortran_zero_scaled_exp(out, data.first_energy_ev[i], 30, 15)?;
+            write_fortran_zero_scaled_exp(out, data.second_energy_ev[i], 30, 15)?;
+            for &value in data.channels.row(i) {
+                write_fortran_zero_scaled_exp(out, value, 30, 15)?;
             }
             out.push('\n');
-            row_index += 1;
+            if i + 1 == block_ends[block] {
+                out.push_str(" \n");
+                block += 1;
+            }
         }
-        writeln!(out, " ")?;
+        Ok(())
+    };
+    if rows < 4096 || rayon::current_num_threads() == 1 {
+        write_rows(&mut out, 0..rows)?;
+    } else {
+        let batches = (0..rows)
+            .into_par_iter()
+            .step_by(1024)
+            .map(|start| {
+                let end = (start + 1024).min(rows);
+                let mut batch = String::with_capacity((end - start) * row_bytes);
+                write_rows(&mut batch, start..end)?;
+                Ok::<_, std::fmt::Error>(batch)
+            })
+            .collect::<Vec<_>>();
+        for batch in batches {
+            out.push_str(&batch?);
+        }
     }
     Ok(out)
 }
@@ -359,10 +393,11 @@ pub fn parse_rixs_map(text: &str) -> Result<RixsMapData> {
     let mut second_energy_ev = Vec::new();
     let mut channels = Vec::new();
 
+    let mut tokens = Vec::new();
     for (index, raw) in text.lines().enumerate() {
         let line_number = index + 1;
-        let line = raw.trim_end();
-        let tokens = line.split_whitespace().collect::<Vec<_>>();
+        tokens.clear();
+        tokens.extend(raw.split_whitespace());
         if tokens.is_empty() {
             if current_block_len > 0 {
                 block_lengths.push(current_block_len);
@@ -371,7 +406,7 @@ pub fn parse_rixs_map(text: &str) -> Result<RixsMapData> {
             continue;
         }
 
-        if tokens.first().is_some_and(|token| is_numeric_token(token)) {
+        if let Ok(first) = crate::format::parse_fortran_f64(tokens[0]) {
             let width = tokens.len();
             if width < RIXS_MAP_MIN_ROW_WIDTH {
                 return Err(IoError::RixsDatRowWidth {
@@ -392,7 +427,7 @@ pub fn parse_rixs_map(text: &str) -> Result<RixsMapData> {
                 row_width = Some(width);
             }
 
-            first_energy_ev.push(parse_f64(line_number, "first energy", tokens[0])?);
+            first_energy_ev.push(first);
             second_energy_ev.push(parse_f64(line_number, "second energy", tokens[1])?);
             for token in &tokens[2..] {
                 channels.push(parse_f64(line_number, "channel", token)?);
@@ -430,13 +465,13 @@ pub fn parse_rixs_map(text: &str) -> Result<RixsMapData> {
 /// Write FEFF two-axis RIXS map text to a file.
 pub fn write_rixs_map(path: impl AsRef<Path>, data: &RixsMapData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rixs_map_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, rixs_map_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF two-axis RIXS map text from a file.
 pub fn read_rixs_map(path: impl AsRef<Path>) -> Result<RixsMapData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rixs_map(&text)
 }
 
@@ -524,13 +559,13 @@ pub fn parse_rixs_line(text: &str) -> Result<RixsLineData> {
 /// Write FEFF one-axis RIXS line spectrum text to a file.
 pub fn write_rixs_line(path: impl AsRef<Path>, data: &RixsLineData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rixs_line_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, rixs_line_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF one-axis RIXS line spectrum text from a file.
 pub fn read_rixs_line(path: impl AsRef<Path>) -> Result<RixsLineData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rixs_line(&text)
 }
 
@@ -802,23 +837,12 @@ fn validate_channel_values(channels: &Array2<f64>) -> Result<()> {
     Ok(())
 }
 
-fn normalized_block_lengths(block_lengths: &[usize], point_count: usize) -> Vec<usize> {
-    if block_lengths.is_empty() {
-        vec![point_count]
-    } else {
-        block_lengths.to_vec()
-    }
-}
-
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::RixsDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::RixsDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite_row(field: &'static str, value: f64, row: usize) -> Result<()> {
@@ -840,7 +864,7 @@ fn invalid_rixs_dat(field: &'static str, message: impl Into<String>) -> IoError 
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]
@@ -857,6 +881,35 @@ mod tests {
         assert_eq!(data.second_energy_ev[0], -15.0000004124133);
         assert_eq!(data.channels[[0, 0]], 1.05265355183925e-6);
         assert_eq!(data.channels[[3, 3]], 3.0e-3);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_map_matches_serial_across_block_and_batch_boundaries() -> Result<()> {
+        let rows = 4099;
+        let mut map = RixsMapData {
+            header_lines: vec!["# incident and transfer energies".to_owned()],
+            block_lengths: vec![1, 1023, 2049, 1026],
+            first_energy_ev: Array1::from_shape_fn(rows, |i| i as f64),
+            second_energy_ev: Array1::from_elem(rows, -0.0),
+            channels: Array2::from_shape_fn((rows, 2), |(i, j)| (i + j) as f64 / 8.0),
+        };
+        let single = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let many = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for expected_blocks in [map.block_lengths.clone(), vec![rows]] {
+            let serial = single.install(|| rixs_map_string(&map))?;
+            let parallel = many.install(|| rixs_map_string(&map))?;
+            assert_eq!(serial.as_bytes(), parallel.as_bytes());
+            assert_eq!(parse_rixs_map(&serial)?.block_lengths, expected_blocks);
+            map.block_lengths.clear();
+        }
         Ok(())
     }
 

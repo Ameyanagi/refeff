@@ -1033,6 +1033,28 @@ fn so2conv_broadened_self_energy_sample_matches_weighted_poles() -> Result<(), S
     Ok(())
 }
 
+fn check_grid_workers<T: Send + PartialEq + std::fmt::Debug>(
+    solve: impl Fn() -> Result<T, SfconvError> + Sync,
+) -> Result<T, SfconvError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        solve()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let run = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .expect("test pool")
+                .install(&solve)
+        };
+        let grid = run(1)?;
+        assert_eq!(grid, run(4)?);
+        Ok(grid)
+    }
+}
+
 #[test]
 fn so2conv_broadened_self_energy_grid_builds_momentum_inputs() -> Result<(), SfconvError> {
     let material = so2conv_self_energy_material();
@@ -1052,7 +1074,7 @@ fn so2conv_broadened_self_energy_grid_builds_momentum_inputs() -> Result<(), Sfc
         include_below_fermi: false,
     };
 
-    let grid = sfconv_so2conv_broadened_self_energy_grid(input)?;
+    let grid = check_grid_workers(|| sfconv_so2conv_broadened_self_energy_grid(input))?;
     assert_real_slice_close(&grid.kinetic_energy, &[0.831_25, 0.925], 1.0e-15);
     assert_real_slice_close(
         &grid.zero_order_momentum,
@@ -1106,14 +1128,15 @@ fn so2conv_specfunct_grid_builds_finite_spectral_rows() -> Result<(), SfconvErro
         material.fermi_momentum + 0.35
     ];
 
-    let grid = sfconv_so2conv_specfunct_grid(SfconvSo2convSpecfunctInput {
+    let input = SfconvSo2convSpecfunctInput {
         material,
         momentum_grid: momentum_grid.view(),
         pole_count: 1,
         pole_energy: pole_energy.view(),
         pole_weight: pole_weight.view(),
         pole_broadening: pole_broadening.view(),
-    })?;
+    };
+    let grid = check_grid_workers(|| sfconv_so2conv_specfunct_grid(input))?;
 
     assert_eq!(grid.spectral_info.dim(), (2, 8));
     assert_eq!(grid.weights.dim(), (2, 8));

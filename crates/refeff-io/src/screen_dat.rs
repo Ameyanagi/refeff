@@ -7,27 +7,29 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use ndarray::{
     Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayView3, ArrayView4, Axis, Slice,
 };
 use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
+use refeff_core::density::pot_rholie_assemble_radial_components;
+use refeff_core::fovrg::{FovrgError, FovrgLocalDirac, FovrgRadialSolution};
 use refeff_core::{
-    ComplexAmplitudePhase, ComplexVec, FovrgDiracSolution, FovrgDiracSolverInput,
-    LdosRholRadialAssemblyInput, PhaseError, PotRholieDensityInput, RhorrpExactRadialTail,
-    RhorrpExactRadialTailInput, RhorrpIrregularInitialConditionInput,
-    RhorrpIrregularSolutionTransformInput, RhorrpIrregularWronskianScaleInput,
-    RhorrpWavefunctionGridPreparation, ScreenClusterResponseSlicesInput, ScreenEnergyStateInput,
-    ScreenFovrgCubeAssembly, ScreenFovrgMatchedCubeAssembly, ScreenFovrgMatchedCubeAssemblyInput,
+    ComplexAmplitudePhase, ComplexVec, FovrgDiracSolverInput, LdosRholRadialAssemblyInput,
+    PhaseError, PotRholieDensityInput, RhorrpExactRadialTail, RhorrpExactRadialTailInput,
+    RhorrpIrregularInitialConditionInput, RhorrpIrregularSolutionTransformInput,
+    RhorrpIrregularWronskianScaleInput, RhorrpWavefunctionGridPreparation,
+    ScreenClusterResponseSlicesInput, ScreenEnergyStateInput, ScreenFovrgCubeAssembly,
+    ScreenFovrgMatchedCubeAssembly, ScreenFovrgMatchedCubeAssemblyInput,
     ScreenIntegratedResponseInput, ScreenRadialBounds, ScreenRadialBoundsInput,
     ScreenRadialCubeAssembly, ScreenSolvedCoreHoleResponseInput, XsphRegularPhaseInput, exjlnl,
     fovrg_dirac_solver, fovrg_dirac_solver_c3_potential, fovrg_dirac_solver_with_c3_potential,
-    ldos_rhol_assemble_radial_components, muffin_tin_phase_amplitude, pot_rholie_density,
-    rhorrp_c3_scale_for_angular_momentum, rhorrp_exact_radial_tail,
-    rhorrp_irregular_initial_condition, rhorrp_irregular_solution_transform,
-    rhorrp_irregular_wronskian_scale, rhorrp_photoelectron_kappa,
-    rhorrp_prepare_wavefunction_grids, screen_cluster_response_slices,
+    muffin_tin_phase_amplitude, pot_rholie_density, rhorrp_c3_scale_for_angular_momentum,
+    rhorrp_exact_radial_tail, rhorrp_irregular_initial_condition,
+    rhorrp_irregular_solution_transform, rhorrp_irregular_wronskian_scale,
+    rhorrp_photoelectron_kappa, rhorrp_prepare_wavefunction_grids, screen_cluster_response_slices,
     screen_coulomb_kernel_matrix, screen_energy_state, screen_fms_cluster_green_trace,
     screen_fovrg_matched_cube_assembly, screen_integrated_response,
     screen_lda_exchange_correlation_kernel, screen_radial_bounds, screen_radial_grid,
@@ -334,6 +336,27 @@ pub struct PotScfFovrgSourceGridPlan {
     potential_handoffs: Vec<ScreenPotentialKernelHandoff>,
     prepared: RhorrpWavefunctionGridPreparation,
     orbital_tables: RhorrpConfigOrbitalTables,
+    adaptive_channels: PotScfAdaptiveChannels,
+}
+
+// One slot per potential, populated by the SCMT prefix. These tables are
+// derived from immutable plan inputs, so warming a plan must not affect its
+// identity or expose the solver internals in its debug representation.
+#[derive(Clone)]
+struct PotScfAdaptiveChannels(Arc<[OnceLock<Vec<PotScfDiracChannel>>]>);
+
+impl PartialEq for PotScfAdaptiveChannels {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+    }
+}
+
+impl std::fmt::Debug for PotScfAdaptiveChannels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PotScfAdaptiveChannels")
+            .field(&self.0.len())
+            .finish()
+    }
 }
 
 /// Inputs for building POT SCF FOVRG rows from a reusable plan.
@@ -979,6 +1002,9 @@ pub fn pot_scf_fovrg_source_grid_plan(
         config: input.config.clone(),
         angular_count: input.angular_count,
         use_hankel_boundary: input.use_hankel_boundary,
+        adaptive_channels: PotScfAdaptiveChannels(
+            potential_handoffs.iter().map(|_| OnceLock::new()).collect(),
+        ),
         potential_handoffs,
         prepared: prepared.prepared,
         orbital_tables: prepared.orbital_tables,
@@ -1038,32 +1064,40 @@ pub fn pot_scf_fovrg_source_grid_handoff_from_plan(
     let mut rholie_active_counts = Array1::<usize>::zeros(potential_count);
     let mut muffin_tin_indices_1based = Array1::<usize>::zeros(potential_count);
     let mut norman_indices_1based = Array1::<usize>::zeros(potential_count);
-    let mut radial_handoffs = Vec::with_capacity(potential_count);
-
-    for potential in potential_handoffs {
-        let potential_index = potential.potential_index;
-        let per_potential = ScreenFovrgRadialHandoffInput {
-            potential,
-            pot: &input.plan.pot,
-            config: &input.plan.config,
-            energies_hartree: input.energies_hartree,
-            reference_energies_hartree: reference_placeholder.view(),
-            angular_count: input.plan.angular_count,
-            use_hankel_boundary: input.plan.use_hankel_boundary,
-        };
-        let radial = pot_scf_fovrg_radial_handoff_from_prepared(
-            per_potential,
-            &input.plan.prepared,
-            &input.plan.orbital_tables,
-        )
-        .map_err(|source| {
-            parse_error_value(
-                POT_SCF_FOVRG_SOURCE_GRID_PATH,
-                potential_index + 1,
-                format!("FOVRG radial solve failed: {source}"),
+    // An adaptive contour often requests just one energy. Schedule independent
+    // potentials together so their few angular channels can share the pool.
+    let solved = potential_handoffs
+        .par_iter()
+        .map(|potential| {
+            let per_potential = ScreenFovrgRadialHandoffInput {
+                potential,
+                pot: &input.plan.pot,
+                config: &input.plan.config,
+                energies_hartree: input.energies_hartree,
+                reference_energies_hartree: reference_placeholder.view(),
+                angular_count: input.plan.angular_count,
+                use_hankel_boundary: input.plan.use_hankel_boundary,
+            };
+            pot_scf_fovrg_radial_handoff_from_prepared(
+                per_potential,
+                &input.plan.prepared,
+                &input.plan.orbital_tables,
+                &input.plan.adaptive_channels.0[potential.potential_index],
             )
-        })?;
+            .map_err(|source| {
+                parse_error_value(
+                    POT_SCF_FOVRG_SOURCE_GRID_PATH,
+                    potential.potential_index + 1,
+                    format!("FOVRG radial solve failed: {source}"),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
 
+    let mut radial_handoffs = Vec::with_capacity(potential_count);
+    for (potential, radial) in potential_handoffs.iter().zip(solved) {
+        let potential_index = potential.potential_index;
+        let radial = radial?;
         radial_active_counts[potential_index] = potential.bounds.active_count;
         rholie_active_counts[potential_index] = pot_scf_rholie_active_count(
             input.plan.pot.norman_radii[potential_index],
@@ -1368,6 +1402,7 @@ fn pot_scf_fovrg_radial_handoff_from_prepared(
     input: ScreenFovrgRadialHandoffInput<'_>,
     prepared: &RhorrpWavefunctionGridPreparation,
     orbital_tables: &RhorrpConfigOrbitalTables,
+    adaptive_channels: &OnceLock<Vec<PotScfDiracChannel>>,
 ) -> Result<ScreenFovrgRadialHandoff> {
     let energy_count = input.energies_hartree.len();
     let potential_index = input.potential.potential_index;
@@ -1463,33 +1498,38 @@ fn pot_scf_fovrg_radial_handoff_from_prepared(
         energy_states.push(state);
     }
 
-    let c3_state = *energy_states.first().ok_or_else(|| {
+    let first_state = *energy_states.first().ok_or_else(|| {
         parse_error_value(
             POT_SCF_FOVRG_SOURCE_GRID_PATH,
             0,
             "POT SCF FOVRG source grid requires at least one prepared energy state",
         )
     })?;
-    let mut c3_potentials = Vec::with_capacity(input.angular_count);
+    // A single continuation row reuses the prefix's zero-exchange solvers.
+    // Keep batch setup (including its first-energy checks) and standalone
+    // one-row calls unchanged. Each solve still computes its own WKB cutoff.
+    let cached = if energy_count == 1 {
+        adaptive_channels.get()
+    } else {
+        None
+    };
+    let mut templates = Vec::with_capacity(input.angular_count);
+    let mut channels = Vec::new();
     for angular in 0..input.angular_count {
         let c3_scale = rhorrp_c3_scale_for_angular_momentum(angular);
-        if c3_scale == 0 {
-            c3_potentials.push(None);
-            continue;
-        }
         let target_kappa = rhorrp_photoelectron_kappa(angular).map_err(|source| {
             parse_error_value(
                 POT_SCF_FOVRG_SOURCE_GRID_PATH,
                 0,
-                format!("C3 photoelectron kappa setup failed: {source}"),
+                format!("photoelectron kappa setup failed: {source}"),
             )
         })?;
         let solver = FovrgDiracSolverInput {
-            exchange_cycle_count: c3_state.dirac_cycle_count,
+            exchange_cycle_count: first_state.dirac_cycle_count,
             target_kappa,
             muffin_tin_radius: input.potential.muffin_tin_radius_bohr,
             target_last_index,
-            energy: c3_state.kinetic_energy,
+            energy: first_state.kinetic_energy,
             step: prepared.radial_dx,
             radii: prepared.radii.view(),
             exchange_correlation_potential: total_potential,
@@ -1509,60 +1549,36 @@ fn pot_scf_fovrg_radial_handoff_from_prepared(
             radial_match_index,
             bound_orbital_count,
         };
-        let c3_potential = fovrg_dirac_solver_c3_potential(solver).map_err(|source| {
-            parse_error_value(
-                POT_SCF_FOVRG_SOURCE_GRID_PATH,
-                0,
-                format!("POT FOVRG C3 setup failed for l={angular}: {source}"),
-            )
-        })?;
-        c3_potentials.push(Some(c3_potential));
+        if cached.is_none() {
+            let channel = PotScfDiracChannel::prepare(solver, energy_count).map_err(|source| {
+                parse_error_value(
+                    POT_SCF_FOVRG_SOURCE_GRID_PATH,
+                    0,
+                    format!("POT FOVRG channel setup failed for l={angular}: {source}"),
+                )
+            })?;
+            channels.push(channel);
+        }
+        templates.push(solver);
     }
 
+    let prepared_channels = cached.unwrap_or(&channels);
     let solved_channels = (0..channel_count)
         .into_par_iter()
         .map(|channel_index| {
             let energy_index = channel_index / input.angular_count;
             let angular = channel_index % input.angular_count;
             let state = energy_states[energy_index];
-            let target_kappa = rhorrp_photoelectron_kappa(angular).map_err(|source| {
-                parse_error_value(
-                    POT_SCF_FOVRG_SOURCE_GRID_PATH,
-                    energy_index + 1,
-                    format!("photoelectron kappa setup failed: {source}"),
-                )
-            })?;
             let solver = FovrgDiracSolverInput {
-                exchange_cycle_count: state.dirac_cycle_count,
-                target_kappa,
-                muffin_tin_radius: input.potential.muffin_tin_radius_bohr,
-                target_last_index,
                 energy: state.kinetic_energy,
-                step: prepared.radial_dx,
-                radii: prepared.radii.view(),
-                exchange_correlation_potential: total_potential,
-                valence_exchange_correlation_potential: valence_potential,
-                bound_large_components,
-                bound_small_components,
-                bound_large_coefficients,
-                bound_small_coefficients,
-                electron_counts,
-                valence_counts,
-                kappa,
-                muffin_tin_large_component: zero,
-                muffin_tin_small_component: zero,
-                atomic_number,
-                irregular: false,
-                c3_scale: rhorrp_c3_scale_for_angular_momentum(angular),
-                radial_match_index,
-                bound_orbital_count,
+                ..templates[angular]
             };
             let channel = pot_scf_rholie_channel(
                 solver,
                 angular,
                 state.wave_number,
                 active_count,
-                c3_potentials[angular].as_ref(),
+                &prepared_channels[angular],
             )
             .map_err(|source| {
                 parse_error_value(
@@ -1591,6 +1607,9 @@ fn pot_scf_fovrg_radial_handoff_from_prepared(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    if energy_count > 1 && first_state.dirac_cycle_count == 0 {
+        adaptive_channels.get_or_init(|| channels);
+    }
     let solved_count = solved_channels.len();
     for solved in solved_channels {
         let energy_index = solved.energy_index;
@@ -1701,7 +1720,7 @@ fn pot_scf_corval_ldos_for_potential_from_prepared(
     let output_radii = Array1::from_vec(vec![input.pot.norman_radii[potential_index]]);
     let zero = Complex64::new(0.0, 0.0);
 
-    let c3_state = screen_energy_state(ScreenEnergyStateInput {
+    let first_state = screen_energy_state(ScreenEnergyStateInput {
         energy: input.energies_hartree[0],
         reference_energy,
         muffin_tin_radius: potential.muffin_tin_radius_bohr,
@@ -1711,33 +1730,28 @@ fn pot_scf_corval_ldos_for_potential_from_prepared(
         parse_error_value(
             POT_SCF_FOVRG_SOURCE_GRID_PATH,
             1,
-            format!("CORVAL C3 energy-state setup failed: {source}"),
+            format!("CORVAL energy-state setup failed: {source}"),
         )
     })?;
-    let mut c3_potentials = Vec::with_capacity(input.requested_channels.nrows());
+    let mut channels = Vec::with_capacity(input.requested_channels.nrows());
     for angular in 0..input.requested_channels.nrows() {
         if !input.requested_channels[(angular, potential_index)] {
-            c3_potentials.push(None);
             continue;
         }
         let c3_scale = rhorrp_c3_scale_for_angular_momentum(angular);
-        if c3_scale == 0 {
-            c3_potentials.push(None);
-            continue;
-        }
         let target_kappa = rhorrp_photoelectron_kappa(angular).map_err(|source| {
             parse_error_value(
                 POT_SCF_FOVRG_SOURCE_GRID_PATH,
                 0,
-                format!("CORVAL C3 photoelectron kappa setup failed: {source}"),
+                format!("CORVAL photoelectron kappa setup failed: {source}"),
             )
         })?;
         let solver = FovrgDiracSolverInput {
-            exchange_cycle_count: c3_state.dirac_cycle_count,
+            exchange_cycle_count: first_state.dirac_cycle_count,
             target_kappa,
             muffin_tin_radius: potential.muffin_tin_radius_bohr,
             target_last_index,
-            energy: c3_state.kinetic_energy,
+            energy: first_state.kinetic_energy,
             step: prepared.radial_dx,
             radii: prepared.radii.view(),
             exchange_correlation_potential: total_potential,
@@ -1757,14 +1771,14 @@ fn pot_scf_corval_ldos_for_potential_from_prepared(
             radial_match_index,
             bound_orbital_count,
         };
-        let c3_potential = fovrg_dirac_solver_c3_potential(solver).map_err(|source| {
+        let channel = PotScfDiracChannel::prepare(solver, energy_count).map_err(|source| {
             parse_error_value(
                 POT_SCF_FOVRG_SOURCE_GRID_PATH,
                 0,
-                format!("POT CORVAL FOVRG C3 setup failed for l={angular}: {source}"),
+                format!("POT CORVAL FOVRG channel setup failed for l={angular}: {source}"),
             )
         })?;
-        c3_potentials.push(Some(c3_potential));
+        channels.push((angular, solver, channel));
     }
 
     for energy_index in 0..energy_count {
@@ -1782,48 +1796,17 @@ fn pot_scf_corval_ldos_for_potential_from_prepared(
             )
         })?;
 
-        for angular in 0..input.requested_channels.nrows() {
-            if !input.requested_channels[(angular, potential_index)] {
-                continue;
-            }
-            let target_kappa = rhorrp_photoelectron_kappa(angular).map_err(|source| {
-                parse_error_value(
-                    POT_SCF_FOVRG_SOURCE_GRID_PATH,
-                    energy_index + 1,
-                    format!("CORVAL photoelectron kappa setup failed: {source}"),
-                )
-            })?;
+        for &(angular, template, ref prepared_channel) in &channels {
             let solver = FovrgDiracSolverInput {
-                exchange_cycle_count: state.dirac_cycle_count,
-                target_kappa,
-                muffin_tin_radius: potential.muffin_tin_radius_bohr,
-                target_last_index,
                 energy: state.kinetic_energy,
-                step: prepared.radial_dx,
-                radii: prepared.radii.view(),
-                exchange_correlation_potential: total_potential,
-                valence_exchange_correlation_potential: valence_potential,
-                bound_large_components,
-                bound_small_components,
-                bound_large_coefficients,
-                bound_small_coefficients,
-                electron_counts,
-                valence_counts,
-                kappa,
-                muffin_tin_large_component: zero,
-                muffin_tin_small_component: zero,
-                atomic_number,
-                irregular: false,
-                c3_scale: rhorrp_c3_scale_for_angular_momentum(angular),
-                radial_match_index,
-                bound_orbital_count,
+                ..template
             };
             let channel = pot_scf_rholie_channel(
                 solver,
                 angular,
                 state.wave_number,
                 active_count,
-                c3_potentials[angular].as_ref(),
+                prepared_channel,
             )
             .map_err(|source| {
                 parse_error_value(
@@ -1959,12 +1942,57 @@ struct PotScfRecoveredPhase {
     phase_amplitude: Complex64,
 }
 
+// A batch shares the potential, bound orbitals and exchange selector. Only the
+// kinetic energy and muffin-tin boundary vary for a given angular momentum.
+enum PotScfDiracChannel {
+    Full(Option<ComplexVec>),
+    Local(Box<[FovrgLocalDirac; 2]>),
+}
+
+impl PotScfDiracChannel {
+    fn prepare(
+        solver: FovrgDiracSolverInput<'_>,
+        energy_count: usize,
+    ) -> std::result::Result<Self, FovrgError> {
+        if energy_count > 1
+            && let Some(pair) = FovrgLocalDirac::prepare_pair(solver)?
+        {
+            return Ok(Self::Local(Box::new(pair)));
+        }
+        let c3 = if solver.c3_scale == 0 {
+            None
+        } else {
+            Some(fovrg_dirac_solver_c3_potential(solver)?)
+        };
+        Ok(Self::Full(c3))
+    }
+
+    fn solve(
+        &self,
+        solver: FovrgDiracSolverInput<'_>,
+        label: &str,
+    ) -> std::result::Result<FovrgRadialSolution, String> {
+        let solution = match self {
+            Self::Local(pair) => pair[usize::from(solver.irregular)].solve(
+                solver.energy,
+                solver.muffin_tin_large_component,
+                solver.muffin_tin_small_component,
+            ),
+            Self::Full(Some(c3)) => {
+                fovrg_dirac_solver_with_c3_potential(solver, c3.view()).map(Into::into)
+            }
+            Self::Full(None) => fovrg_dirac_solver(solver).map(Into::into),
+        };
+        solution.map_err(|source| format!("{label} FOVRG solve failed: {source}"))
+    }
+}
+
 fn pot_scf_rholie_channel(
     solver: FovrgDiracSolverInput<'_>,
     angular_momentum: usize,
     wave_number: Complex64,
     active_count: usize,
-    c3_potential: Option<&ComplexVec>,
+    channel: &PotScfDiracChannel,
 ) -> std::result::Result<PotScfRholieChannel, String> {
     if active_count == 0 {
         return Err("active radial count is zero".to_string());
@@ -1983,14 +2011,13 @@ fn pot_scf_rholie_channel(
     }
 
     let zero = Complex64::new(0.0, 0.0);
-    let regular_solution = pot_scf_fovrg_dirac_solver(
+    let regular_solution = channel.solve(
         FovrgDiracSolverInput {
             irregular: false,
             muffin_tin_large_component: zero,
             muffin_tin_small_component: zero,
             ..solver
         },
-        c3_potential,
         "regular",
     )?;
     ensure_pot_scf_rholie_component_len(
@@ -2116,14 +2143,13 @@ fn pot_scf_rholie_channel(
                 .slice_axis(Axis(0), Slice::from(..active_count))
                 .mapv(|value| value * regular_solution_scale);
 
-            let irregular_solution = pot_scf_fovrg_dirac_solver(
+            let irregular_solution = channel.solve(
                 FovrgDiracSolverInput {
                     irregular: true,
                     muffin_tin_large_component: irregular_initial.large_component,
                     muffin_tin_small_component: irregular_initial.small_component,
                     ..solver
                 },
-                c3_potential,
                 "irregular",
             )?;
             ensure_pot_scf_rholie_component_len(
@@ -2210,7 +2236,7 @@ fn pot_scf_rholie_channel(
     } else if let Some(recovered) = recovered_phase {
         if let Some(recovered_rows) = pot_scf_recovered_zero_boundary_rows(
             solver,
-            c3_potential,
+            channel,
             active_count,
             &active_radii,
             angular_momentum,
@@ -2261,14 +2287,13 @@ fn pot_scf_rholie_channel(
             )
         }
     } else {
-        let irregular_solution = pot_scf_fovrg_dirac_solver(
+        let irregular_solution = channel.solve(
             FovrgDiracSolverInput {
                 irregular: true,
                 muffin_tin_large_component: irregular_initial.large_component,
                 muffin_tin_small_component: irregular_initial.small_component,
                 ..solver
             },
-            c3_potential,
             "irregular",
         )?;
         ensure_pot_scf_rholie_component_len(
@@ -2282,28 +2307,29 @@ fn pot_scf_rholie_channel(
             active_count,
         )?;
 
-        let radial_components = ldos_rhol_assemble_radial_components(LdosRholRadialAssemblyInput {
-            radii: active_radii.view(),
-            raw_regular_large: regular_solution
-                .large_component
-                .slice_axis(Axis(0), Slice::from(..active_count)),
-            raw_regular_small: regular_solution
-                .small_component
-                .slice_axis(Axis(0), Slice::from(..active_count)),
-            raw_irregular_large: irregular_solution
-                .large_component
-                .slice_axis(Axis(0), Slice::from(..active_count)),
-            raw_irregular_small: irregular_solution
-                .small_component
-                .slice_axis(Axis(0), Slice::from(..active_count)),
-            phase_shift,
-            phase_amplitude,
-            wave_number,
-            angular_momentum,
-            match_index_1based,
-            exact_tail_start_index_1based: match_index_1based,
-        })
-        .map_err(|source| format!("radial component assembly failed: {source}"))?;
+        let radial_components =
+            pot_rholie_assemble_radial_components(LdosRholRadialAssemblyInput {
+                radii: active_radii.view(),
+                raw_regular_large: regular_solution
+                    .large_component
+                    .slice_axis(Axis(0), Slice::from(..active_count)),
+                raw_regular_small: regular_solution
+                    .small_component
+                    .slice_axis(Axis(0), Slice::from(..active_count)),
+                raw_irregular_large: irregular_solution
+                    .large_component
+                    .slice_axis(Axis(0), Slice::from(..active_count)),
+                raw_irregular_small: irregular_solution
+                    .small_component
+                    .slice_axis(Axis(0), Slice::from(..active_count)),
+                phase_shift,
+                phase_amplitude,
+                wave_number,
+                angular_momentum,
+                match_index_1based,
+                exact_tail_start_index_1based: match_index_1based,
+            })
+            .map_err(|source| format!("radial component assembly failed: {source}"))?;
 
         (
             radial_components.regular_large,
@@ -2328,19 +2354,6 @@ fn pot_scf_rholie_channel(
         irregular_iteration_count,
         difficult_iterations,
     })
-}
-
-fn pot_scf_fovrg_dirac_solver(
-    solver: FovrgDiracSolverInput<'_>,
-    c3_potential: Option<&ComplexVec>,
-    label: &str,
-) -> std::result::Result<FovrgDiracSolution, String> {
-    let solution = if let Some(c3_potential) = c3_potential {
-        fovrg_dirac_solver_with_c3_potential(solver, c3_potential.view())
-    } else {
-        fovrg_dirac_solver(solver)
-    };
-    solution.map_err(|source| format!("{label} FOVRG solve failed: {source}"))
 }
 
 fn ensure_pot_scf_rholie_component_len(
@@ -2448,7 +2461,7 @@ type PotScfRecoveredZeroBoundaryRows = Option<(
 #[allow(clippy::too_many_arguments)]
 fn pot_scf_recovered_zero_boundary_rows(
     solver: FovrgDiracSolverInput<'_>,
-    c3_potential: Option<&ComplexVec>,
+    channel: &PotScfDiracChannel,
     active_count: usize,
     active_radii: &Array1<f64>,
     angular_momentum: usize,
@@ -2478,14 +2491,13 @@ fn pot_scf_recovered_zero_boundary_rows(
     let mut regular_large = raw_regular_large.mapv(|value| value * regular_solution_scale);
     let mut regular_small = raw_regular_small.mapv(|value| value * regular_solution_scale);
 
-    let irregular_solution = pot_scf_fovrg_dirac_solver(
+    let irregular_solution = channel.solve(
         FovrgDiracSolverInput {
             irregular: true,
             muffin_tin_large_component: irregular_initial_large,
             muffin_tin_small_component: irregular_initial_small,
             ..solver
         },
-        c3_potential,
         "irregular",
     )?;
     ensure_pot_scf_rholie_component_len(
@@ -3015,27 +3027,27 @@ pub fn vtot_dat_string(data: &VtotDatData) -> Result<String> {
 /// Read FEFF `wscrn.dat` text from a file.
 pub fn read_wscrn_dat(path: impl AsRef<Path>) -> Result<WscrnDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_wscrn_dat(&text)
 }
 
 /// Read FEFF `vtot.dat` text from a file.
 pub fn read_vtot_dat(path: impl AsRef<Path>) -> Result<VtotDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_vtot_dat(&text)
 }
 
 /// Write FEFF `wscrn.dat` text to a file.
 pub fn write_wscrn_dat(path: impl AsRef<Path>, data: &WscrnDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, wscrn_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, wscrn_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `vtot.dat` text to a file.
 pub fn write_vtot_dat(path: impl AsRef<Path>, data: &VtotDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, vtot_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, vtot_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 #[derive(Debug)]
@@ -4326,7 +4338,7 @@ fn validate_three_columns(
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    let value = token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    let value = crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error_value(
             path,
             line,
@@ -5203,6 +5215,76 @@ mod tests {
             header_lines: &[],
         })?;
         assert_eq!(response.wscrn.row_count(), potential.bounds.active_count);
+        Ok(())
+    }
+
+    #[test]
+    fn pot_scf_adaptive_rows_reuse_local_channels_without_changing_bits() -> Result<()> {
+        let radii = screen_radial_grid(
+            SCREEN_POT_RADIAL_GRID_STEP,
+            SCREEN_POT_RADIAL_GRID_ORIGIN,
+            POT_BIN_RADIAL_POINTS,
+        )
+        .expect("sample radii");
+        let mut pot = sample_screen_pot_bin(2);
+        pot.muffin_tin_radii = array![radii[12], radii[14]];
+        pot.norman_radii = array![radii[20], radii[22]];
+        let config = sample_screen_config_dat(2);
+        let input = PotScfFovrgSourceGridPlanInput {
+            pot: &pot,
+            config: &config,
+            exchange_selector: 0,
+            angular_count: 2,
+            use_hankel_boundary: true,
+        };
+        let plan = pot_scf_fovrg_source_grid_plan(input)?;
+        let cold = pot_scf_fovrg_source_grid_plan(input)?;
+        let phase = sample_screen_phase_bin(3, 1);
+        let solve = |plan: &PotScfFovrgSourceGridPlan, energies: ArrayView1<'_, Complex64>| {
+            pot_scf_fovrg_source_grid_handoff_from_plan(PotScfFovrgSourceGridFromPlanInput {
+                plan,
+                energies_hartree: energies,
+            })
+        };
+        solve(
+            &plan,
+            phase.energy_grid.slice_axis(Axis(0), Slice::from(..2)),
+        )?;
+        for slot in plan.adaptive_channels.0.iter() {
+            let channels = slot.get().expect("prepared prefix");
+            assert_eq!(channels.len(), input.angular_count);
+            assert!(
+                channels
+                    .iter()
+                    .all(|c| matches!(c, PotScfDiracChannel::Local(_)))
+            );
+        }
+        assert_eq!(plan, cold);
+
+        let row = phase.energy_grid.slice_axis(Axis(0), Slice::from(2..));
+        let expected = solve(&cold, row)?;
+        assert!(
+            cold.adaptive_channels
+                .0
+                .iter()
+                .all(|slot| slot.get().is_none())
+        );
+        let actual = solve(&plan, row)?;
+        assert_eq!(actual, expected);
+        let bits = |z: &Complex64| (z.re.to_bits(), z.im.to_bits());
+        for (cached, direct) in [
+            (&actual.regular_large, &expected.regular_large),
+            (&actual.regular_small, &expected.regular_small),
+            (&actual.irregular_large, &expected.irregular_large),
+            (&actual.irregular_small, &expected.irregular_small),
+        ] {
+            assert!(cached.iter().map(bits).eq(direct.iter().map(bits)));
+        }
+        let invalid = array![Complex64::new(f64::NAN, 0.0)];
+        assert_eq!(
+            solve(&plan, invalid.view()).unwrap_err().to_string(),
+            solve(&cold, invalid.view()).unwrap_err().to_string(),
+        );
         Ok(())
     }
 

@@ -1,4 +1,6 @@
-use faer::{Mat, Side};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{self, ComputeEigenvectors};
+use faer::{Mat, diag::Diag};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use num_complex::Complex32;
 
@@ -129,6 +131,38 @@ pub fn real32_symmetric_2x2_eigen(
     })
 }
 
+// Both precision variants pass the worker's parallelism explicitly.
+// This avoids changing faer's global policy across a calculation.
+fn symmetric_values<T: faer::traits::RealField + Copy>(
+    matrix: &Mat<T>,
+    vectors: Option<&mut Mat<T>>,
+) -> Result<Array1<T>, LinalgError> {
+    let n = matrix.nrows();
+    let par = crate::parallelism();
+    let mode = if vectors.is_some() {
+        ComputeEigenvectors::Yes
+    } else {
+        ComputeEigenvectors::No
+    };
+    let mut values = Diag::<T>::zeros(n);
+    let mut scratch = MemBuffer::new(evd::self_adjoint_evd_scratch::<T>(
+        n,
+        mode,
+        par,
+        Default::default(),
+    ));
+    evd::self_adjoint_evd(
+        matrix.as_ref(),
+        values.as_mut(),
+        vectors.map(|u| u.as_mut()),
+        par,
+        MemStack::new(&mut scratch),
+        Default::default(),
+    )
+    .map_err(|_| LinalgError::EigenDidNotConverge)?;
+    Ok(Array1::from_iter(values.column_vector().iter().copied()))
+}
+
 /// Port of FEFF `SSYEV` for single-precision symmetric eigenvalues.
 ///
 /// FEFF passes either the lower or upper triangle through `UPLO`; entries in
@@ -143,11 +177,8 @@ pub fn real32_symmetric_eigenvalues(
         return Ok(Array1::zeros(0));
     }
 
-    let faer_matrix = real32_symmetric_to_faer(matrix, triangle);
-    faer_matrix
-        .self_adjoint_eigenvalues(Side::Lower)
-        .map(Array1::from_vec)
-        .map_err(|_| LinalgError::EigenDidNotConverge)
+    let matrix = real32_symmetric_to_faer(matrix, triangle);
+    symmetric_values(&matrix, None)
 }
 
 /// Port of FEFF `SSYEV` for single-precision symmetric eigensystems.
@@ -167,16 +198,11 @@ pub fn real32_symmetric_eigen(
         });
     }
 
-    let faer_matrix = real32_symmetric_to_faer(matrix, triangle);
-    let decomposition = faer_matrix
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| LinalgError::EigenDidNotConverge)?;
-    let eigenvalues = Array1::from_iter(decomposition.S().column_vector().iter().copied());
-    let eigenvectors_ref = decomposition.U();
-    let eigenvectors = Array2::from_shape_fn(
-        (eigenvectors_ref.nrows(), eigenvectors_ref.ncols()),
-        |(row, col)| eigenvectors_ref[(row, col)],
-    );
+    let matrix = real32_symmetric_to_faer(matrix, triangle);
+    let n = matrix.nrows();
+    let mut vectors = Mat::zeros(n, n);
+    let eigenvalues = symmetric_values(&matrix, Some(&mut vectors))?;
+    let eigenvectors = Array2::from_shape_fn((n, n), |(row, col)| vectors[(row, col)]);
 
     Ok(Real32SymmetricEigen {
         eigenvalues,
@@ -198,13 +224,28 @@ pub fn complex32_general_eigenvalues(
         return Ok(Array1::zeros(0));
     }
 
-    let faer_matrix = Mat::from_fn(matrix.nrows(), matrix.ncols(), |row, col| {
-        matrix[(row, col)]
-    });
-    faer_matrix
-        .eigenvalues()
-        .map(Array1::from_vec)
-        .map_err(|_| LinalgError::EigenDidNotConverge)
+    let n = matrix.nrows();
+    let input = crate::convert::complex32_view(matrix);
+    let par = crate::parallelism();
+    let mut values = Diag::<Complex32>::zeros(n);
+    let mut scratch = MemBuffer::new(evd::evd_scratch::<Complex32>(
+        n,
+        ComputeEigenvectors::No,
+        ComputeEigenvectors::No,
+        par,
+        Default::default(),
+    ));
+    evd::evd_cplx(
+        input.as_ref(),
+        values.as_mut(),
+        None,
+        None,
+        par,
+        MemStack::new(&mut scratch),
+        Default::default(),
+    )
+    .map_err(|_| LinalgError::EigenDidNotConverge)?;
+    Ok(Array1::from_iter(values.column_vector().iter().copied()))
 }
 
 /// Symmetric double-precision eigenvalues through the pure-Rust `faer` backend.
@@ -221,11 +262,8 @@ pub fn real64_symmetric_eigenvalues(
         return Ok(Array1::zeros(0));
     }
 
-    let faer_matrix = real64_symmetric_to_faer(matrix, triangle);
-    faer_matrix
-        .self_adjoint_eigenvalues(Side::Lower)
-        .map(Array1::from_vec)
-        .map_err(|_| LinalgError::EigenDidNotConverge)
+    let matrix = real64_symmetric_to_faer(matrix, triangle);
+    symmetric_values(&matrix, None)
 }
 
 /// Symmetric double-precision eigensystem through the pure-Rust `faer` backend.
@@ -244,16 +282,11 @@ pub fn real64_symmetric_eigen(
         });
     }
 
-    let faer_matrix = real64_symmetric_to_faer(matrix, triangle);
-    let decomposition = faer_matrix
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| LinalgError::EigenDidNotConverge)?;
-    let eigenvalues = Array1::from_iter(decomposition.S().column_vector().iter().copied());
-    let eigenvectors_ref = decomposition.U();
-    let eigenvectors = Array2::from_shape_fn(
-        (eigenvectors_ref.nrows(), eigenvectors_ref.ncols()),
-        |(row, col)| eigenvectors_ref[(row, col)],
-    );
+    let matrix = real64_symmetric_to_faer(matrix, triangle);
+    let n = matrix.nrows();
+    let mut vectors = Mat::zeros(n, n);
+    let eigenvalues = symmetric_values(&matrix, Some(&mut vectors))?;
+    let eigenvectors = Array2::from_shape_fn((n, n), |(row, col)| vectors[(row, col)]);
 
     Ok(Real64SymmetricEigen {
         eigenvalues,

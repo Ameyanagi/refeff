@@ -7,6 +7,7 @@
 //! terminating the process with Fortran `STOP`.
 
 use ndarray::{Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayView3, ArrayView4};
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::angular::{AngularError, TransitionBMatrixInput, transition_b_matrix};
@@ -1199,8 +1200,8 @@ pub fn bilinear_interpolate_complex(
 ) -> Result<Complex, RixsError> {
     validate_bilinear_inputs(x, y, values, x0, y0)?;
 
-    let (x_lower, x_upper) = interpolation_interval(x, x0);
-    let (y_lower, y_upper) = interpolation_interval(y, y0);
+    let (x_lower, x_upper) = interpolation_interval(x, x0, &mut 1);
+    let (y_lower, y_upper) = interpolation_interval(y, y0, &mut 1);
     let dx = x[x_upper] - x[x_lower];
     let dy = y[y_upper] - y[y_lower];
     if dx == 0.0 {
@@ -1542,14 +1543,31 @@ pub fn rixs_incident_energy_broadening(
         .fold(Real::INFINITY, Real::min);
     let mut broadened = Array3::zeros((energy_count, energy_count, channel_count));
 
+    // Each self-energy interpolation depends only on one grid energy.
+    // Evaluate even the final point via TERPC to preserve its rounding.
+    let sigma = input
+        .relative_energies
+        .iter()
+        .map(|&energy| rixs_self_energy_order1(input, energy))
+        .collect::<Result<Vec<_>, _>>()?;
     for channel in 0..channel_count {
-        for incident in 0..energy_count {
-            for transfer in 0..energy_count {
-                broadened[(transfer, incident, channel)] =
-                    rixs_integrated_incident_broadening_point(
-                        input, delta_min, incident, transfer, channel,
+        let mut table = broadened.index_axis_mut(ndarray::Axis(2), channel);
+        let results = table
+            .axis_iter_mut(ndarray::Axis(1))
+            .into_par_iter()
+            .enumerate()
+            .map(|(incident, mut column)| {
+                for (transfer, value) in column.iter_mut().enumerate() {
+                    *value = rixs_integrated_incident_broadening_point(
+                        input, &sigma, delta_min, incident, transfer, channel,
                     )?;
-            }
+                }
+                Ok::<_, RixsError>(())
+            })
+            .collect::<Vec<_>>();
+        // Preserve the first error in channel, incident and transfer order.
+        for result in results {
+            result?;
         }
     }
     Ok(broadened)
@@ -2244,11 +2262,11 @@ fn rixs_emission_energy_map(
             for channel in 0..channel_count {
                 channels[(row, channel)] = bilinear_interpolate_real(
                     input.relative_energies,
-                    input.relative_energies,
                     input.cross_section,
                     channel,
                     incident,
                     transfer,
+                    &mut [1, 1],
                 )?;
             }
         }
@@ -2262,6 +2280,7 @@ fn rixs_emission_energy_map(
 
 fn rixs_integrated_incident_broadening_point(
     input: RixsIncidentEnergyBroadeningInput<'_>,
+    sigma: &[Complex],
     delta_min: Real,
     incident: usize,
     transfer: usize,
@@ -2305,37 +2324,37 @@ fn rixs_integrated_incident_broadening_point(
     let mut last_self_energy = Complex::new(0.0, 0.0);
     let mut endpoint_x = window_min;
 
-    if subdivisions > 0 {
-        let step = width / subdivisions as Real;
-        let mut previous_value = bilinear_interpolate_real(
-            input.relative_energies,
+    // Both coordinates walk the sorted grid monotonically during the
+    // quadrature. Continue from the previous cell instead of rescanning.
+    let mut upper_indices = [1, 1];
+    let mut interpolate = |x, y| {
+        bilinear_interpolate_real(
             input.relative_energies,
             input.edge_cross_section,
             channel,
-            window_min,
-            incident_energy + window_min - transfer_energy,
-        )?;
+            x,
+            y,
+            &mut upper_indices,
+        )
+    };
+    if subdivisions > 0 {
+        let step = width / subdivisions as Real;
+        let mut previous_value =
+            interpolate(window_min, incident_energy + window_min - transfer_energy)?;
 
         for interval in 0..subdivisions {
             let lower = window_min + step * interval as Real;
             let upper = (lower + step).clamp(lower_bound, upper_bound);
             let incident_self_energy = if lower >= input.fermi_level {
-                rixs_self_energy_order1(input, incident_energy)?
+                sigma[incident]
             } else {
                 Complex::new(0.0, 0.0)
             };
-            let transfer_self_energy = rixs_self_energy_order1(input, transfer_energy)?;
+            let transfer_self_energy = sigma[transfer];
             let combined_self_energy = incident_self_energy + transfer_self_energy;
             let total_width = input.incident_width + combined_self_energy.im.abs() / 2.0;
             validate_width("incident_total_width", total_width)?;
-            let current_value = bilinear_interpolate_real(
-                input.relative_energies,
-                input.relative_energies,
-                input.edge_cross_section,
-                channel,
-                upper,
-                incident_energy + upper - transfer_energy,
-            )?;
+            let current_value = interpolate(upper, incident_energy + upper - transfer_energy)?;
             let slope = (current_value - previous_value) / step;
             let intercept = current_value - slope * upper;
             previous_value = current_value;
@@ -2353,14 +2372,7 @@ fn rixs_integrated_incident_broadening_point(
         }
     }
 
-    let endpoint_value = bilinear_interpolate_real(
-        input.relative_energies,
-        input.relative_energies,
-        input.edge_cross_section,
-        channel,
-        endpoint_x,
-        incident_energy + window_max - transfer_energy,
-    )?;
+    let endpoint_value = interpolate(endpoint_x, incident_energy + window_max - transfer_energy)?;
     total += endpoint_value
         * (0.5
             - ((window_max - transfer_energy + last_self_energy.re) / last_width).atan()
@@ -2716,19 +2728,19 @@ fn terpc_order1_interval(values: ArrayView1<'_, Real>, target: Real) -> (usize, 
 }
 
 fn bilinear_interpolate_real(
-    x: ArrayView1<'_, Real>,
-    y: ArrayView1<'_, Real>,
+    grid: ArrayView1<'_, Real>,
     values: ArrayView3<'_, Real>,
     channel: usize,
     x0: Real,
     y0: Real,
+    upper: &mut [usize; 2],
 ) -> Result<Real, RixsError> {
-    validate_range("x", x0, x[0], x[x.len() - 1])?;
-    validate_range("y", y0, y[0], y[y.len() - 1])?;
-    let (x_lower, x_upper) = interpolation_interval(x, x0);
-    let (y_lower, y_upper) = interpolation_interval(y, y0);
-    let dx = x[x_upper] - x[x_lower];
-    let dy = y[y_upper] - y[y_lower];
+    validate_range("x", x0, grid[0], grid[grid.len() - 1])?;
+    validate_range("y", y0, grid[0], grid[grid.len() - 1])?;
+    let (x_lower, x_upper) = interpolation_interval(grid, x0, &mut upper[0]);
+    let (y_lower, y_upper) = interpolation_interval(grid, y0, &mut upper[1]);
+    let dx = grid[x_upper] - grid[x_lower];
+    let dy = grid[y_upper] - grid[y_lower];
     if dx == 0.0 {
         return Err(RixsError::ZeroInterval {
             axis: "x",
@@ -2743,10 +2755,10 @@ fn bilinear_interpolate_real(
     }
     let dxdy = dx * dy;
     Ok(
-        (values[(x_lower, y_lower, channel)] * (x[x_upper] - x0) * (y[y_upper] - y0)
-            + values[(x_upper, y_lower, channel)] * (x0 - x[x_lower]) * (y[y_upper] - y0)
-            + values[(x_lower, y_upper, channel)] * (x[x_upper] - x0) * (y0 - y[y_lower])
-            + values[(x_upper, y_upper, channel)] * (x0 - x[x_lower]) * (y0 - y[y_lower]))
+        (values[(x_lower, y_lower, channel)] * (grid[x_upper] - x0) * (grid[y_upper] - y0)
+            + values[(x_upper, y_lower, channel)] * (x0 - grid[x_lower]) * (grid[y_upper] - y0)
+            + values[(x_lower, y_upper, channel)] * (grid[x_upper] - x0) * (y0 - grid[y_lower])
+            + values[(x_upper, y_upper, channel)] * (x0 - grid[x_lower]) * (y0 - grid[y_lower]))
             / dxdy,
     )
 }
@@ -3726,23 +3738,23 @@ fn validate_range(axis: &'static str, value: Real, min: Real, max: Real) -> Resu
     }
 }
 
-fn interpolation_interval(values: ArrayView1<'_, Real>, target: Real) -> (usize, usize) {
-    let (mut lower, mut upper) = values
-        .iter()
-        .position(|&value| value >= target)
-        .map_or((-1, (values.len() * 2) as isize), |index| {
-            (index as isize - 1, index as isize)
-        });
-
-    if lower < 0 {
-        lower = 0;
-        upper = 1;
+// BLInterp2D selects the first sample >= target. The cursor starts at
+// one for a new scan, and can be reused for nondecreasing coordinates.
+fn interpolation_interval(
+    values: ArrayView1<'_, Real>,
+    target: Real,
+    upper: &mut usize,
+) -> (usize, usize) {
+    while *upper < values.len() && values[*upper] < target {
+        *upper += 1;
     }
-    if upper > values.len() as isize - 1 {
-        upper = values.len() as isize - 1;
-        lower = values.len() as isize - 2;
+    if *upper == values.len() {
+        // If rounding puts a tolerated coordinate above the last sample,
+        // Fortran's imx=-1 sentinel selects the first interval.
+        (0, 1)
+    } else {
+        (*upper - 1, *upper)
     }
-    (lower as usize, upper as usize)
 }
 
 fn matrix_value(
@@ -4412,6 +4424,33 @@ mod tests {
             assert_real_close(broadened[index], value);
         }
         Ok(())
+    }
+
+    #[test]
+    fn incident_interpolation_cursor_matches_feff_search_at_grid_edges() {
+        let grid = ndarray::arr1(&[-0.25, 0.05, 0.42, 0.95, 1.70]);
+        let mut upper = 1;
+        for x in [
+            -0.25000001,
+            -0.25,
+            0.04,
+            0.05,
+            0.05,
+            0.42,
+            0.8,
+            1.7,
+            1.70000001,
+        ] {
+            let hi = grid
+                .iter()
+                .position(|&value| value >= x)
+                .unwrap_or(1)
+                .max(1);
+            assert_eq!(
+                super::interpolation_interval(grid.view(), x, &mut upper),
+                (hi - 1, hi)
+            );
+        }
     }
 
     #[test]

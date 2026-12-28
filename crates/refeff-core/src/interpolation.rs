@@ -157,6 +157,81 @@ pub fn polynomial_interpolate_complex(
     polynomial_interpolate_values(xs, ys, x)
 }
 
+/// FEFF interpolation window for many tables on the same grid.
+/// Store coordinate differences, not inverse denominators or expanded weights.
+/// Each application still divides and adds corrections in POLINC order.
+pub(crate) struct InterpolationWindow<const N: usize> {
+    start: usize,
+    nearest: usize,
+    deltas: [Real; N],
+}
+
+pub(crate) type CubicWindow = InterpolationWindow<4>;
+
+impl<const N: usize> InterpolationWindow<N> {
+    pub(crate) fn new(xs: &[Real], x: Real) -> Result<Self, InterpolationError> {
+        let start = interpolation_window_start(xs, N - 1, x)?;
+        let deltas = std::array::from_fn(|i| xs[start + i] - x);
+        let mut nearest = 0;
+        for i in 1..N {
+            if deltas[i].abs() < deltas[nearest].abs() {
+                nearest = i;
+            }
+        }
+        for order in 1..N {
+            for left in 0..N - order {
+                let right = left + order;
+                if deltas[left] == deltas[right] {
+                    return Err(InterpolationError::DuplicateAbscissa { left, right });
+                }
+            }
+        }
+        Ok(Self {
+            start,
+            nearest,
+            deltas,
+        })
+    }
+
+    pub(crate) fn value(&self, ys: &[Complex]) -> Complex {
+        let mut c = [Complex::default(); N];
+        c.copy_from_slice(&ys[self.start..self.start + N]);
+        self.local_value(c)
+    }
+
+    /// Project a weighted interpolation onto the original abscissae. Apply
+    /// the same Neville recurrence to the local basis on the fixed window.
+    pub(crate) fn add_weights(&self, weights: &mut [Complex], scale: Complex) {
+        for (i, weight) in weights[self.start..self.start + N].iter_mut().enumerate() {
+            let mut basis = [Complex::default(); N];
+            basis[i].re = 1.0;
+            *weight += self.local_value(basis) * scale;
+        }
+    }
+
+    fn local_value(&self, mut c: [Complex; N]) -> Complex {
+        let mut d = c;
+        let mut nearest = self.nearest;
+        let mut value = c[nearest];
+        for order in 1..N {
+            for i in 0..N - order {
+                let lower = self.deltas[i];
+                let upper = self.deltas[i + order];
+                let divided = (c[i + 1] - d[i]) / (lower - upper);
+                d[i] = divided * upper;
+                c[i] = divided * lower;
+            }
+            if 2 * nearest < N - order {
+                value += c[nearest];
+            } else {
+                nearest -= 1;
+                value += d[nearest];
+            }
+        }
+        value
+    }
+}
+
 /// Port of FEFF `BAND/polcoe`: exact interpolation polynomial coefficients.
 ///
 /// `xs` and `ys` define `n` interpolation points. The returned coefficients are
@@ -335,6 +410,28 @@ pub fn lint_with_cache(
     Ok(a * ys[cache.lower] + b * ys[cache.upper])
 }
 
+fn interpolation_window_start(
+    xs: &[Real],
+    order: usize,
+    x: Real,
+) -> Result<usize, InterpolationError> {
+    let points = order + 1;
+    if xs.len() < points {
+        return Err(InterpolationError::InsufficientPoints {
+            order,
+            required: points,
+            available: xs.len(),
+        });
+    }
+
+    let located = locate_below(x, xs);
+    let first_fortran_index = located
+        .saturating_sub(order / 2)
+        .max(1)
+        .min(xs.len() - order);
+    Ok(first_fortran_index - 1)
+}
+
 fn interpolate_window<T>(
     xs: &[Real],
     ys: &[T],
@@ -352,22 +449,8 @@ where
     ensure_order(order)?;
     ensure_matching_nonempty(xs, ys)?;
 
-    let points = order + 1;
-    if xs.len() < points {
-        return Err(InterpolationError::InsufficientPoints {
-            order,
-            required: points,
-            available: xs.len(),
-        });
-    }
-
-    let located = locate_below(x, xs);
-    let first_fortran_index = located
-        .saturating_sub(order / 2)
-        .max(1)
-        .min(xs.len() - order);
-    let start = first_fortran_index - 1;
-    let end = start + points;
+    let start = interpolation_window_start(xs, order, x)?;
+    let end = start + order + 1;
     let x_window = &xs[start..end];
     let y_window = &ys[start..end];
 
@@ -398,8 +481,8 @@ where
     let first_x = xs[0];
     let mut nearest = 0;
     let mut nearest_distance = (x - first_x).abs();
-    let mut c = Vec::with_capacity(xs.len());
-    let mut d = Vec::with_capacity(xs.len());
+    let mut c = [T::default(); MAX_POLYNOMIAL_POINTS];
+    let mut d = c;
 
     for (index, (&x_value, &y_value)) in xs.iter().zip(ys.iter()).enumerate() {
         let distance = (x - x_value).abs();
@@ -407,8 +490,8 @@ where
             nearest = index;
             nearest_distance = distance;
         }
-        c.push(y_value);
-        d.push(y_value);
+        c[index] = y_value;
+        d[index] = y_value;
     }
 
     let mut value = ys[nearest];
@@ -509,6 +592,20 @@ mod tests {
     fn assert_complex_close(left: Complex, right: Complex) {
         assert_close(left.re, right.re);
         assert_close(left.im, right.im);
+    }
+
+    #[test]
+    fn prepared_cubic_windows_match_terpc_including_extrapolation() -> Result<(), InterpolationError>
+    {
+        let xs = [0.04, 0.07, 0.13, 0.3, 0.51, 0.97, 1.64];
+        let ys = xs.map(|x| Complex::new(2.1 * x - 0.7, x * x + 0.03));
+        for x in [
+            0.01, 0.04, 0.06, 0.09, 0.16, 0.31, 0.51, 0.95, 1.4, 1.64, 2.0,
+        ] {
+            let prepared = CubicWindow::new(&xs, x)?;
+            assert_eq!(prepared.value(&ys), terpc(&xs, &ys, 3, x)?.value);
+        }
+        Ok(())
     }
 
     #[test]

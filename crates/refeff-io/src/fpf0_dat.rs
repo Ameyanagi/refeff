@@ -163,14 +163,14 @@ pub fn fpf0_dat_string(data: &Fpf0DatData) -> Result<String> {
 /// Read FEFF `fpf0.dat` text from a file.
 pub fn read_fpf0_dat(path: impl AsRef<Path>) -> Result<Fpf0DatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_fpf0_dat(&text)
 }
 
 /// Write FEFF `fpf0.dat` text to a file.
 pub fn write_fpf0_dat(path: impl AsRef<Path>, data: &Fpf0DatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, fpf0_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, fpf0_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_oscillator_row<'a>(
@@ -262,9 +262,7 @@ fn next_nonempty_line<'a>(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 

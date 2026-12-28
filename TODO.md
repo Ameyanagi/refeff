@@ -289,72 +289,57 @@ pairs well with C-series.
 
 ## E. Performance & parallelism
 
-Ordering: E7 (benchmarks) should land first to quantify the rest. E2 → E1.
-Everything is per-module and parallelizable across workers.
+See [fresh calculation measurements](docs/FRESH_PERFORMANCE.md) for end-to-end
+timings, comparisons with FEFF10 and the individual module benchmarks.
 
 - [x] **E7 (P1, S)** Add realistic-size FMS benchmarks first.
-  Current FMS benches use 2-3 atoms / matrix order 8; real XANES clusters are
-  order thousands. Synthesize FCC/rocksalt clusters (~87 and ~177 atoms,
-  lmax=3 → orders ~1400/~2800): one LU solve, assembly alone, and an 8-energy
-  sweep. Prerequisite for judging E1–E5.
+  `core_tables/fms_realistic.rs` exercises synthetic 87-atom FCC and
+  177-atom rocksalt clusters with matrix orders 1,392 and 2,832.
+  `scripts/benchmark-fresh.py` measures the complete application.
 
 - [x] **E2 (P1, M)** Split energy-independent setup out of `fms_real_space_energy` into a reusable `FmsRealSpacePlan`.
-  `fms_driver_setup` rebuilds state kets / lmax tables / offsets on every one
-  of hundreds of energy points. Plan is built once, is `Sync`, and directly
-  enables E1. Keep the existing function as a thin wrapper.
+  A sweep shares state kets, angular limits, offsets, rotation schedules
+  and symmetry plans across energies. The single-energy entry point
+  constructs a plan for one call.
 
 - [x] **E1 (P1, M)** Parallelize per-energy FMS loops with rayon.
-  FEFF10's main speedup is MPI over energy points; the port runs all five
-  per-energy loops in `crates/refeff-engine/src/fms.rs` (lines ~1317, 1470, 1648,
-  1838, 2063) sequentially even though `fms_real_space_energy` is pure. Add a
-  core-level `fms_real_space_spectrum(plan, energies)` doing
-  `into_par_iter().map(...)`. Single highest-leverage performance change; no
-  algorithmic risk.
+  Real-space sweeps use ordered Rayon batches. The engine distributes
+  independent SCF centers across workers when their workspaces fit together.
 
 - [x] **E3 (P2, M)** Make heavy FMS intermediates opt-in.
-  `FmsRealSpaceEnergyResult` unconditionally returns pair tables, the full
-  N² free propagator, t-matrix, and system matrix; the CLI drops all of it
-  each iteration. Under a parallel loop this multiplies peak memory by thread
-  count. Flags → `Option<...>` fields, plus caller-provided scratch for the
-  system matrix.
+  The plan controls retention of pair tables, free propagator, T and system
+  matrices. Compact sweeps reuse scratch and bound concurrent matrix storage.
 
 - [x] **E4 (P2, S)** Eliminate per-call ndarray↔faer copies in refeff-linalg.
-  `Mat::from_fn` element-wise copies + RHS/solution copies on every solve,
-  thousands of avoidable N² copies per run. FMS matrices are already
-  column-major (`.f()` throughout) — add zero-copy
-  `MatRef::from_column_major_slice` paths and `*_solve_in_place` variants.
+  Contiguous column-major inputs can be borrowed by faer. Compact LU
+  overwrites disposable matrix and right-hand-side buffers. Strided
+  inputs keep a copying fallback.
 
 - [x] **E5 (P2, S)** Expose thread-count control (`--threads`, `REFEFF_THREADS`).
-  faer already multithreads the LU silently while everything else is serial;
-  HPC users need bounded, deterministic threads (SLURM). Build the rayon
-  global pool + `faer::set_global_parallelism`; `--threads 1` gives a
-  deterministic run for golden validation. Add
-  `refeff_linalg::set_parallelism` for library users.
+  Native calculations use independent Rayon pools and explicit per-call
+  faer settings. The compact LU kernel runs sequentially inside each worker.
+  WebAssembly uses one thread.
 
-- [ ] **E6 (P2, L)** Decouple GENFMT per-path evaluation from the sequential normalization chain.
-  `current_normalization` threading forces sequential evaluation of an
-  embarrassingly parallel loop over hundreds of paths, but normalization only
-  affects importance filtering. Split into parallel
-  `genfmt_ordinary_path_compute` + cheap serial `finalize_path_sequence`
-  keeping exact FEFF-order semantics and golden output.
+- [x] **E6 (P2, L)** Parallelize ordinary GENFMT path evaluation.
+  The first path establishes a positive normalization when the caller has
+  not supplied one. All later paths share it, including when the first path
+  was discarded. Bounded parallel batches preserve output and error order.
 
-- [ ] **E8 (P2, M)** Parallelize XSPH per-energy loops after hoisting the Fermi cache.
-  The only cross-iteration dependency in the loops at `xsph.rs:7029, 5123,
-  5463, 8558` is the lazily-populated `fermi_cache`. Compute it explicitly up
-  front (`xcpot_fermi_cache(...)`), then `into_par_iter()` the energy grid.
-  Independent of the FMS work.
+- [x] **E8 (P2, M)** Parallelize normal-potential XSPH phase and XSECT energy rows.
+  Each potential and spin has a separate Fermi cache. The first dynamic row
+  that supplies values initializes it. Static and many-pole rows need no
+  cache. Assemble radial records, Hubbard assignments and spectra in mesh
+  order. NRIXS and TDLDA use the same cache logic and still run serially.
 
-- [ ] **E9 (P3, L)** In-memory handoff cache (`RunContext`) for full runs.
-  `run_feff_to_dir` chains modules purely through the filesystem — `phase.bin`
-  is parsed 3+ times per run. Cache parsed handoff structs keyed by path,
-  populated when a stage writes; disk files still written for FEFF
-  compatibility. Also the seam for running independent modules (ldos, dmdw,
-  eels) concurrently. Coordinate with A3.
+- [x] **E9 (P3, L)** In-memory handoff cache for full runs.
+  Each calculation shares decoded APOT, POT, PHASE and GG when the payload
+  matches exactly. RAM staging retains FEFF formatting and publishes files
+  after success. The embedding API also supports entirely in-memory runs.
 
 - [ ] **E10 (P3, M)** Move the parallel Dirac channel solver out of `refeff-io/src/screen_dat.rs` into refeff-core.
-  The workspace's only rayon usage is a FOVRG solve loop inside a codec module
-  (io doing physics). Extract `fovrg_solve_channels` into refeff-core so pot
-  SCF / rhorrp can reuse it. Overlaps with B4.
+  The codec module contains a parallel FOVRG solve loop. Extract
+  `fovrg_solve_channels` into refeff-core so POT SCF and RHORRP can reuse it.
+  Overlaps with B4.
 
 ## F. Testing & parity infrastructure
 

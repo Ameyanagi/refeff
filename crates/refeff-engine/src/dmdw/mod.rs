@@ -1,13 +1,13 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use ndarray::{Array1, ArrayView2};
 use refeff_core::{
-    Complex, DMDW_ANGSTROM_TO_BOHR, DmdwLanczosCoefficients, DmdwLanczosPoleSpectrum,
-    DmdwPathDescriptor, DmdwPoleWeightedA2f, DmdwType2AtomGroup,
+    Complex, DMDW_ANGSTROM_TO_BOHR, DmdwLanczosCoefficients, DmdwLanczosPlan,
+    DmdwLanczosPoleSpectrum, DmdwPathDescriptor, DmdwPoleWeightedA2f, DmdwType2AtomGroup,
     dmdw_debye_waller_factors_from_poles, dmdw_expand_path_descriptor,
-    dmdw_expand_path_descriptors, dmdw_ir_dipole_seed_vector, dmdw_lanczos_coefficients,
-    dmdw_lanczos_pole_spectrum, dmdw_mass_weighted_dynamical_matrix,
+    dmdw_expand_path_descriptors, dmdw_ir_dipole_seed_vector, dmdw_mass_weighted_dynamical_matrix,
     dmdw_moment_summaries_from_poles, dmdw_path_motion, dmdw_project_seed_vector,
     dmdw_rigid_body_projection_modes, dmdw_self_energy_from_a2f_poles,
     dmdw_self_energy_grid_from_a2f_poles, dmdw_single_pole_einstein_summary,
@@ -48,7 +48,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 /// Whether a FEFF DMDW run can be satisfied from an existing `dmdw.out` cache.
 pub(crate) fn has_cached_dmdw_output(work_dir: &Path) -> Result<bool> {
     let output_path = work_dir.join("dmdw.out");
-    if !work_dir.join("dmdw.inp").is_file() || !output_path.is_file() {
+    if !work_dir.join("dmdw.inp").is_artifact() || !output_path.is_artifact() {
         return Ok(false);
     }
     let Ok(DmdwInput::Enabled(calculation)) = read_input(work_dir) else {
@@ -65,7 +65,7 @@ pub(crate) fn has_cached_dmdw_output(work_dir: &Path) -> Result<bool> {
 
 /// Whether FEFF DMDW can generate outputs from supported source handoffs.
 pub(crate) fn has_supported_dmdw_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("dmdw.inp").is_file() {
+    if !work_dir.join("dmdw.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(DmdwInput::Enabled(calculation)) = read_input(work_dir) else {
@@ -85,7 +85,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     };
 
     let output_path = work_dir.join("dmdw.out");
-    if output_path.is_file() {
+    if output_path.is_artifact() {
         match read_dmdw_out(&output_path)
             .with_context(|| format!("failed to read {}", output_path.display()))
         {
@@ -166,7 +166,7 @@ fn validate_present_dym_source_handoff(
     calculation: &DmdwCalculation,
 ) -> Result<()> {
     let path = work_dir.join(&calculation.dym_file);
-    if path.is_file() {
+    if path.is_artifact() {
         read_dym(&path).with_context(|| format!("failed to read {}", path.display()))?;
     }
     Ok(())
@@ -181,7 +181,7 @@ fn validate_declared_type2_coupling_source_handoffs(
     };
     let pds_path = work_dir.join(&options.pds_file);
     let a2f_path = work_dir.join(&options.a2f_file);
-    let pds = if pds_path.is_file() {
+    let pds = if pds_path.is_artifact() {
         Some(
             read_dmdw_coupling_table(&pds_path)
                 .with_context(|| format!("failed to read {}", pds_path.display()))?,
@@ -189,7 +189,7 @@ fn validate_declared_type2_coupling_source_handoffs(
     } else {
         None
     };
-    let a2f = if a2f_path.is_file() {
+    let a2f = if a2f_path.is_artifact() {
         Some(
             read_dmdw_coupling_table(&a2f_path)
                 .with_context(|| format!("failed to read {}", a2f_path.display()))?,
@@ -206,7 +206,7 @@ fn validate_declared_type2_coupling_source_handoffs(
 
 fn dym_source_handoff_is_parseable(work_dir: &Path, file_name: &str) -> bool {
     let path = work_dir.join(file_name);
-    path.is_file() && read_dym(&path).is_ok()
+    path.is_artifact() && read_dym(&path).is_ok()
 }
 
 fn type2_coupling_source_handoff_is_parseable(
@@ -218,7 +218,7 @@ fn type2_coupling_source_handoff_is_parseable(
     };
     let pds_path = work_dir.join(&options.pds_file);
     let a2f_path = work_dir.join(&options.a2f_file);
-    if !pds_path.is_file() || !a2f_path.is_file() {
+    if !pds_path.is_artifact() || !a2f_path.is_artifact() {
         return false;
     }
     let Ok(pds) = read_dmdw_coupling_table(&pds_path) else {
@@ -261,12 +261,15 @@ fn generate_dmdw_output(work_dir: &Path, calculation: &DmdwCalculation) -> Resul
     let dym_path = work_dir.join(&calculation.dym_file);
     let dym =
         read_dym(&dym_path).with_context(|| format!("failed to read {}", dym_path.display()))?;
+    let matrix =
+        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
+    let plan = DmdwLanczosPlan::new(matrix.matrix, pole_count)?;
     let sections = match calculation.calculation_type {
-        0 => generate_type0_sections(&dym, calculation, pole_count, temperatures.view())?,
-        1 => generate_type1_sections(&dym, calculation, pole_count, temperatures.view())?,
-        3 => generate_type3_sections(&dym, calculation, pole_count, temperatures.view())?,
-        4 => generate_type4_sections(&dym, calculation, pole_count)?,
-        5 => generate_type5_sections(&dym, calculation, pole_count)?,
+        0 => generate_type0_sections(&dym, calculation, &plan, temperatures.view())?,
+        1 => generate_type1_sections(&dym, calculation, &plan, temperatures.view())?,
+        3 => generate_type3_sections(&dym, calculation, &plan, temperatures.view())?,
+        4 => generate_type4_sections(&dym, calculation, &plan)?,
+        5 => generate_type5_sections(&dym, calculation, &plan)?,
         branch => {
             bail!(
                 "DMDW run type {branch} is not supported by FEFF DMDW; allowed values are 0 through 5"
@@ -347,12 +350,10 @@ fn dmdw_descriptors(calculation: &DmdwCalculation) -> Vec<DmdwPathDescriptor> {
 fn generate_type0_sections(
     dym: &DymData,
     calculation: &DmdwCalculation,
-    pole_count: usize,
+    plan: &DmdwLanczosPlan,
     temperatures: ndarray::ArrayView1<'_, f64>,
 ) -> Result<Vec<DmdwOutSection>> {
     let positions = dym.coordinates.cartesian_positions();
-    let matrix =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
     let rigid_modes = dmdw_rigid_body_projection_modes(positions.view(), dym.atomic_masses.view())?;
     let descriptors = dmdw_descriptors(calculation);
     let expanded_paths = dmdw_expand_path_descriptors(positions.view(), &descriptors)?;
@@ -364,13 +365,7 @@ fn generate_type0_sections(
             motion.initial_vector.view(),
             rigid_modes.projection_modes.view(),
         )?;
-        let coefficients =
-            dmdw_lanczos_coefficients(matrix.matrix.view(), seed.view(), pole_count)?;
-        let spectrum = dmdw_lanczos_pole_spectrum(
-            pole_count,
-            coefficients.alpha.view(),
-            coefficients.beta.view(),
-        )?;
+        let (coefficients, spectrum) = plan.solve(seed.view())?;
         let sigma2 = dmdw_debye_waller_factors_from_poles(
             temperatures,
             motion.reduced_mass,
@@ -406,12 +401,10 @@ fn generate_type0_sections(
 fn generate_type3_sections(
     dym: &DymData,
     calculation: &DmdwCalculation,
-    pole_count: usize,
+    plan: &DmdwLanczosPlan,
     temperatures: ndarray::ArrayView1<'_, f64>,
 ) -> Result<Vec<DmdwOutSection>> {
     let positions = dym.coordinates.cartesian_positions();
-    let matrix =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
     let rigid_modes = dmdw_rigid_body_projection_modes(positions.view(), dym.atomic_masses.view())?;
     let descriptors = dmdw_descriptors(calculation);
     let expanded_paths = dmdw_expand_path_descriptors(positions.view(), &descriptors)?;
@@ -427,13 +420,7 @@ fn generate_type3_sections(
                 perturbation,
                 rigid_modes.projection_modes.view(),
             )?;
-            let coefficients =
-                dmdw_lanczos_coefficients(matrix.matrix.view(), seed.view(), pole_count)?;
-            let spectrum = dmdw_lanczos_pole_spectrum(
-                pole_count,
-                coefficients.alpha.view(),
-                coefficients.beta.view(),
-            )?;
+            let (coefficients, spectrum) = plan.solve(seed.view())?;
             let u2 = dmdw_debye_waller_factors_from_poles(
                 temperatures,
                 reduced_mass,
@@ -468,12 +455,10 @@ fn generate_type3_sections(
 fn generate_type1_sections(
     dym: &DymData,
     calculation: &DmdwCalculation,
-    pole_count: usize,
+    plan: &DmdwLanczosPlan,
     temperatures: ndarray::ArrayView1<'_, f64>,
 ) -> Result<Vec<DmdwOutSection>> {
     let positions = dym.coordinates.cartesian_positions();
-    let matrix =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
     let rigid_modes = dmdw_rigid_body_projection_modes(positions.view(), dym.atomic_masses.view())?;
     let atom_paths = dmdw_single_atom_paths(positions.view(), calculation)?;
     let mut sections = Vec::new();
@@ -488,13 +473,7 @@ fn generate_type1_sections(
                 perturbation,
                 rigid_modes.projection_modes.view(),
             )?;
-            let coefficients =
-                dmdw_lanczos_coefficients(matrix.matrix.view(), seed.view(), pole_count)?;
-            let spectrum = dmdw_lanczos_pole_spectrum(
-                pole_count,
-                coefficients.alpha.view(),
-                coefficients.beta.view(),
-            )?;
+            let (coefficients, spectrum) = plan.solve(seed.view())?;
             let free_energy_j_per_mol = dmdw_vibrational_free_energy_from_poles(
                 temperatures,
                 spectrum.angular_frequencies.view(),
@@ -529,11 +508,9 @@ fn generate_type1_sections(
 fn generate_type4_sections(
     dym: &DymData,
     calculation: &DmdwCalculation,
-    pole_count: usize,
+    plan: &DmdwLanczosPlan,
 ) -> Result<Vec<DmdwOutSection>> {
     let positions = dym.coordinates.cartesian_positions();
-    let matrix =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
     let path = dmdw_first_ir_path(positions.view(), calculation)?;
     let motion = dmdw_path_motion(positions.view(), dym.atomic_masses.view(), &path.atoms)?;
     let dipole_derivatives = dym
@@ -541,12 +518,7 @@ fn generate_type4_sections(
         .as_ref()
         .context("DMDW run type 4 requires a type 3 .dym file with dipole derivatives")?;
     let seed = dmdw_ir_dipole_seed_vector(dym.atomic_masses.view(), dipole_derivatives.view())?;
-    let coefficients = dmdw_lanczos_coefficients(matrix.matrix.view(), seed.view(), pole_count)?;
-    let spectrum = dmdw_lanczos_pole_spectrum(
-        pole_count,
-        coefficients.alpha.view(),
-        coefficients.beta.view(),
-    )?;
+    let (coefficients, spectrum) = plan.solve(seed.view())?;
 
     let mut section = DmdwOutSection::new(DmdwOutSubject::PathIndices(
         path.atoms.iter().map(|atom| atom + 1).collect(),
@@ -558,11 +530,9 @@ fn generate_type4_sections(
 fn generate_type5_sections(
     dym: &DymData,
     calculation: &DmdwCalculation,
-    pole_count: usize,
+    plan: &DmdwLanczosPlan,
 ) -> Result<Vec<DmdwOutSection>> {
     let positions = dym.coordinates.cartesian_positions();
-    let matrix =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())?;
     let rigid_modes = dmdw_rigid_body_projection_modes(positions.view(), dym.atomic_masses.view())?;
     let atom_paths = dmdw_single_atom_paths(positions.view(), calculation)?;
     let mut sections = Vec::new();
@@ -578,13 +548,7 @@ fn generate_type5_sections(
                 perturbation,
                 rigid_modes.projection_modes.view(),
             )?;
-            let coefficients =
-                dmdw_lanczos_coefficients(matrix.matrix.view(), seed.view(), pole_count)?;
-            let spectrum = dmdw_lanczos_pole_spectrum(
-                pole_count,
-                coefficients.alpha.view(),
-                coefficients.beta.view(),
-            )?;
+            let (coefficients, spectrum) = plan.solve(seed.view())?;
 
             let mut section = DmdwOutSection::new(DmdwOutSubject::AtomIndex {
                 indices: vec![atom + 1],
@@ -901,7 +865,7 @@ fn write_generated_sidecars(
 
 fn read_input(work_dir: &Path) -> Result<DmdwInput> {
     let input_path = work_dir.join("dmdw.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     DmdwInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))

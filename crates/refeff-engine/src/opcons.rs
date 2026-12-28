@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -26,7 +27,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 /// rejected rather than silently replaced.
 pub(crate) fn has_complete_table_inputs(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("opcons.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -59,7 +60,7 @@ pub(crate) fn has_complete_table_inputs(work_dir: &Path) -> Result<bool> {
         let symbol = atomic_symbol(atomic_number)
             .with_context(|| format!("invalid OPCONS atomic number {atomic_number}"))?;
         let path = work_dir.join(format!("opcons{symbol}.dat"));
-        if path.is_file() {
+        if path.is_artifact() {
             if read_opcons_epsilon_table(work_dir, atomic_number).is_err() {
                 return Ok(false);
             }
@@ -80,10 +81,17 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let pot_state = read_optional_pot_bin(work_dir)?;
     let atomic_numbers = opcons_atomic_numbers(work_dir, pot_state.as_ref())?;
     let weights = opcons_number_densities(&input, pot_state.as_ref(), atomic_numbers.len())?;
-    let tables = atomic_numbers
-        .iter()
-        .map(|&atomic_number| load_or_generate_opcons_epsilon_table(work_dir, atomic_number))
-        .collect::<Result<Vec<_>>>()?;
+    // Multiple potentials of the same element read the same source file.
+    // Keep separate components because AddEps preserves duplicate grid rows.
+    let mut tables = Vec::<EpsilonTable>::with_capacity(atomic_numbers.len());
+    for (index, &number) in atomic_numbers.iter().enumerate() {
+        let table = if let Some(first) = atomic_numbers[..index].iter().position(|&z| z == number) {
+            tables[first].clone()
+        } else {
+            load_or_generate_opcons_epsilon_table(work_dir, number)?
+        };
+        tables.push(table);
+    }
     let combined = combine_epsilon_tables(&tables, &weights)
         .context("failed to combine OPCONS epsilon tables")?;
 
@@ -104,7 +112,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 
 fn read_input(work_dir: &Path) -> Result<OpconsInput> {
     let input_path = work_dir.join("opcons.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     OpconsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -112,7 +120,7 @@ fn read_input(work_dir: &Path) -> Result<OpconsInput> {
 
 fn read_optional_pot_bin(work_dir: &Path) -> Result<Option<PotBinData>> {
     let path = work_dir.join("pot.bin");
-    if path.is_file() {
+    if path.is_artifact() {
         Ok(Some(read_pot_bin(&path).with_context(|| {
             format!("failed to read {}", path.display())
         })?))
@@ -127,14 +135,14 @@ fn opcons_atomic_numbers(work_dir: &Path, pot_state: Option<&PotBinData>) -> Res
     }
 
     let path = work_dir.join("pot.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return opcons_atomic_numbers_from_feff_input(work_dir);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {} for OPCONS components", path.display()))?;
     let input = match PotInput::parse_str(&path, &text) {
         Ok(input) => input,
-        Err(error) if work_dir.join("feff.inp").is_file() => {
+        Err(error) if work_dir.join("feff.inp").is_artifact() => {
             return opcons_atomic_numbers_from_feff_input(work_dir).with_context(|| {
                 format!(
                     "failed to parse {} for OPCONS components: {error}",
@@ -264,7 +272,7 @@ fn read_opcons_epsilon_table(work_dir: &Path, atomic_number: usize) -> Result<Ep
     let symbol = atomic_symbol(atomic_number)
         .with_context(|| format!("invalid OPCONS atomic number {atomic_number}"))?;
     let path = work_dir.join(format!("opcons{symbol}.dat"));
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     parse_opcons_epsilon_table(&path, &text)
 }
@@ -276,7 +284,7 @@ fn load_or_generate_opcons_epsilon_table(
     let symbol = atomic_symbol(atomic_number)
         .with_context(|| format!("invalid OPCONS atomic number {atomic_number}"))?;
     let path = work_dir.join(format!("opcons{symbol}.dat"));
-    if path.is_file() {
+    if path.is_artifact() {
         return read_opcons_epsilon_table(work_dir, atomic_number);
     }
 
@@ -343,7 +351,7 @@ fn write_opcons_epsilon_table(path: &Path, table: &EpsilonTable) -> Result<()> {
         // retain the same ten significant digits as FEFF's source-table write.
         writeln!(out, "{energy:20.9E} {epsilon1:20.9E} {epsilon2:20.9E}")?;
     }
-    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn parse_feff_f64(path: &Path, line: usize, field: &str, token: &str) -> Result<f64> {
@@ -366,7 +374,7 @@ fn write_epsilon_dat(path: &Path, combined: &CombinedEpsilon) -> Result<()> {
     {
         writeln!(out, "{energy:22.15E} {epsilon1:22.15E} {epsilon2:22.15E}")?;
     }
-    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]

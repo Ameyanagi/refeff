@@ -626,9 +626,21 @@ pub(super) fn validate_scattering_green_input(
         validate_scalar("second_phase.real", index, value.re)?;
         validate_scalar("second_phase.imag", index, value.im)?;
     }
-    for (index, value) in input.scattering_matrix.iter().enumerate() {
-        validate_scalar("scattering_matrix.real", index, value.re)?;
-        validate_scalar("scattering_matrix.imag", index, value.im)?;
+    // The energy axis is usually contiguous in FEFF arrays. Check in storage
+    // order when possible, retaining logical indices for error reporting.
+    if !input
+        .scattering_matrix
+        .as_slice_memory_order()
+        .is_some_and(|values| {
+            values
+                .iter()
+                .all(|value| value.re.is_finite() && value.im.is_finite())
+        })
+    {
+        for (index, value) in input.scattering_matrix.iter().enumerate() {
+            validate_scalar("scattering_matrix.real", index, value.re)?;
+            validate_scalar("scattering_matrix.imag", index, value.im)?;
+        }
     }
     Ok((energy, angular, state_count))
 }

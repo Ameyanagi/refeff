@@ -551,6 +551,45 @@ fn builds_ordinary_transition_matrices_from_handoff_setups() -> Result<()> {
 }
 
 #[test]
+fn ordinary_path_plan_matches_batch_setup_for_changing_geometry() -> Result<()> {
+    let phase = sample_phase_bin_data();
+    let genfmt = sample_genfmt_input();
+    let paths = [sample_genfmt_path(), sample_nstar_genfmt_path()];
+    for (polarization, spin) in [(0, 1), (1, 1), (0, 2)] {
+        let mut global = sample_global_input();
+        global.control.ipol = polarization;
+        global.control.ispin = spin;
+        let plan = GenfmtOrdinaryPathPlan::new(&genfmt, &global, &phase)?;
+        let b = genfmt_ordinary_transition_b_matrix_from_handoffs(&global, &phase)?;
+        assert_eq!(&b, plan.transition_b_matrix());
+        let setups = genfmt_ordinary_path_setups_from_handoffs(&genfmt, &global, &phase, &paths)?;
+        let matrices =
+            genfmt_ordinary_transition_matrices_from_handoff_setups(&global, &phase, &setups, &b)?;
+        for (i, path) in paths.iter().enumerate() {
+            let setup = plan.path_setup(path.positions_bohr.view())?;
+            assert_eq!(setup, setups[i]);
+            assert_eq!(plan.transition_matrices(&setup)?, matrices[i]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_path_plan_validates_phase_once_and_checks_each_geometry() -> Result<()> {
+    let mut phase = sample_phase_bin_data();
+    let genfmt = sample_genfmt_input();
+    let global = sample_global_input();
+    let plan = GenfmtOrdinaryPathPlan::new(&genfmt, &global, &phase)?;
+    phase.potentials[0].phase_shifts[(0, 0, 0)].re = f64::NAN;
+    assert!(GenfmtOrdinaryPathPlan::new(&genfmt, &global, &phase).is_err());
+    let mut path = sample_genfmt_path();
+    plan.path_setup(path.positions_bohr.view())?;
+    path.positions_bohr[(0, 1)] = f64::NAN;
+    assert!(plan.path_setup(path.positions_bohr.view()).is_err());
+    Ok(())
+}
+
+#[test]
 fn extracts_ordinary_genfmt_spin_radial_factors_from_phase_bin() -> Result<()> {
     let phase = legacy_phase_bin_data();
     let factors = genfmt_ordinary_spin_radial_factors_from_phase(&phase)?;

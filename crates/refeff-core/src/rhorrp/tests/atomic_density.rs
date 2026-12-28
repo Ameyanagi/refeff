@@ -2366,6 +2366,30 @@ fn integrate_density_matches_feff_reference() -> Result<(), RhorrpError> {
 }
 
 #[test]
+fn integrate_density_preserves_logical_order_for_strided_views() -> Result<(), RhorrpError> {
+    let (energies, density) = reference_density_integration_inputs();
+    let input = RhorrpDensityIntegrationInput {
+        energies_hartree: energies.view(),
+        energy_density: density.view(),
+        real_axis_count: 6,
+        chemical_potential_hartree: 0.045,
+        temperature_hartree: 0.0035,
+        chemical_potential_override_hartree: None,
+    };
+    let reversed = Array1::from_iter(density.iter().rev().copied());
+    let strided = reversed.slice_axis(Axis(0), Slice::new(0, None, -1));
+    assert!(strided.as_slice().is_none());
+    assert_eq!(
+        rhorrp_integrate_density(input)?,
+        rhorrp_integrate_density(RhorrpDensityIntegrationInput {
+            energy_density: strided,
+            ..input
+        })?
+    );
+    Ok(())
+}
+
+#[test]
 fn integrate_density_rejects_invalid_inputs() {
     let (energies, energy_density) = reference_density_integration_inputs();
 

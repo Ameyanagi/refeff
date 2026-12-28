@@ -84,7 +84,7 @@ pub fn parse_cif(text: &str) -> Result<CifDocument> {
 /// Read and parse CIF text from a file.
 pub fn read_cif(path: impl AsRef<Path>) -> Result<CifDocument> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_cif(&text)
 }
 

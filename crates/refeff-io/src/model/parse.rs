@@ -42,9 +42,7 @@ pub(super) fn parse_logical(line: &FeffLine, value: &str) -> Result<bool> {
 }
 
 pub(super) fn parse_f64(line: &FeffLine, value: &str) -> Result<f64> {
-    value
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(value)
         .map_err(|_| parse_error(line, format!("invalid float {value:?}")))
 }
 

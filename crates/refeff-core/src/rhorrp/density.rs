@@ -1,17 +1,21 @@
 use ndarray::{ArrayView3, Axis};
 
 use crate::interpolation::{locate_below, polynomial_interpolate};
-use crate::{Complex, ComplexVec, Real};
+use crate::{Complex, ComplexVec, Real, Vector3};
 
 use super::constants::{
     ATOMIC_DENSITY_CUTOFF_SQUARED, ATOMIC_DENSITY_INTERPOLATION_ORDER, ATOMIC_DENSITY_MIN_RADIUS,
 };
-use super::greens::{rhorrp_effective_temperature_hartree, rhorrp_pair_energy_density};
-use super::integration::rhorrp_integrate_density;
-use super::nearest::rhorrp_nearest_atom;
+use super::greens::{
+    PairFactors, pair_energy_density, rhorrp_effective_temperature_hartree,
+    rhorrp_energy_prefactor, rhorrp_pair_energy_density, scattering_phases,
+};
+use super::integration::{DensityContour, rhorrp_integrate_density};
+use super::nearest::{nearest_atom_unchecked, rhorrp_nearest_atom};
 use super::types::{
-    RhorrpAtomicDensityInput, RhorrpDensityIntegrationInput, RhorrpError, RhorrpNearestAtomInput,
-    RhorrpPairEnergyDensityInput, RhorrpPointDensityFromTablesInput, RhorrpPointDensityInput,
+    RhorrpAtomicDensityInput, RhorrpDensityIntegrationInput, RhorrpEnergyPrefactorInput,
+    RhorrpError, RhorrpNearestAtomInput, RhorrpPairEnergyDensityInput,
+    RhorrpPointDensityFromTablesInput, RhorrpPointDensityInput,
     RhorrpPointEnergyDensityFromTablesInput, RhorrpPointEnergyDensityInput,
     RhorrpPointPairDensityFromTablesInput, RhorrpPointPairDensityInput,
     RhorrpPointPairEnergyDensityFromTablesInput, RhorrpPointPairEnergyDensityInput,
@@ -20,7 +24,7 @@ use super::types::{
 use super::validation::{
     validate_atomic_density_input, validate_point_density_input,
     validate_point_energy_density_input, validate_point_pair_density_input,
-    validate_point_pair_energy_density_input, validate_scalar,
+    validate_point_pair_energy_density_input, validate_scalar, validate_vector,
 };
 
 /// Port of FEFF `atomic_density`.
@@ -267,35 +271,154 @@ pub fn rhorrp_point_pair_density_from_tables(
     })
 }
 
+/// COMPTON samples many point pairs on the same contour. Its first point
+/// must lie in the central Voronoi cell, so only the second potential varies.
+pub(crate) struct CentralDensity<'a> {
+    input: RhorrpPointPairEnergyDensityInput<'a>,
+    contour: DensityContour,
+    weights: Vec<Complex>,
+    prefactors: Vec<Complex>,
+    phases: Option<Vec<Vec<Complex>>>,
+}
+
+impl<'a> CentralDensity<'a> {
+    pub(crate) fn new(mut input: RhorrpPointPairDensityInput<'a>) -> Result<Self, RhorrpError> {
+        input.restrict_first_point_to_central_voronoi = true;
+        validate_point_pair_density_input(input)?;
+        let contour = DensityContour::new(
+            input.energies_hartree,
+            input.real_axis_count,
+            input.chemical_potential_hartree,
+            rhorrp_effective_temperature_hartree(input.temperature_hartree)?,
+            input.chemical_potential_override_hartree,
+        )?;
+        let input = input.energy_density_input();
+        let prefactors = input
+            .energies_hartree
+            .iter()
+            .map(|&energy_hartree| {
+                rhorrp_energy_prefactor(RhorrpEnergyPrefactorInput {
+                    energy_hartree,
+                    reference_energy_hartree: input.reference_energy_hartree,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        // Validate immutable values once. On nonfinite input the scalar
+        // path reports the exact field and logical index of the first
+        // affected pair, even if other atom blocks are unused.
+        let valid = input.phase.iter().all(|z| z.is_finite())
+            && [
+                input.diagonal_scattering_matrices,
+                input.central_scattering_matrices,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|gg| gg.iter().all(|z| z.is_finite()));
+        let phases = valid.then(|| {
+            let central = input.phase.index_axis(Axis(2), input.atom_potentials[0]);
+            input
+                .phase
+                .axis_iter(Axis(2))
+                .map(|other| scattering_phases(central, other))
+                .collect()
+        });
+        Ok(Self {
+            input,
+            weights: contour.weights(input.energies_hartree.len()),
+            contour,
+            prefactors,
+            phases,
+        })
+    }
+
+    pub(crate) fn sample_line(
+        &self,
+        first_points: &[Vector3],
+        second_point: Vector3,
+        samples: &mut [Real],
+    ) -> Result<(), RhorrpError> {
+        validate_vector("point_pair_energy_density_second_point", second_point)?;
+        // The first point is either on the central atom or has zero
+        // weight. All nonzero pairs therefore use the same GG block.
+        let project = first_points.len() >= 8 && self.phases.is_some();
+        let mut column = None;
+        for (&first_point, value) in first_points.iter().zip(samples) {
+            validate_vector("point_pair_energy_density_first_point", first_point)?;
+            let input = RhorrpPointPairEnergyDensityInput {
+                first_point,
+                second_point,
+                ..self.input
+            };
+            let Some((pair, potential)) = select_pair(input)? else {
+                *value = 0.;
+                continue;
+            };
+            let factors = self.phases.as_ref().map(|phases| PairFactors {
+                prefactor: &self.prefactors,
+                phases: &phases[potential],
+                column: project.then_some(&mut column),
+            });
+            let density = pair_energy_density(pair, factors)?;
+            *value = if project {
+                let sum = self
+                    .weights
+                    .iter()
+                    .zip(&density)
+                    .map(|(&weight, &sample)| (weight * sample).im)
+                    .sum::<Real>();
+                validate_scalar("integrated_density", 0, sum)?;
+                sum
+            } else {
+                self.contour.integrate(density.view())?
+            };
+        }
+        Ok(())
+    }
+}
+
 fn rhorrp_point_pair_energy_density_after_validation(
     input: RhorrpPointPairEnergyDensityInput<'_>,
 ) -> Result<ComplexVec, RhorrpError> {
-    let first = rhorrp_nearest_atom(RhorrpNearestAtomInput {
-        point: input.first_point,
-        atom_positions: input.atom_positions,
-        atom_potentials: input.atom_potentials,
-        fms_atom_count: input.fms_atom_count,
-    })?;
-    if input.restrict_first_point_to_central_voronoi && first.atom_index != 0 {
-        return Ok(ComplexVec::zeros(input.energies_hartree.len()));
+    match select_pair(input)? {
+        Some((pair, _)) => rhorrp_pair_energy_density(pair),
+        None => Ok(ComplexVec::zeros(input.energies_hartree.len())),
     }
-    let second = rhorrp_nearest_atom(RhorrpNearestAtomInput {
-        point: input.second_point,
-        atom_positions: input.atom_positions,
-        atom_potentials: input.atom_potentials,
-        fms_atom_count: input.fms_atom_count,
-    })?;
+}
+
+fn select_pair(
+    input: RhorrpPointPairEnergyDensityInput<'_>,
+) -> Result<Option<(RhorrpPairEnergyDensityInput<'_>, usize)>, RhorrpError> {
+    let atoms = input.fms_atom_count.unwrap_or(input.atom_positions.nrows());
+    let nearest =
+        |point| nearest_atom_unchecked(point, input.atom_positions, input.atom_potentials, atoms);
+    let first = nearest(input.first_point)?;
+    if input.restrict_first_point_to_central_voronoi && first.atom_index != 0 {
+        return Ok(None);
+    }
+    let second = nearest(input.second_point)?;
 
     let first_potential = first.potential_index;
     let second_potential = second.potential_index;
-    let first_regular_large = input.regular_large.index_axis(Axis(3), first_potential);
-    let first_irregular_large = input.irregular_large.index_axis(Axis(3), first_potential);
-    let first_regular_small = input.regular_small.index_axis(Axis(3), first_potential);
-    let first_irregular_small = input.irregular_small.index_axis(Axis(3), first_potential);
-    let second_regular_large = input.regular_large.index_axis(Axis(3), second_potential);
-    let second_regular_small = input.regular_small.index_axis(Axis(3), second_potential);
-    let first_phase = input.phase.index_axis(Axis(2), first_potential);
-    let second_phase = input.phase.index_axis(Axis(2), second_potential);
+    let first_regular_large = input
+        .regular_large
+        .index_axis_move(Axis(3), first_potential);
+    let first_irregular_large = input
+        .irregular_large
+        .index_axis_move(Axis(3), first_potential);
+    let first_regular_small = input
+        .regular_small
+        .index_axis_move(Axis(3), first_potential);
+    let first_irregular_small = input
+        .irregular_small
+        .index_axis_move(Axis(3), first_potential);
+    let second_regular_large = input
+        .regular_large
+        .index_axis_move(Axis(3), second_potential);
+    let second_regular_small = input
+        .regular_small
+        .index_axis_move(Axis(3), second_potential);
+    let first_phase = input.phase.index_axis_move(Axis(2), first_potential);
+    let second_phase = input.phase.index_axis_move(Axis(2), second_potential);
     let same_atom = first.atom_index == second.atom_index;
     let scattering_matrix =
         rhorrp_select_scattering_matrix(RhorrpScatteringMatrixSelectionInput {
@@ -305,25 +428,28 @@ fn rhorrp_point_pair_energy_density_after_validation(
             central_scattering_matrices: input.central_scattering_matrices,
         })?;
 
-    rhorrp_pair_energy_density(RhorrpPairEnergyDensityInput {
-        energies_hartree: input.energies_hartree,
-        reference_energy_hartree: input.reference_energy_hartree,
-        first_regular_large,
-        first_irregular_large,
-        first_regular_small,
-        first_irregular_small,
-        second_regular_large,
-        second_regular_small,
-        first_phase,
-        second_phase,
-        scattering_matrix,
-        same_atom,
-        first_displacement: first.displacement,
-        second_displacement: second.displacement,
-        radial_x0: input.radial_x0,
-        radial_dx: input.radial_dx,
-        radial_count: input.radial_count,
-    })
+    Ok(Some((
+        RhorrpPairEnergyDensityInput {
+            energies_hartree: input.energies_hartree,
+            reference_energy_hartree: input.reference_energy_hartree,
+            first_regular_large,
+            first_irregular_large,
+            first_regular_small,
+            first_irregular_small,
+            second_regular_large,
+            second_regular_small,
+            first_phase,
+            second_phase,
+            scattering_matrix,
+            same_atom,
+            first_displacement: first.displacement,
+            second_displacement: second.displacement,
+            radial_x0: input.radial_x0,
+            radial_dx: input.radial_dx,
+            radial_count: input.radial_count,
+        },
+        second_potential,
+    )))
 }
 
 /// Select the FEFF RHORRP scattering matrix for one nearest-atom pair.

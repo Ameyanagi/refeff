@@ -88,9 +88,9 @@ reporting the fastest run.
 
 Cancellation is cooperative. It is checked at scheduler, SCF and FMS energy
 boundaries; an active matrix factorization must return before it can stop.
-A calculation owns its Rayon pool. ReFEFF serializes its faer set/run/restore
-scope because faer's high-level APIs read a global policy; unrelated faer users
-must coordinate externally. Recompute replaces the entire output directory.
+The September implementation serialized changes to faer's global policy.
+Current runners use [per-call parallelism](EMBEDDING_ROADMAP.md) with
+independent Rayon pools. Recompute replaces the entire output directory.
 
 `REFEFF_CACHE=provenance` opts into fingerprint validation. Unset or `audit` uses
 legacy regeneration comparisons. Fast hits restore the cached stage’s generated-file
@@ -137,7 +137,8 @@ parity evidence** for the tested revision. It verifies source revision,
 toolchain, reference revision, complete inventory, every bundled input hash and
 the complete successful local readiness audit,
 then produces the `release-parity-evidence` artifact. Supply that successful run
-ID to the publish workflow. Publishing repeats ordinary CI and source-only
+ID to the publish workflow. Publishing now requires a complete, successful
+CI run on `main` for that exact revision. It repeats the source-only
 module, compatibility and evidence-reference checks. Fixture presence and
 provenance remain mandatory in the bundled local audit; the publishing runner
 does not contain those fixtures. Schema version 2 rejects old evidence without

@@ -427,26 +427,26 @@ fn split_module_log_lines(text: &str) -> (Vec<String>, Vec<String>) {
 /// Write FEFF `log.dat` text to a file.
 pub fn write_log_dat(path: impl AsRef<Path>, data: &LogDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, log_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, log_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write a FEFF raw module log to a file.
 pub fn write_module_log_dat(path: impl AsRef<Path>, data: &ModuleLogData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, module_log_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, module_log_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `log.dat` text from a file.
 pub fn read_log_dat(path: impl AsRef<Path>) -> Result<LogDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_log_dat(&text)
 }
 
 /// Read a FEFF raw module log from a file.
 pub fn read_module_log_dat(path: impl AsRef<Path>) -> Result<ModuleLogData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_module_log_dat(&text)
 }
 

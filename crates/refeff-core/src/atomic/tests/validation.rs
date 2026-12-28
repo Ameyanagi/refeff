@@ -3,6 +3,22 @@
 use super::*;
 
 #[test]
+fn finite_checks_report_the_first_invalid_value_in_logical_order() {
+    let mut matrix = Array2::zeros((4, 3).f());
+    matrix[(1, 2)] = Real::INFINITY;
+    matrix[(2, 0)] = Real::NAN;
+    assert!(matches!(
+        validate_finite_matrix("orbital", matrix.view()),
+        Err(AtomMathError::NonFiniteScalar { field: "orbital", value }) if value == Real::INFINITY
+    ));
+    let vector = Array1::from_vec(vec![Real::NAN, 0.0, Real::INFINITY]);
+    assert!(matches!(
+        validate_finite_vector("density", vector.slice_axis(Axis(0), Slice::new(0, None, -1))),
+        Err(AtomMathError::NonFiniteScalar { field: "density", value }) if value == Real::INFINITY
+    ));
+}
+
+#[test]
 fn atom_helper_kernels_reject_invalid_inputs() {
     assert!(matches!(
         atomic_polynomial_product_coefficient(&[1.0], &[2.0], 2),

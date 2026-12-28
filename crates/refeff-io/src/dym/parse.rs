@@ -78,7 +78,7 @@ pub fn parse_dym(text: &str) -> Result<DymData> {
 /// Read FEFF `.dym` text from a file.
 pub fn read_dym(path: impl AsRef<Path>) -> Result<DymData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dym(&text)
 }
 

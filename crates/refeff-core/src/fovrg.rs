@@ -8,7 +8,7 @@ use ndarray::{Array1, Array2, ArrayView1};
 use crate::{
     Complex, ComplexVec, Real, RealMat,
     angular::wigner_3j,
-    bessel::{besjh, besjn},
+    bessel::{SphericalBesselValue, dirac_bessel, dirac_hankel},
 };
 
 // `diff.f90` uses unsuffixed Fortran real literals in these stencils. Preserve

@@ -102,17 +102,38 @@ pub fn besjh(x: Complex, max_l: usize) -> Result<SphericalHankel, BesselError> {
 /// Compute FEFF spherical Bessel `j_l(x)` and Hankel values.
 pub fn spherical_bessel_j_h(x: Complex, max_l: usize) -> Result<SphericalHankel, BesselError> {
     validate_besjh_argument(x)?;
+    hankel_tables(x, max_l, None)
+}
 
+/// SCREEN and flat-potential propagation need all three tables at the
+/// same argument. BESJN has the stricter domain, so check it once.
+pub(crate) fn besjnh(
+    x: Complex,
+    max_l: usize,
+) -> Result<(SphericalHankel, Vec<Complex>), BesselError> {
+    validate_besjn_argument(x)?;
+    let mut y = Vec::with_capacity(max_l + 1);
+    let hankel = hankel_tables(x, max_l, Some(&mut y))?;
+    Ok((hankel, y))
+}
+
+fn hankel_tables(
+    x: Complex,
+    max_l: usize,
+    neumann: Option<&mut Vec<Complex>>,
+) -> Result<SphericalHankel, BesselError> {
     let (j, h) = if is_large_argument(x) {
-        spherical_j_h_asymptotic(x, max_l)
+        spherical_j_h_asymptotic(x, max_l, neumann)
     } else {
         let (j, y) = spherical_j_y_values(x, max_l)?;
+        if let Some(values) = neumann {
+            values.extend_from_slice(&y);
+        }
         let imaginary_unit = Complex::new(0.0, 1.0);
-        let h = y
-            .iter()
-            .zip(j.iter())
-            .map(|(&y_value, &j_value)| -y_value + imaginary_unit * j_value)
-            .collect();
+        let mut h = y;
+        for (value, &j_value) in h.iter_mut().zip(&j) {
+            *value = -*value + imaginary_unit * j_value;
+        }
         (j, h)
     };
 
@@ -141,11 +162,7 @@ pub fn exjlnl(x: Complex, l: usize) -> Result<SphericalBesselValue, BesselError>
         if x.re < 0.0 {
             return Err(BesselError::NegativeSeriesRealArgument { real: x.re });
         }
-        let values = bjnser(x, l, SeriesMode::Both)?;
-        return Ok(SphericalBesselValue {
-            j: values.j,
-            y: values.y,
-        });
+        return bjnser(x, l, SeriesMode::Both);
     }
 
     let (sjl, cjl) = asymptotic_j_tables(x, l);
@@ -198,24 +215,9 @@ fn spherical_j_y_recurrence(
         return Ok((j, y));
     }
 
-    j[max_l] = bjnser(x, max_l, SeriesMode::JOnly)?.j;
-    j[max_l - 1] = bjnser(x, max_l - 1, SeriesMode::JOnly)?.j;
-
-    if x.re < NEUMANN_SERIES_CUT && x.im.abs() < NEUMANN_SERIES_CUT {
-        y[0] = bjnser(x, 0, SeriesMode::YOnly)?.y;
-        y[1] = bjnser(x, 1, SeriesMode::YOnly)?.y;
-    } else {
-        let xi = Complex::new(1.0, 0.0) / x;
-        let sin_x = x.sin();
-        let cos_x = x.cos();
-        y[0] = -cos_x * xi;
-        y[1] = -cos_x * xi * xi - sin_x * xi;
-    }
-
-    for target_l in 2..=max_l {
-        let coefficient = (2 * target_l - 1) as Real;
-        y[target_l] = y[target_l - 1] * coefficient / x - y[target_l - 2];
-    }
+    let [lower, upper] = recurrence_pair(x, max_l, |l, value| y[l] = value)?;
+    j[max_l - 1] = lower.j;
+    j[max_l] = upper.j;
 
     if max_l >= 2 {
         for target_l in (0..=(max_l - 2)).rev() {
@@ -227,22 +229,119 @@ fn spherical_j_y_recurrence(
     Ok((j, y))
 }
 
+// The Dirac equation selects the two highest orders, in the order
+// determined by the sign of kappa. The regular seeds already give both.
+// Keep the Neumann recurrence in order, emitting lower terms only for
+// callers that need the full table.
+fn recurrence_pair(
+    x: Complex,
+    max_l: usize,
+    mut collect: impl FnMut(usize, Complex),
+) -> Result<[SphericalBesselValue; 2], BesselError> {
+    let high = bjnser(x, max_l, SeriesMode::JOnly)?.j;
+    let low = bjnser(x, max_l - 1, SeriesMode::JOnly)?.j;
+    let (mut previous, mut current) =
+        if x.re < NEUMANN_SERIES_CUT && x.im.abs() < NEUMANN_SERIES_CUT {
+            (
+                bjnser(x, 0, SeriesMode::YOnly)?.y,
+                bjnser(x, 1, SeriesMode::YOnly)?.y,
+            )
+        } else {
+            let xi = Complex::new(1.0, 0.0) / x;
+            let sin_x = x.sin();
+            let cos_x = x.cos();
+            (-cos_x * xi, -cos_x * xi * xi - sin_x * xi)
+        };
+    collect(0, previous);
+    collect(1, current);
+    for l in 2..=max_l {
+        let next = current * (2 * l - 1) as Real / x - previous;
+        previous = current;
+        current = next;
+        collect(l, next);
+    }
+    Ok([
+        SphericalBesselValue {
+            j: low,
+            y: previous,
+        },
+        SphericalBesselValue {
+            j: high,
+            y: current,
+        },
+    ])
+}
+
+fn adjacent_j_y(
+    x: Complex,
+    [large, small]: [usize; 2],
+) -> Result<[SphericalBesselValue; 2], BesselError> {
+    debug_assert_eq!(large.abs_diff(small), 1);
+    let order = large.max(small);
+    let mut pair = if is_small_argument(x) {
+        let series = |l| bjnser(x, l, SeriesMode::Both);
+        [series(order - 1)?, series(order)?]
+    } else {
+        recurrence_pair(x, order, |_, _| {})?
+    };
+    if large > small {
+        pair.swap(0, 1);
+    }
+    Ok(pair)
+}
+
+pub(crate) fn dirac_bessel(
+    x: Complex,
+    orders: [usize; 2],
+) -> Result<[SphericalBesselValue; 2], BesselError> {
+    validate_besjn_argument(x)?;
+    if is_large_argument(x) {
+        let (j, y) = spherical_j_y_asymptotic(x, orders[0].max(orders[1]));
+        return Ok(orders.map(|l| SphericalBesselValue { j: j[l], y: y[l] }));
+    }
+    adjacent_j_y(x, orders)
+}
+
+pub(crate) struct HankelValue {
+    pub j: Complex,
+    pub h: Complex,
+}
+
+pub(crate) fn dirac_hankel(
+    x: Complex,
+    orders: [usize; 2],
+) -> Result<[HankelValue; 2], BesselError> {
+    validate_besjh_argument(x)?;
+    if is_large_argument(x) {
+        let (j, h) = spherical_j_h_asymptotic(x, orders[0].max(orders[1]), None);
+        return Ok(orders.map(|l| HankelValue { j: j[l], h: h[l] }));
+    }
+    let pair = adjacent_j_y(x, orders)?;
+    Ok(pair.map(|v| HankelValue {
+        j: v.j,
+        h: -v.y + Complex::new(0., 1.) * v.j,
+    }))
+}
+
 fn spherical_j_y_asymptotic(x: Complex, max_l: usize) -> (Vec<Complex>, Vec<Complex>) {
-    let (sjl, cjl) = asymptotic_j_tables(x, max_l);
+    let (mut j, mut y) = asymptotic_j_tables(x, max_l);
     let sin_x = x.sin();
     let cos_x = x.cos();
 
-    let mut j = Vec::with_capacity(max_l + 1);
-    let mut y = Vec::with_capacity(max_l + 1);
-    for l in 0..=max_l {
-        j.push(sin_x * sjl[l] + cos_x * cjl[l]);
-        y.push(sin_x * cjl[l] - cos_x * sjl[l]);
+    for (j, y) in j.iter_mut().zip(&mut y) {
+        let (s, c) = (*j, *y);
+        *j = sin_x * s + cos_x * c;
+        *y = sin_x * c - cos_x * s;
     }
     (j, y)
 }
 
-fn spherical_j_h_asymptotic(x: Complex, max_l: usize) -> (Vec<Complex>, Vec<Complex>) {
-    let (sjl, cjl) = asymptotic_j_tables(x, max_l);
+fn spherical_j_h_asymptotic(
+    x: Complex,
+    max_l: usize,
+    mut neumann: Option<&mut Vec<Complex>>,
+) -> (Vec<Complex>, Vec<Complex>) {
+    let (mut j, mut h) = asymptotic_j_tables(x, max_l);
     let sin_x = x.sin();
     let cos_x = x.cos();
     let imaginary_unit = Complex::new(0.0, 1.0);
@@ -253,23 +352,30 @@ fn spherical_j_h_asymptotic(x: Complex, max_l: usize) -> (Vec<Complex>, Vec<Comp
         (-imaginary_unit * x).exp()
     };
 
-    let mut j = Vec::with_capacity(max_l + 1);
-    let mut h = Vec::with_capacity(max_l + 1);
-    for l in 0..=max_l {
-        j.push(sin_x * sjl[l] + cos_x * cjl[l]);
+    for (j, h) in j.iter_mut().zip(&mut h) {
+        let (s, c) = (*j, *h);
         let hankel_factor = if outgoing {
-            sjl[l] + imaginary_unit * cjl[l]
+            s + imaginary_unit * c
         } else {
-            sjl[l] - imaginary_unit * cjl[l]
+            s - imaginary_unit * c
         };
-        h.push(hankel_factor * phase);
+        *j = sin_x * s + cos_x * c;
+        // Form the decaying solution directly. Reconstructing it from j
+        // and y would lose precision for a large imaginary argument.
+        *h = hankel_factor * phase;
+        if let Some(values) = neumann.as_mut() {
+            values.push(sin_x * c - cos_x * s);
+        }
     }
     (j, h)
 }
 
 fn asymptotic_j_tables(x: Complex, max_l: usize) -> (Vec<Complex>, Vec<Complex>) {
     let xi = Complex::new(1.0, 0.0) / x;
-    let powers = complex_powers(xi, 11);
+    let mut powers = [Complex::new(1.0, 0.0); 12];
+    for power in 1..powers.len() {
+        powers[power] = powers[power - 1] * xi;
+    }
     let zero = Complex::new(0.0, 0.0);
 
     let s_seed = [
@@ -323,14 +429,6 @@ fn asymptotic_j_tables(x: Complex, max_l: usize) -> (Vec<Complex>, Vec<Complex>)
     (sjl, cjl)
 }
 
-fn complex_powers(base: Complex, max_power: usize) -> Vec<Complex> {
-    let mut powers = vec![Complex::new(1.0, 0.0); max_power + 1];
-    for power in 1..=max_power {
-        powers[power] = powers[power - 1] * base;
-    }
-    powers
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeriesMode {
     Both,
@@ -338,13 +436,7 @@ enum SeriesMode {
     YOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SeriesValues {
-    j: Complex,
-    y: Complex,
-}
-
-fn bjnser(x: Complex, l: usize, mode: SeriesMode) -> Result<SeriesValues, BesselError> {
+fn bjnser(x: Complex, l: usize, mode: SeriesMode) -> Result<SphericalBesselValue, BesselError> {
     let u = x * x / 2.0;
     let djl = odd_product_through(2 * l + 1);
     let dnl = djl / (2 * l + 1) as Real;
@@ -352,69 +444,130 @@ fn bjnser(x: Complex, l: usize, mode: SeriesMode) -> Result<SeriesValues, Bessel
     let j = if mode == SeriesMode::YOnly {
         Complex::new(0.0, 0.0)
     } else {
-        bjnser_j(x, l, u, djl)?
+        series_sum(u, l, true)? * complex_pow_usize(x, l) / djl
     };
 
     let y = if mode == SeriesMode::JOnly {
         Complex::new(0.0, 0.0)
     } else {
-        bjnser_y(x, l, u, dnl)?
+        -series_sum(u, l, false)? * dnl / complex_pow_usize(x, l + 1)
     };
 
-    Ok(SeriesValues { j, y })
+    Ok(SphericalBesselValue { j, y })
 }
 
-fn bjnser_j(x: Complex, l: usize, u: Complex, djl: Real) -> Result<Complex, BesselError> {
-    let mut series_sum = Complex::new(1.0, 0.0);
-    let mut nf = 1.0;
-    let mut nfac = (2 * l + 3) as Real;
-    let mut denominator = nfac;
-    let mut sign = -1.0;
-    let mut ux = u;
-
-    for _ in 0..SERIES_ITERATIONS {
-        let delta = ux * (sign / denominator);
-        series_sum += delta;
-        if (delta / series_sum).norm() <= SERIES_TOLERANCE {
-            return Ok(series_sum * complex_pow_usize(x, l) / djl);
-        }
-        sign = -sign;
-        ux *= u;
-        nf += 1.0;
-        nfac += 2.0;
-        denominator *= nf * nfac;
+fn series_converged(delta: Complex, sum: Complex) -> bool {
+    // Compare squared magnitudes to avoid most complex divisions and
+    // hypot calls. Keep a wide margin around the threshold for rounding,
+    // and use FEFF's original test for borderline or exceptional inputs.
+    let limit = sum.norm_sqr() * (SERIES_TOLERANCE * SERIES_TOLERANCE);
+    let term = delta.norm_sqr();
+    if limit.is_normal() && (term - limit).abs() > Real::EPSILON.sqrt() * limit {
+        return term < limit;
     }
-
-    Err(BesselError::SeriesDidNotConverge {
-        function: "jl",
-        l,
-        iterations: SERIES_ITERATIONS,
-    })
+    (delta / sum).norm() <= SERIES_TOLERANCE
 }
 
-fn bjnser_y(x: Complex, l: usize, u: Complex, dnl: Real) -> Result<Complex, BesselError> {
-    let mut series_sum = Complex::new(1.0, 0.0);
-    let mut nf = 1.0;
-    let mut nfac = 1.0 - 2.0 * l as Real;
-    let mut denominator = nfac;
-    let mut sign = -1.0;
-    let mut ux = u;
+// The BJNSER weights depend on order and series index alone. Advance
+// the denominator in the multiplication order of the original recurrence.
+struct SeriesWeights {
+    odd: Real,
+    denominator: Real,
+    sign: Real,
+    n: Real,
+}
 
-    for _ in 0..SERIES_ITERATIONS {
-        let delta = ux * (sign / denominator);
-        series_sum += delta;
-        if (delta / series_sum).norm() <= SERIES_TOLERANCE {
-            return Ok(-series_sum * dnl / complex_pow_usize(x, l + 1));
+impl SeriesWeights {
+    const fn new(l: usize, regular: bool) -> Self {
+        let odd = if regular {
+            (2 * l + 3) as Real
+        } else {
+            1. - 2. * l as Real
+        };
+        Self {
+            odd,
+            denominator: odd,
+            sign: -1.,
+            n: 1.,
         }
-        sign = -sign;
-        ux *= u;
-        nf += 1.0;
-        nfac += 2.0;
-        denominator *= nf * nfac;
     }
 
+    const fn advance(&mut self) -> Real {
+        let weight = self.sign / self.denominator;
+        self.sign = -self.sign;
+        self.odd += 2.;
+        self.n += 1.;
+        self.denominator *= self.n * self.odd;
+        weight
+    }
+
+    const fn table(mut self) -> [Real; SERIES_ITERATIONS] {
+        let mut values = [0.; SERIES_ITERATIONS];
+        let mut i = 0;
+        while i < SERIES_ITERATIONS {
+            values[i] = self.advance();
+            i += 1;
+        }
+        values
+    }
+}
+
+fn series_sum(u: Complex, l: usize, regular: bool) -> Result<Complex, BesselError> {
+    const ORDERS: usize = EXACT_MAX_L + 1;
+    static TABLE: [[[Real; SERIES_ITERATIONS]; 2]; ORDERS] = {
+        let mut result = [[[0.; SERIES_ITERATIONS]; 2]; ORDERS];
+        let mut order = 0;
+        while order < ORDERS {
+            result[order] = [
+                SeriesWeights::new(order, false).table(),
+                SeriesWeights::new(order, true).table(),
+            ];
+            order += 1;
+        }
+        result
+    };
+    let mut fallback = SeriesWeights::new(l, regular);
+    let weights = TABLE.get(l).map(|rows| &rows[usize::from(regular)]);
+    let mut sum = Complex::new(1.0, 0.0);
+    let mut ux = u;
+    // For l <= 9, both series satisfy
+    // |sum_k| / |term_k| <= 1 + k(19+2k)/|u| * |sum_(k-1)| / |term_(k-1)|.
+    // From a starting ratio of one the prefixes below stay below 2e13,
+    // far short of the 1e15 convergence threshold. Preserve all terms in
+    // order and only start testing where convergence is possible.
+    let prefix = if let Some(row) = weights {
+        let norm2 = u.norm_sqr();
+        let count = if norm2 >= 9.0 {
+            8
+        } else if norm2 >= 0.49 * 0.49 {
+            6
+        } else if norm2 >= 0.03 * 0.03 {
+            4
+        } else {
+            0
+        };
+        for &weight in &row[..count] {
+            sum += ux * weight;
+            ux *= u;
+        }
+        count
+    } else {
+        0
+    };
+    for i in prefix..SERIES_ITERATIONS {
+        let weight = match weights {
+            Some(values) => values[i],
+            None => fallback.advance(),
+        };
+        let delta = ux * weight;
+        sum += delta;
+        if series_converged(delta, sum) {
+            return Ok(sum);
+        }
+        ux *= u;
+    }
     Err(BesselError::SeriesDidNotConverge {
-        function: "nl",
+        function: if regular { "jl" } else { "nl" },
         l,
         iterations: SERIES_ITERATIONS,
     })
@@ -488,6 +641,108 @@ mod tests {
         for (actual, expected) in actual.iter().zip(expected.iter()) {
             assert_complex_close(*actual, *expected);
         }
+    }
+
+    #[test]
+    fn dirac_channels_match_full_tables_across_cutoffs() -> Result<(), BesselError> {
+        for cut in [SMALL_CUT, NEUMANN_SERIES_CUT, MEDIUM_CUT] {
+            for value in [cut.next_down(), cut, cut.next_up()] {
+                for x in [
+                    Complex::new(value, 0.1),
+                    Complex::new(0.125, value),
+                    Complex::new(0.0625, -value),
+                ] {
+                    for l in 1..=12 {
+                        let full = besjn(x, l)?;
+                        let radiation = besjh(x, l)?;
+                        for orders in [[l - 1, l], [l, l - 1]] {
+                            let jy = dirac_bessel(x, orders)?;
+                            let jh = dirac_hankel(x, orders)?;
+                            for (k, i) in orders.into_iter().enumerate() {
+                                assert_eq!(jy[k].j, full.j[i]);
+                                assert_eq!(jy[k].y, full.y[i]);
+                                assert_eq!(jh[k].j, radiation.j[i]);
+                                assert_eq!(jh[k].h, radiation.h[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_prefix_preserves_the_first_converged_sum() -> Result<(), BesselError> {
+        for threshold in [0.03_f64, 0.49, 3.] {
+            for magnitude in [threshold.next_down(), threshold, threshold.next_up()] {
+                for unit in [
+                    Complex::new(1., 0.),
+                    Complex::new(-1., 0.),
+                    Complex::new(0.6, -0.8),
+                ] {
+                    let u = unit * magnitude;
+                    for order in 0..=EXACT_MAX_L {
+                        for regular in [false, true] {
+                            let mut weights = SeriesWeights::new(order, regular);
+                            let mut expected = Complex::new(1., 0.);
+                            let mut power = u;
+                            for _ in 0..SERIES_ITERATIONS {
+                                let term = power * weights.advance();
+                                expected += term;
+                                if (term / expected).norm() <= SERIES_TOLERANCE {
+                                    break;
+                                }
+                                power *= u;
+                            }
+                            assert_eq!(series_sum(u, order, regular)?, expected);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_cutoff_matches_complex_division_at_the_boundary() {
+        for scale in [1e-146, 1e-95, 1., 1e95, 1e155] {
+            let sum = Complex::new(0.8, -0.6) * scale;
+            for multiple in [0., 0.5, 1. - Real::EPSILON, 1., 1. + Real::EPSILON, 2.] {
+                let term = Complex::new(-0.6, 0.8) * (scale * SERIES_TOLERANCE * multiple);
+                assert_eq!(
+                    series_converged(term, sum),
+                    (term / sum).norm() <= SERIES_TOLERANCE,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combined_tables_preserve_both_bessel_and_hankel_branches() -> Result<(), BesselError> {
+        for order in [0, 1, 3, EXACT_MAX_L, EXACT_MAX_L + 1, 15] {
+            for x in [
+                Complex::new(0.3, -0.25),
+                Complex::new(SMALL_CUT, 0.0),
+                Complex::new(2.5, -1.4),
+                Complex::new(NEUMANN_SERIES_CUT, 3.),
+                Complex::new(MEDIUM_CUT, -0.),
+                Complex::new(3., -MEDIUM_CUT),
+                Complex::new(3., MEDIUM_CUT),
+            ] {
+                let bessel = besjn(x, order)?;
+                let hankel = besjh(x, order)?;
+                let (combined, neumann) = besjnh(x, order)?;
+                assert_eq!(combined, hankel);
+                assert_eq!(combined.j, bessel.j);
+                assert_eq!(neumann.as_slice(), bessel.y.as_slice().unwrap());
+            }
+        }
+        assert_eq!(
+            besjnh(Complex::new(0., 1.), 1).unwrap_err(),
+            besjn(Complex::new(0., 1.), 1).unwrap_err()
+        );
+        Ok(())
     }
 
     #[test]

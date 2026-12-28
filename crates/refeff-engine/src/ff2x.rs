@@ -1,4 +1,6 @@
 mod scratch;
+use crate::dmdw_path::{DmdwPathInput, DmdwPathPlan};
+use refeff_io::fs::WorkspacePath as _;
 use scratch::Ff2xScratchWorkDir;
 
 use std::f64::consts::PI;
@@ -12,9 +14,7 @@ use refeff_core::{
     FEFF_ALPHA_INV, FEFF_BOHR_ANGSTROM, FEFF_HARTREE_EV, Ff2xExcitationConvolutionInput,
     FprimeCorrectionInput, Real, SpringDynamicalMatrix, SpringDynamicalMatrixInput,
     SpringEquationOfMotionInput, SpringInput, SpringRecursionInput, SpringRecursionState,
-    classical_debye_waller_factor, conv as lorentz_convolve, dmdw_debye_waller_factors_from_poles,
-    dmdw_lanczos_coefficients, dmdw_lanczos_pole_spectrum, dmdw_mass_weighted_dynamical_matrix,
-    dmdw_path_motion, dmdw_project_seed_vector, dmdw_rigid_body_projection_modes,
+    classical_debye_waller_factor, conv as lorentz_convolve,
     equation_of_motion_debye_waller_factor, ff2x_excitation_convolve, fprime_correction,
     fprime_correction_with_diagnostics, morse_einstein_cumulants, parse_spring_input,
     quantum_debye_waller_factor, recursion_debye_waller_factor, remove_phase_jump,
@@ -22,19 +22,19 @@ use refeff_core::{
     update_spring_recursion_state, wave_number_from_hartree,
 };
 use refeff_io::{
-    AtomsDat, ChiDatData, ChiaBinData, CumDatData, CumDatEntry, DanesDatData, DmdwCalculation,
-    DmdwInput, EelsInput, FMS_BIN_DEFAULT_PAD_WIDTH, FeffBinData, FeffBinPath, FefflBinData,
-    Ff2xInput, FmsBinData, FmslBinData, GlobalInput, ListDatData, ModuleLogData,
-    SfconvSo2convFeffPathData, XmuDatData, XmulDatData, XmulDatFromNrixsDecompositionInput,
-    XscorrComplexTable, XscorrCurveDatData, XscorrRawDatData, XseclBinData, XsectFf2xHandoff,
-    chi_dat_string, danes_dat_string, read_chi_dat, read_chia_bin, read_contour_dat, read_cum_dat,
-    read_curve_dat, read_danes_dat, read_dym, read_feff_bin, read_feffl_bin, read_fms_bin,
-    read_fmsl_bin, read_list_dat, read_module_log_dat, read_phase_bin, read_prexmu_dat,
-    read_residue_dat, read_xmu_dat, read_xmul_dat, read_xscorr_raw_dat, read_xsecl_bin,
-    read_xsect_dat, write_chi_dat, write_chia_bin, write_contour_dat, write_cum_dat,
-    write_curve_dat, write_danes_dat, write_module_log_dat, write_prexmu_dat, write_residue_dat,
-    write_sfconv_so2conv_feff_path_data, write_xmu_dat, write_xmul_dat, write_xscorr_raw_dat,
-    xmu_dat_string, xmul_dat_from_nrixs_decomposition, xmul_dat_string, xsect_dat_ff2x_handoff,
+    AtomsDat, ChiDatData, ChiaBinData, CumDatData, CumDatEntry, DanesDatData, EelsInput,
+    FMS_BIN_DEFAULT_PAD_WIDTH, FeffBinData, FeffBinPath, FefflBinData, Ff2xInput, FmsBinData,
+    FmslBinData, GlobalInput, ListDatData, ModuleLogData, SfconvSo2convFeffPathData, XmuDatData,
+    XmulDatData, XmulDatFromNrixsDecompositionInput, XscorrComplexTable, XscorrCurveDatData,
+    XscorrRawDatData, XseclBinData, XsectFf2xHandoff, chi_dat_string, danes_dat_string,
+    read_chi_dat, read_chia_bin, read_contour_dat, read_cum_dat, read_curve_dat, read_danes_dat,
+    read_feff_bin, read_feffl_bin, read_fms_bin, read_fmsl_bin, read_list_dat, read_module_log_dat,
+    read_phase_bin, read_prexmu_dat, read_residue_dat, read_xmu_dat, read_xmul_dat,
+    read_xscorr_raw_dat, read_xsecl_bin, read_xsect_dat, write_chi_dat, write_chia_bin,
+    write_contour_dat, write_cum_dat, write_curve_dat, write_danes_dat, write_module_log_dat,
+    write_prexmu_dat, write_residue_dat, write_sfconv_so2conv_feff_path_data, write_xmu_dat,
+    write_xmul_dat, write_xscorr_raw_dat, xmu_dat_string, xmul_dat_from_nrixs_decomposition,
+    xmul_dat_string, xsect_dat_ff2x_handoff,
 };
 
 use crate::{fms, work_dir_for_input};
@@ -42,7 +42,6 @@ use crate::{fms, work_dir_for_input};
 const FF2X_EPS4: Real = 1.0e-4;
 const FF2X_EPS: Real = 1.0e-16;
 const FF2X_FEFF_VERSION: &str = "FEFF 10.0.0";
-const FF2X_DMDW_MATCH_TOLERANCE_BOHR: Real = 0.01;
 
 /// Run the supported FEFF FF2X cached-output path beside the requested input.
 pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
@@ -51,7 +50,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF FF2X run can be satisfied from caches or source handoffs.
 pub(crate) fn has_cached_ff2x_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ff2x.inp").is_file() {
+    if !work_dir.join("ff2x.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -177,7 +176,7 @@ fn validate_cached_outputs_readable(outputs: &[CachedOutputPath]) -> Result<()> 
 
 fn validate_declared_ff2x_source_handoffs(work_dir: &Path, input: &Ff2xInput) -> Result<()> {
     let xsect_path = work_dir.join("xsect.dat");
-    if xsect_path.is_file() {
+    if xsect_path.is_artifact() {
         let xsect = read_xsect_dat(&xsect_path)
             .with_context(|| format!("failed to read {}", xsect_path.display()))?;
         xsect_dat_ff2x_handoff(&xsect, input.corrections.s02, input.control.mbconv)?;
@@ -186,11 +185,11 @@ fn validate_declared_ff2x_source_handoffs(work_dir: &Path, input: &Ff2xInput) ->
     read_optional_global_input(work_dir)?;
     for polarization in ff2x_generation_polarizations(work_dir)? {
         let files = ff2x_generation_files(work_dir, polarization)?;
-        if files.feff_path.is_file() {
+        if files.feff_path.is_artifact() {
             read_feff_bin(&files.feff_path)
                 .with_context(|| format!("failed to read {}", files.feff_path.display()))?;
         }
-        if files.list_path.is_file() {
+        if files.list_path.is_artifact() {
             read_list_dat(&files.list_path)
                 .with_context(|| format!("failed to read {}", files.list_path.display()))?;
         }
@@ -245,7 +244,7 @@ fn build_exafs_source_outputs_if_applicable(
     }
 
     let xsect_path = work_dir.join("xsect.dat");
-    if !xsect_path.is_file() {
+    if !xsect_path.is_artifact() {
         return Ok(None);
     }
     let xsect_dat = read_xsect_dat(&xsect_path)
@@ -265,7 +264,7 @@ fn build_exafs_source_outputs_if_applicable(
         return Ok(None);
     }
     let files = ff2x_generation_files(work_dir, polarizations[0])?;
-    if !files.feff_path.is_file() || !files.list_path.is_file() {
+    if !files.feff_path.is_artifact() || !files.list_path.is_artifact() {
         return Ok(None);
     }
 
@@ -342,7 +341,7 @@ fn cached_non_exafs_outputs_are_stale_against_source(
             continue;
         };
         let generated_path = scratch.path().join(file_name);
-        if !generated_path.is_file() {
+        if !generated_path.is_artifact() {
             continue;
         }
         if cached_output_differs_from_generated(&output.path, &generated_path, output.kind)? {
@@ -414,7 +413,7 @@ fn ff2x_enabled(input: &Ff2xInput) -> bool {
 }
 
 pub(crate) fn has_compton_contour(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ff2x.inp").is_file() {
+    if !work_dir.join("ff2x.inp").is_artifact() {
         return Ok(false);
     }
     Ok(read_input(work_dir)?.control.ispec == 5)
@@ -422,7 +421,7 @@ pub(crate) fn has_compton_contour(work_dir: &Path) -> Result<bool> {
 
 fn read_input(work_dir: &Path) -> Result<Ff2xInput> {
     let input_path = work_dir.join("ff2x.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     Ff2xInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -430,10 +429,10 @@ fn read_input(work_dir: &Path) -> Result<Ff2xInput> {
 
 fn read_optional_global_input(work_dir: &Path) -> Result<Option<GlobalInput>> {
     let path = work_dir.join("global.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = GlobalInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -442,10 +441,10 @@ fn read_optional_global_input(work_dir: &Path) -> Result<Option<GlobalInput>> {
 
 fn read_optional_eels_input(work_dir: &Path) -> Result<Option<EelsInput>> {
     let path = work_dir.join("eels.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = EelsInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -454,7 +453,7 @@ fn read_optional_eels_input(work_dir: &Path) -> Result<Option<EelsInput>> {
 
 fn read_atoms_dat(work_dir: &Path) -> Result<AtomsDat> {
     let atoms_path = work_dir.join("atoms.dat");
-    let atoms_text = std::fs::read_to_string(&atoms_path)
+    let atoms_text = refeff_io::fs::read_to_string(&atoms_path)
         .with_context(|| format!("failed to read {}", atoms_path.display()))?;
     AtomsDat::parse_str(&atoms_path, &atoms_text)
         .with_context(|| format!("failed to parse {}", atoms_path.display()))
@@ -465,13 +464,13 @@ fn has_ff2x_generation_handoffs(work_dir: &Path, input: &Ff2xInput) -> Result<bo
         return Ok(false);
     }
     if matches!(input.control.idwopt, 1 | 2)
-        && (!work_dir.join("spring.inp").is_file() || !work_dir.join("atoms.dat").is_file())
+        && (!work_dir.join("spring.inp").is_artifact() || !work_dir.join("atoms.dat").is_artifact())
     {
         return Ok(false);
     }
 
     let xsect_path = work_dir.join("xsect.dat");
-    if !xsect_path.is_file() {
+    if !xsect_path.is_artifact() {
         return Ok(false);
     }
     let xsect = read_xsect_dat(&xsect_path)
@@ -491,14 +490,14 @@ fn has_ff2x_generation_handoffs(work_dir: &Path, input: &Ff2xInput) -> Result<bo
         .flatten();
     for polarization in ff2x_generation_polarizations(work_dir)? {
         let files = ff2x_generation_files(work_dir, polarization)?;
-        if !files.feff_path.is_file() || !files.list_path.is_file() {
+        if !files.feff_path.is_artifact() || !files.list_path.is_artifact() {
             return Ok(false);
         }
         if nrixs_decomposition_channel.is_some() {
-            if !work_dir.join("xsecl.bin").is_file() {
+            if !work_dir.join("xsecl.bin").is_artifact() {
                 return Ok(false);
             }
-            if !work_dir.join("feffl.bin").is_file() {
+            if !work_dir.join("feffl.bin").is_artifact() {
                 let Ok(feff) = read_feff_bin(&files.feff_path) else {
                     return Ok(false);
                 };
@@ -543,7 +542,7 @@ fn write_optional_xscorr_sidecars(work_dir: &Path) -> Result<usize> {
 }
 
 fn write_optional_prexmu_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -553,7 +552,7 @@ fn write_optional_prexmu_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_residue_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -563,7 +562,7 @@ fn write_optional_residue_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_contour_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -573,7 +572,7 @@ fn write_optional_contour_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_curve_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -583,7 +582,7 @@ fn write_optional_curve_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_raw_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -593,7 +592,7 @@ fn write_optional_raw_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_cum_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data = read_cum_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -609,7 +608,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_module_log(path, &generated_ff2x_module_log())?;
@@ -629,7 +628,7 @@ fn write_or_generate_generation_module_log(
     xsect: &XsectFf2xHandoff,
     used_path_count: usize,
 ) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_module_log(
@@ -725,7 +724,7 @@ fn write_optional_cached_diagnostic_outputs(work_dir: &Path, input: &Ff2xInput) 
     }
 
     let xsect_path = work_dir.join("xsect.dat");
-    if !xsect_path.is_file() {
+    if !xsect_path.is_artifact() {
         return Ok(0);
     }
     let xsect_dat = read_xsect_dat(&xsect_path)
@@ -734,7 +733,7 @@ fn write_optional_cached_diagnostic_outputs(work_dir: &Path, input: &Ff2xInput) 
     let mut written = 0_usize;
     for polarization in ff2x_generation_polarizations(work_dir)? {
         let files = ff2x_generation_files(work_dir, polarization)?;
-        if !files.feff_path.is_file() || !files.list_path.is_file() {
+        if !files.feff_path.is_artifact() || !files.list_path.is_artifact() {
             continue;
         }
         written += write_cached_diagnostic_outputs_for_files(work_dir, input, &xsect, &files)?;
@@ -794,7 +793,7 @@ fn evaluate_optional_path_damping_handoffs(
     }
 
     let xsect_path = work_dir.join("xsect.dat");
-    let xsect = if xsect_path.is_file() {
+    let xsect = if xsect_path.is_artifact() {
         let xsect_dat = read_xsect_dat(&xsect_path)
             .with_context(|| format!("failed to read {}", xsect_path.display()))?;
         Some(xsect_dat_ff2x_handoff(
@@ -813,7 +812,7 @@ fn evaluate_optional_path_damping_handoffs(
         let mut wrote_common_outputs = false;
         for polarization in ff2x_generation_polarizations(work_dir)? {
             let files = ff2x_generation_files(work_dir, polarization)?;
-            if !files.feff_path.is_file() || !files.list_path.is_file() {
+            if !files.feff_path.is_artifact() || !files.list_path.is_artifact() {
                 if !wrote_common_outputs && generated_count == 0 {
                     return Ok(None);
                 }
@@ -838,7 +837,7 @@ fn evaluate_optional_path_damping_handoffs(
     }
 
     let base_files = ff2x_generation_files(work_dir, Ff2xPolarizationSpec::base())?;
-    if !base_files.feff_path.is_file() || !base_files.list_path.is_file() {
+    if !base_files.feff_path.is_artifact() || !base_files.list_path.is_artifact() {
         return Ok(None);
     }
     let feff = read_feff_bin(&base_files.feff_path)
@@ -1167,7 +1166,7 @@ fn ff2x_configuration_average_action(
 ) -> Result<Ff2xConfigurationAverageAction> {
     let chia_path = work_dir.join("chia.bin");
     let state_path = work_dir.join(FF2X_CFAVERAGE_STATE_FILE);
-    if !chia_path.is_file() {
+    if !chia_path.is_artifact() {
         let trace = ff2x_scaled_configuration_average_trace(current_trace, absorber_count)?;
         let count = write_ff2x_chia_bin(&chia_path, trace.view())?;
         write_ff2x_configuration_average_state(
@@ -1210,7 +1209,7 @@ fn ff2x_configuration_average_action(
         return Ok(Ff2xConfigurationAverageAction::IntermediateWritten { count: 1 });
     }
 
-    std::fs::remove_file(&chia_path)
+    refeff_io::fs::remove_file(&chia_path)
         .with_context(|| format!("failed to remove {}", chia_path.display()))?;
     remove_optional_ff2x_configuration_average_state(&state_path)?;
     Ok(Ff2xConfigurationAverageAction::FinalTrace(updated_trace))
@@ -1316,16 +1315,16 @@ fn write_ff2x_configuration_average_state(
         "absorber_count {}\naccumulated_count {}\ntrace_len {}\n",
         state.absorber_count, state.accumulated_count, state.trace_len
     );
-    std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn read_optional_ff2x_configuration_average_state(
     path: &Path,
 ) -> Result<Option<Ff2xConfigurationAverageState>> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     Ok(Some(parse_ff2x_configuration_average_state(&text)?))
 }
@@ -1393,7 +1392,7 @@ fn validate_ff2x_configuration_average_state(
 }
 
 fn remove_optional_ff2x_configuration_average_state(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
+    match refeff_io::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
@@ -2556,7 +2555,7 @@ fn ff2x_xanes_optional_fms_trace(
     spectrum_index: usize,
 ) -> Result<Array1<Complex64>> {
     let fms_path = work_dir.join("fms.bin");
-    if !fms_path.is_file() {
+    if !fms_path.is_artifact() {
         return Ok(Array1::<Complex64>::zeros(xsect.energy_count()));
     }
     let fms = read_fms_bin(&fms_path)
@@ -2575,7 +2574,7 @@ fn ff2x_nrixs_optional_fmsl_trace(
         )
     })?;
     let fmsl_path = work_dir.join("fmsl.bin");
-    if !fmsl_path.is_file() {
+    if !fmsl_path.is_artifact() {
         return Ok(FmslBinData {
             pad_width: FMS_BIN_DEFAULT_PAD_WIDTH,
             max_decomposition_channel,
@@ -2588,7 +2587,7 @@ fn ff2x_nrixs_optional_fmsl_trace(
     }
 
     let fms_path = work_dir.join("fms.bin");
-    if !fms_path.is_file() {
+    if !fms_path.is_artifact() {
         bail!(
             "FF2X NRIXS fmsl.bin handoff requires {} for PAD and energy metadata",
             fms_path.display()
@@ -3857,7 +3856,7 @@ fn ff2x_fprime_fms_trace(
     spectrum_index: usize,
 ) -> Result<Array1<Complex64>> {
     let fms_path = work_dir.join("fms.bin");
-    if !fms_path.is_file() {
+    if !fms_path.is_artifact() {
         return Ok(Array1::<Complex64>::zeros(xsect.energy_count()));
     }
     let fms = read_fms_bin(&fms_path)
@@ -3888,7 +3887,7 @@ fn ff2x_danes_extension_and_fms_trace(
     spectrum_index: usize,
 ) -> Result<(usize, Array1<Complex64>)> {
     let fms_path = work_dir.join("fms.bin");
-    if fms_path.is_file() {
+    if fms_path.is_artifact() {
         let fms = read_fms_bin(&fms_path)
             .with_context(|| format!("failed to read {}", fms_path.display()))?;
         if fms.energy_count != xsect.energy_count() {
@@ -3923,7 +3922,7 @@ fn ff2x_danes_extension_and_fms_trace(
     }
 
     let phase_path = work_dir.join("phase.bin");
-    if phase_path.is_file() {
+    if phase_path.is_artifact() {
         let phase = read_phase_bin(&phase_path)
             .with_context(|| format!("failed to read {}", phase_path.display()))?;
         if phase.energy_count != xsect.energy_count() {
@@ -4055,7 +4054,7 @@ fn write_ff2x_files_dat(
         )?;
     }
 
-    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn ff2x_feff_path_data(
@@ -6106,7 +6105,13 @@ fn ff2x_path_damping_in_dir(
     let dmdw_context = if dwcorr && input.control.idwopt == 5 {
         let work_dir =
             work_dir.context("FF2X idwopt=5 path damping requires dmdw.inp beside ff2x.inp")?;
-        Some(ff2x_dmdw_context(work_dir)?)
+        let input = DmdwPathInput::read(work_dir, "FF2X")?
+            .context("FF2X idwopt=5 path damping requires enabled dmdw.inp")?;
+        Some(
+            input
+                .prepare()
+                .context("failed to prepare FF2X DMDW path damping")?,
+        )
     } else {
         None
     };
@@ -6165,15 +6170,6 @@ fn ff2x_path_damping_in_dir(
     Ok(damping)
 }
 
-struct Ff2xDmdwContext {
-    atom_positions_bohr: Array2<Real>,
-    atom_masses: Array1<Real>,
-    mass_weighted_matrix: Array2<Real>,
-    rigid_body_modes: Array2<Real>,
-    temperatures: Array1<Real>,
-    pole_count: usize,
-}
-
 struct Ff2xSpringRecursionContext {
     spring: SpringInput,
     matrix: SpringDynamicalMatrix,
@@ -6185,7 +6181,7 @@ fn ff2x_spring_recursion_context(
     feff: &FeffBinData,
 ) -> Result<Ff2xSpringRecursionContext> {
     let spring_path = work_dir.join("spring.inp");
-    let spring_text = std::fs::read_to_string(&spring_path)
+    let spring_text = refeff_io::fs::read_to_string(&spring_path)
         .with_context(|| format!("failed to read {}", spring_path.display()))?;
     let spring = parse_spring_input(&spring_text)
         .with_context(|| format!("failed to parse {}", spring_path.display()))?;
@@ -6246,95 +6242,6 @@ fn ff2x_spring_atom_table(atoms: &AtomsDat, feff: &FeffBinData) -> Result<Ff2xSp
     Ok((positions, atomic_numbers, potential_indices, absorber_index))
 }
 
-fn ff2x_dmdw_context(work_dir: &Path) -> Result<Ff2xDmdwContext> {
-    let calculation = read_ff2x_dmdw_calculation(work_dir)?
-        .context("FF2X idwopt=5 path damping requires enabled dmdw.inp")?;
-    validate_ff2x_dmdw_calculation(&calculation)?;
-    let pole_count =
-        usize::try_from(calculation.order).context("failed to convert DMDW Lanczos order")?;
-    let dym_path = work_dir.join(&calculation.dym_file);
-    let dym =
-        read_dym(&dym_path).with_context(|| format!("failed to read {}", dym_path.display()))?;
-    let atom_positions_bohr = dym.coordinates.cartesian_positions();
-    let mass_weighted =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())
-            .context("failed to build DMDW mass-weighted dynamical matrix for FF2X")?;
-    let rigid_body_modes =
-        dmdw_rigid_body_projection_modes(atom_positions_bohr.view(), dym.atomic_masses.view())
-            .context("failed to build DMDW rigid-body modes for FF2X")?;
-
-    Ok(Ff2xDmdwContext {
-        atom_positions_bohr,
-        atom_masses: dym.atomic_masses,
-        mass_weighted_matrix: mass_weighted.matrix,
-        rigid_body_modes: rigid_body_modes.projection_modes,
-        temperatures: ff2x_dmdw_temperatures(&calculation)?,
-        pole_count,
-    })
-}
-
-fn read_ff2x_dmdw_calculation(work_dir: &Path) -> Result<Option<DmdwCalculation>> {
-    let input_path = work_dir.join("dmdw.inp");
-    if !input_path.is_file() {
-        return Ok(None);
-    }
-    let input_text = std::fs::read_to_string(&input_path)
-        .with_context(|| format!("failed to read {}", input_path.display()))?;
-    let input = DmdwInput::parse_str(&input_path, &input_text)
-        .with_context(|| format!("failed to parse {}", input_path.display()))?;
-    match input {
-        DmdwInput::Disabled => Ok(None),
-        DmdwInput::Enabled(calculation) => Ok(Some(calculation)),
-    }
-}
-
-fn validate_ff2x_dmdw_calculation(calculation: &DmdwCalculation) -> Result<()> {
-    if calculation.order <= 0 {
-        bail!(
-            "FF2X idwopt=5 requires a positive DMDW Lanczos order, got {}",
-            calculation.order
-        );
-    }
-    if calculation.temperature_flag <= 0 {
-        bail!(
-            "FF2X idwopt=5 requires a positive DMDW temperature count, got {}",
-            calculation.temperature_flag
-        );
-    }
-    if !calculation.temperature.is_finite() {
-        bail!("FF2X idwopt=5 requires a finite DMDW temperature");
-    }
-    if calculation.temperature_flag > 1 {
-        let temperature_max = calculation
-            .temperature_max
-            .context("FF2X idwopt=5 DMDW multi-temperature input requires an upper temperature")?;
-        if !temperature_max.is_finite() {
-            bail!("FF2X idwopt=5 requires a finite DMDW upper temperature");
-        }
-    }
-    if calculation.dym_file.trim().is_empty() {
-        bail!("FF2X idwopt=5 requires a DMDW dynamical-matrix filename");
-    }
-    Ok(())
-}
-
-fn ff2x_dmdw_temperatures(calculation: &DmdwCalculation) -> Result<Array1<Real>> {
-    let temperature_count =
-        usize::try_from(calculation.temperature_flag).context("invalid DMDW temperature count")?;
-    if temperature_count == 1 {
-        return Ok(Array1::from_vec(vec![calculation.temperature]));
-    }
-    let temperature_max = calculation
-        .temperature_max
-        .context("DMDW multi-temperature run requires an upper temperature")?;
-    let (start, end) = if temperature_max < calculation.temperature {
-        (temperature_max, calculation.temperature)
-    } else {
-        (calculation.temperature, temperature_max)
-    };
-    Ok(Array1::linspace(start, end, temperature_count))
-}
-
 fn ff2x_path_cumulants(
     input: &Ff2xInput,
     feff: &FeffBinData,
@@ -6381,7 +6288,7 @@ fn ff2x_debye_sigma2(
     input: &Ff2xInput,
     feff: &FeffBinData,
     path: &FeffBinPath,
-    dmdw_context: Option<&Ff2xDmdwContext>,
+    dmdw_context: Option<&DmdwPathPlan>,
     spring_context: Option<&mut Ff2xSpringRecursionContext>,
 ) -> Result<Real> {
     let debye_waller: DebyeWallerFn = match input.control.idwopt {
@@ -6486,56 +6393,7 @@ fn ff2x_spring_recursion_sigma2(
     Ok(result.sigma2)
 }
 
-fn ff2x_dmdw_sigma2(context: &Ff2xDmdwContext, path: &FeffBinPath) -> Result<Real> {
-    let path_atoms = ff2x_dmdw_path_atom_indices(context, path)?;
-    let motion = dmdw_path_motion(
-        context.atom_positions_bohr.view(),
-        context.atom_masses.view(),
-        &path_atoms,
-    )
-    .context("failed to build FF2X DMDW path motion")?;
-    let seed = dmdw_project_seed_vector(
-        motion.initial_vector.view(),
-        context.rigid_body_modes.view(),
-    )
-    .context("failed to project FF2X DMDW path seed")?;
-    let coefficients = dmdw_lanczos_coefficients(
-        context.mass_weighted_matrix.view(),
-        seed.view(),
-        context.pole_count,
-    )
-    .context("failed to compute FF2X DMDW Lanczos coefficients")?;
-    let spectrum = dmdw_lanczos_pole_spectrum(
-        context.pole_count,
-        coefficients.alpha.view(),
-        coefficients.beta.view(),
-    )
-    .context("failed to compute FF2X DMDW Lanczos pole spectrum")?;
-    let sigma2 = dmdw_debye_waller_factors_from_poles(
-        context.temperatures.view(),
-        motion.reduced_mass,
-        spectrum.angular_frequencies.view(),
-        spectrum.weights.view(),
-    )
-    .context("failed to compute FF2X DMDW Debye-Waller factor")?;
-    sigma2
-        .get(0)
-        .copied()
-        .context("FF2X DMDW Debye-Waller calculation produced no sigma2 values")
-}
-
-fn ff2x_dmdw_path_atom_indices(
-    context: &Ff2xDmdwContext,
-    path: &FeffBinPath,
-) -> Result<Vec<usize>> {
-    let positions = ff2x_dmdw_path_positions_bohr(path)?;
-    positions
-        .outer_iter()
-        .map(|position| ff2x_dmdw_atom_index(context, position))
-        .collect()
-}
-
-fn ff2x_dmdw_path_positions_bohr(path: &FeffBinPath) -> Result<Array2<Real>> {
+fn ff2x_dmdw_sigma2(context: &DmdwPathPlan, path: &FeffBinPath) -> Result<Real> {
     let leg_count = path.leg_count();
     if leg_count == 0 {
         bail!("FF2X feff.bin path {} has no legs", path.index);
@@ -6551,42 +6409,15 @@ fn ff2x_dmdw_path_positions_bohr(path: &FeffBinPath) -> Result<Array2<Real>> {
         );
     }
 
-    let mut positions = Array2::<Real>::zeros((leg_count, 3));
-    for axis in 0..3 {
-        positions[(0, axis)] = path.positions[(leg_count - 1, axis)];
-    }
-    for leg in 0..leg_count.saturating_sub(1) {
-        for axis in 0..3 {
-            positions[(leg + 1, axis)] = path.positions[(leg, axis)];
-        }
-    }
-    Ok(positions)
-}
-
-fn ff2x_dmdw_atom_index(
-    context: &Ff2xDmdwContext,
-    position_bohr: ndarray::ArrayView1<'_, Real>,
-) -> Result<usize> {
-    let mut matched = None;
-    for (index, row) in context.atom_positions_bohr.outer_iter().enumerate() {
-        let distance = ((row[0] - position_bohr[0]).powi(2)
-            + (row[1] - position_bohr[1]).powi(2)
-            + (row[2] - position_bohr[2]).powi(2))
-        .sqrt();
-        if distance < FF2X_DMDW_MATCH_TOLERANCE_BOHR {
-            if matched.is_some() {
-                bail!(
-                    "FF2X DMDW atom match is ambiguous for position {:?}",
-                    position_bohr.to_vec()
-                );
-            }
-            matched = Some(index);
-        }
-    }
-    matched.with_context(|| {
+    // The absorber is stored last in feff.bin, first in a DMDW path.
+    let path_atoms = std::iter::once(leg_count - 1)
+        .chain(0..leg_count - 1)
+        .map(|leg| context.atom_index(std::array::from_fn(|axis| path.positions[(leg, axis)])))
+        .collect::<Result<Vec<_>>>()?;
+    context.sigma2(&path_atoms).with_context(|| {
         format!(
-            "FF2X DMDW could not match path atom position {:?} to the dynamical matrix",
-            position_bohr.to_vec()
+            "failed to compute FF2X DMDW damping for path {}",
+            path.index
         )
     })
 }
@@ -6689,15 +6520,15 @@ struct CachedOutputPath {
 
 fn cached_output_paths(work_dir: &Path) -> Result<Vec<CachedOutputPath>> {
     let mut outputs = Vec::new();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry =
             entry.with_context(|| format!("failed to read entry in {}", work_dir.display()))?;
-        let file_type = entry
-            .file_type()
+        let is_file = entry
+            .is_file()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if !file_type.is_file() {
+        if !is_file {
             continue;
         }
 

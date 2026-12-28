@@ -44,7 +44,8 @@ anyhow = "1.0.98"
 approx = "0.5.1"
 clap = { version = "4.5.38", features = ["derive"] }
 clap_complete = "4.5"
-criterion = "0.5.1"
+# Criterion's parallel statistics backend cannot be compiled for WASI.
+criterion = { version = "0.5.1", default-features = false, features = ["plotters", "cargo_bench_support"] }
 faer = { version = "0.24.0", default-features = false }
 ndarray = { version = "0.17.2", default-features = true, features = ["approx", "rayon"] }
 num-complex = "0.4.6"

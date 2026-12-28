@@ -43,13 +43,15 @@ pub use mesh::{
     kmesh_tetrahedron_records, reduce_kmesh_common_divisor, reduce_kmesh_irreducible_points,
 };
 pub use path::{band_k_path_mesh, define_k_path};
+pub(crate) use structure_factor::KSpaceStrsetNonRelPlan;
 pub use structure_factor::{
-    KSPACE_Q_PAIR_TOLERANCE, kspace_angular_tables, kspace_direct_lattice_setup,
-    kspace_direct_lattice_terms, kspace_energy_dependent_terms, kspace_ewald_energy_tables,
-    kspace_ewald_energy_tables_from_initial, kspace_harmonic_polynomials, kspace_q_pair_groups,
-    kspace_qjltab, kspace_reciprocal_lattice_setup, kspace_reciprocal_pair_phases,
-    kspace_strbbdd_lattice_sum, kspace_strset_non_rel_from_lattice_sum,
-    kspace_strset_non_relativistic, kspace_strset_rel_from_lattice_sum, kspace_strset_relativistic,
+    KSPACE_Q_PAIR_TOLERANCE, KSpaceMeshGeometry, kspace_angular_tables,
+    kspace_direct_lattice_setup, kspace_direct_lattice_terms, kspace_energy_dependent_terms,
+    kspace_ewald_energy_tables, kspace_ewald_energy_tables_from_initial,
+    kspace_harmonic_polynomials, kspace_q_pair_groups, kspace_qjltab,
+    kspace_reciprocal_lattice_setup, kspace_reciprocal_pair_phases, kspace_strbbdd_lattice_sum,
+    kspace_strset_non_rel_from_lattice_sum, kspace_strset_non_relativistic,
+    kspace_strset_rel_from_lattice_sum, kspace_strset_relativistic,
 };
 pub use symmetry::{
     point_group_operations, reciprocal_metric, redefine_lattice_symmetry_operations,

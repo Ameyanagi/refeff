@@ -228,7 +228,7 @@ fn write_pdos_sidecar(
     }
     label.push_str(".dat");
     let path = work_dir.join(label);
-    std::fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn pdos_section_label(section: &DmdwOutSection) -> Result<String> {

@@ -20,7 +20,7 @@ use refeff_core::{
     BasisTransformMatrices, BravaisLattice, Complex, FEFF_BOHR_ANGSTROM, FmsAtom, KPath,
     KSPACE_Q_PAIR_TOLERANCE, KSpaceAngularTables, KSpaceDirectLatticeSetup,
     KSpaceDirectLatticeTermsInput, KSpaceEwaldEnergyTables, KSpaceEwaldEnergyTablesInput,
-    KSpaceInitialEwaldTables, KSpaceQPairGroups, KSpaceReciprocalLatticeSetup,
+    KSpaceInitialEwaldTables, KSpaceMeshGeometry, KSpaceQPairGroups, KSpaceReciprocalLatticeSetup,
     KSpaceReciprocalPairPhasesInput, KSpaceStrbbddInput, KSpaceStrsetNonRelFromLatticeSumInput,
     KSpaceStrsetRelFromLatticeSumInput, SpinOrbitCouplingTables, StateKet,
     band_free_propagation_band_energies, band_k_path_mesh, band_kkr_band_energies,
@@ -296,6 +296,22 @@ pub struct FmsKspaceStaticHandoffSetup {
     pub kspace_solver_basis: BandKspaceSolverBasisHandoffSetup,
     /// Energy-independent initial-`ETA` FEFF `STRAA` tables.
     pub initial_ewald_tables: KSpaceInitialEwaldTables,
+}
+
+impl FmsKspaceStaticHandoffSetup {
+    /// Allocate a lazy geometry cache for one sweep of this k mesh.
+    #[must_use]
+    pub fn mesh_geometry(&self) -> KSpaceMeshGeometry<'_> {
+        KSpaceMeshGeometry::new(
+            self.k_points.nrows(),
+            self.kspace_angular.harmonic_lmax,
+            &self.kspace_angular.angular_tables.qjltab,
+            self.kspace_lattice.reciprocal_basis,
+            &self.kspace_lattice.reciprocal_lattice,
+            self.kspace_lattice.direct_basis,
+            &self.kspace_lattice.direct_lattice,
+        )
+    }
 }
 
 /// Reciprocal FMS setup with shared static geometry and fresh energy terms.
@@ -700,14 +716,14 @@ fn phase_bin_potential_lmax(phase: &PhaseBinData) -> Vec<usize> {
 /// Read FEFF `bandstructure.dat` text from a file.
 pub fn read_bandstructure_dat(path: impl AsRef<Path>) -> Result<BandstructureDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_bandstructure_dat(&text)
 }
 
 /// Write FEFF `bandstructure.dat` text to a file.
 pub fn write_bandstructure_dat(path: impl AsRef<Path>, data: &BandstructureDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, bandstructure_dat_string(data)?)
+    crate::fs::write(path, bandstructure_dat_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -2180,6 +2196,69 @@ pub fn fms_kspace_non_rel_structure_factor(
     spin: usize,
     k_point_index: usize,
 ) -> Result<BandStructureFactorFromKspace> {
+    let input = fms_structure_factor_input(setup, tables, energy_index, spin, k_point_index)?;
+    band_structure_factor_from_kspace_non_rel(input)
+        .map_err(|source| invalid_reciprocal_error("kspace_structure_factor", source.to_string()))
+}
+
+/// Prepare one nonempty reciprocal FMS mesh at a fixed energy and spin.
+/// Point indices remain in the original Cartesian mesh order.
+pub fn fms_kspace_non_rel_structure_factor_mesh<'a>(
+    setup: &'a FmsKspaceHandoffSetup,
+    tables: &'a KSpaceEwaldEnergyTables,
+    energy_index: usize,
+    spin: usize,
+) -> Result<impl Fn(usize) -> Result<BandStructureFactorFromKspace> + Sync + 'a> {
+    fms_kspace_non_rel_structure_factor_mesh_with_geometry(setup, tables, energy_index, spin, None)
+}
+
+/// Prepare a nonempty FMS mesh with optional shared geometry. The caller
+/// retains the geometry across the energy contour, including changes of ETA.
+pub fn fms_kspace_non_rel_structure_factor_mesh_with_geometry<'a>(
+    setup: &'a FmsKspaceHandoffSetup,
+    tables: &'a KSpaceEwaldEnergyTables,
+    energy_index: usize,
+    spin: usize,
+    geometry: Option<&'a KSpaceMeshGeometry<'a>>,
+) -> Result<impl Fn(usize) -> Result<BandStructureFactorFromKspace> + Sync + 'a> {
+    let input = fms_structure_factor_input(setup, tables, energy_index, spin, 0)?;
+    let evaluate = input.prepare_mesh(geometry).map_err(|source| {
+        invalid_reciprocal_error("kspace_structure_factor", source.to_string())
+    })?;
+    Ok(move |point| {
+        evaluate(point, fms_reduced_point(setup, point)?).map_err(|source| {
+            invalid_reciprocal_error("kspace_structure_factor", source.to_string())
+        })
+    })
+}
+
+fn fms_reduced_point(setup: &FmsKspaceHandoffSetup, k_point_index: usize) -> Result<[f64; 3]> {
+    if k_point_index >= setup.k_points.nrows() {
+        return Err(invalid_reciprocal_error(
+            "kspace_point",
+            format!(
+                "k-point index {k_point_index} is outside {} integration points",
+                setup.k_points.nrows()
+            ),
+        ));
+    }
+    // kmesh.dat uses Cartesian inverse Bohr. FEFF structurefactor.f90
+    // converts these to reduced Cartesian coordinates before calling STRSET.
+    let k_scale = setup.kspace_lattice.alat_bohr / std::f64::consts::TAU;
+    Ok([
+        setup.k_points[(k_point_index, 0)] * k_scale,
+        setup.k_points[(k_point_index, 1)] * k_scale,
+        setup.k_points[(k_point_index, 2)] * k_scale,
+    ])
+}
+
+fn fms_structure_factor_input<'a>(
+    setup: &'a FmsKspaceHandoffSetup,
+    tables: &'a KSpaceEwaldEnergyTables,
+    energy_index: usize,
+    spin: usize,
+    k_point_index: usize,
+) -> Result<BandStructureFactorFromKspaceNonRelInput<'a>> {
     let reduced_energy = setup
         .kspace_energy
         .reduced_energy(energy_index, spin)
@@ -2204,24 +2283,8 @@ pub fn fms_kspace_non_rel_structure_factor(
                 ),
             )
         })?;
-    if k_point_index >= setup.k_points.nrows() {
-        return Err(invalid_reciprocal_error(
-            "kspace_point",
-            format!(
-                "k-point index {k_point_index} is outside {} integration points",
-                setup.k_points.nrows()
-            ),
-        ));
-    }
-    // kmesh.dat uses Cartesian inverse Bohr. FEFF structurefactor.f90
-    // converts these to reduced Cartesian coordinates before calling STRSET.
-    let k_scale = setup.kspace_lattice.alat_bohr / std::f64::consts::TAU;
-    let k = [
-        setup.k_points[(k_point_index, 0)] * k_scale,
-        setup.k_points[(k_point_index, 1)] * k_scale,
-        setup.k_points[(k_point_index, 2)] * k_scale,
-    ];
-    band_structure_factor_from_kspace_non_rel(BandStructureFactorFromKspaceNonRelInput {
+    let k = fms_reduced_point(setup, k_point_index)?;
+    Ok(BandStructureFactorFromKspaceNonRelInput {
         kspace: KSpaceStrsetNonRelFromLatticeSumInput {
             lattice_sum: KSpaceStrbbddInput {
                 k,
@@ -2265,7 +2328,6 @@ pub fn fms_kspace_non_rel_structure_factor(
         angular_lmax: setup.kspace_angular.angular_lmax,
         basis_transforms: &setup.kspace_angular.basis_transforms,
     })
-    .map_err(|source| invalid_reciprocal_error("kspace_structure_factor", source.to_string()))
 }
 
 /// Build one borrowed non-relativistic KSPACE structure-factor input.
@@ -2737,14 +2799,14 @@ fn reciprocal_cell_first_lattice_length(cell: &ReciprocalCell) -> Result<f64> {
 /// Read FEFF `kmesh.dat` text from a file.
 pub fn read_kmesh_dat(path: impl AsRef<Path>) -> Result<KmeshDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_kmesh_dat(&text)
 }
 
 /// Write FEFF `kmesh.dat` text to a file.
 pub fn write_kmesh_dat(path: impl AsRef<Path>, data: &KmeshDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, kmesh_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, kmesh_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn validate_bandstructure_dat(data: &BandstructureDatData) -> Result<()> {
@@ -3015,9 +3077,7 @@ fn parse_usize(path: &'static str, line: usize, field: &'static str, token: &str
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(path, line, format!("invalid {field} value {token:?}")))
 }
 
@@ -3630,6 +3690,31 @@ mod tests {
         let tables = fms_kspace_ewald_energy_tables_from_handoff(&setup, 0, 0)?;
         let actual =
             fms_kspace_non_rel_structure_factor(&setup, &tables, 0, 0, 0)?.structure_factor;
+        let evaluate = fms_kspace_non_rel_structure_factor_mesh(&setup, &tables, 0, 0)?;
+        let bits = |value: Complex32| (value.re.to_bits(), value.im.to_bits());
+        assert_eq!(evaluate(0)?.structure_factor.mapv(bits), actual.mapv(bits));
+        let last = setup.k_points.nrows() - 1;
+        let scalar = fms_kspace_non_rel_structure_factor(&setup, &tables, 0, 0, last)?;
+        assert_eq!(
+            evaluate(last)?.structure_factor.mapv(bits),
+            scalar.structure_factor.mapv(bits)
+        );
+        let geometry = setup.mesh_geometry();
+        let indexed = fms_kspace_non_rel_structure_factor_mesh_with_geometry(
+            &setup,
+            &tables,
+            0,
+            0,
+            Some(&geometry),
+        )?;
+        for point in [0, last, 0] {
+            assert_eq!(
+                indexed(point)?.structure_factor.mapv(bits),
+                evaluate(point)?.structure_factor.mapv(bits)
+            );
+        }
+        assert!(indexed(setup.k_points.nrows()).is_err());
+        assert!(evaluate(setup.k_points.nrows()).is_err());
         // FEFF 0a4fbd7, Graphite POT first contour point, first k-point.
         // Values are taken immediately after structurefactor in kkrintegral.
         for (row, column, real, imaginary) in [
@@ -3683,6 +3768,24 @@ mod tests {
             vertical.energy_dependent_terms,
             reset.energy_dependent_terms
         );
+        // The radial factors and the G cutoff must still follow each
+        // energy, even when reusing the same reduced k-vector.
+        let geometry = setup.mesh_geometry();
+        for (energy, tables) in [(1, &reset), (0, &first), (1, &vertical)] {
+            let scalar = fms_kspace_non_rel_structure_factor(&setup, tables, energy, 0, 0)?;
+            let indexed = fms_kspace_non_rel_structure_factor_mesh_with_geometry(
+                &setup,
+                tables,
+                energy,
+                0,
+                Some(&geometry),
+            )?(0)?;
+            let bits = |z: Complex| (z.re.to_bits(), z.im.to_bits());
+            assert_eq!(
+                indexed.kspace.dllmmke.mapv(bits),
+                scalar.kspace.dllmmke.mapv(bits)
+            );
+        }
         Ok(())
     }
 

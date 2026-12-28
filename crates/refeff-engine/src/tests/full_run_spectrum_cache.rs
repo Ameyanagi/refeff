@@ -280,7 +280,7 @@ fn full_run_scheduler_regenerates_stale_compton_outputs_from_rhorrp_handoffs() -
     write_full_run_compton_rhorrp_input(&input)?;
     execute_rdinp(&input, &output)?;
     write_full_run_compton_rhorrp_callback_handoffs(&output)?;
-    assert!(crate::rhorrp::has_rhorrp_density_callback_source(&output));
+    assert!(crate::rhorrp::density_callback_source(&output)?.is_some());
 
     let first_reports = run_supported_cached_modules(&output)?;
     assert!(

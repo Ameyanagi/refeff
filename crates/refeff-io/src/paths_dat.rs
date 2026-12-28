@@ -554,13 +554,13 @@ pub fn parse_paths_dat(text: &str) -> Result<PathsDatData> {
 /// Write FEFF `paths.dat` text to a file.
 pub fn write_paths_dat(path: impl AsRef<Path>, data: &PathsDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, paths_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, paths_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `paths.dat` text from a file.
 pub fn read_paths_dat(path: impl AsRef<Path>) -> Result<PathsDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_paths_dat(&text)
 }
 

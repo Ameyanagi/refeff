@@ -18,36 +18,49 @@ pub fn scattering_amplitude_matrix(
     let phase_offset = validate_scattering_amplitude_input(input)?;
     let angular_count = checked_count("angular_limit", input.angular_limit)?;
     let max_lambda_count = input.left_lambda_count.max(input.right_lambda_count);
-    let max_m = input.angular_limit;
-    let max_n = lambda_n_limit(input.n_indices, max_lambda_count)?;
-    let max_m_count = checked_count("angular_limit", max_m)?;
-    let max_n_count = checked_count("nlam", max_n)?;
-    let mut gam = Array3::<Complex>::zeros((angular_count, max_m_count, max_n_count).f());
-    let mut gamtl = Array3::<Complex>::zeros((angular_count, max_m_count, max_n_count).f());
+    // FEFF lists opposite magnetic partners together. Their gamma
+    // factors depend only on |m| and n. The final rotation keeps signed m.
+    let mut indices =
+        smallvec::SmallVec::<[(usize, usize, usize); 16]>::with_capacity(max_lambda_count);
+    let mut columns = smallvec::SmallVec::<[usize; 16]>::with_capacity(max_lambda_count);
+    let (mut left_count, mut right_count) = (0, 0);
+    for lambda in 0..max_lambda_count {
+        let magnetic = lambda_abs_magnetic(input.m_indices[lambda], lambda)?;
+        let order = lambda_order(input.n_indices[lambda], lambda)?;
+        let combined_mn = magnetic
+            .checked_add(order)
+            .ok_or(GenfmtError::InvalidLambdaIndex {
+                index: lambda,
+                field: "nlam",
+                value: input.n_indices[lambda],
+            })?;
+        let pair = (magnetic, order, combined_mn);
+        if indices.last() != Some(&pair) {
+            indices.push(pair);
+        }
+        columns.push(indices.len() - 1);
+        if lambda < input.left_lambda_count {
+            left_count = indices.len();
+        }
+        if lambda < input.right_lambda_count {
+            right_count = indices.len();
+        }
+    }
+    let left_len = angular_count * left_count;
+    let right_len = angular_count * right_count;
+    let mut work = vec![Complex::new(0., 0.); left_len + right_len];
+    let (gam, gamtl) = work.split_at_mut(left_len);
 
     for l in 0..=input.angular_limit {
         let t_matrix = averaged_t_matrix(input.phase_shifts, phase_offset, l)?;
-        for lambda in 0..max_lambda_count {
-            let magnetic = lambda_abs_magnetic(input.m_indices[lambda], lambda)?;
+        for (lambda, &(magnetic, order, combined_mn)) in indices.iter().enumerate() {
             if magnetic > l {
                 continue;
             }
-            let order = lambda_order(input.n_indices[lambda], lambda)?;
-            if order > max_n {
-                continue;
-            }
+            let normalization = xnlm_entry(input.xnlm, magnetic, l)?;
 
-            if lambda < input.left_lambda_count {
-                let combined_mn =
-                    magnetic
-                        .checked_add(order)
-                        .ok_or(GenfmtError::InvalidLambdaIndex {
-                            index: lambda,
-                            field: "nlam",
-                            value: input.n_indices[lambda],
-                        })?;
-                let normalization = xnlm_entry(input.xnlm, magnetic, l)?;
-                gam[(l, magnetic, order)] = if combined_mn <= l {
+            if lambda < left_count {
+                gam[lambda * angular_count + l] = if combined_mn <= l {
                     let sign = alternating_sign(magnetic);
                     normalization
                         * sign
@@ -62,9 +75,8 @@ pub fn scattering_amplitude_matrix(
                 };
             }
 
-            if lambda < input.right_lambda_count {
-                let normalization = xnlm_entry(input.xnlm, magnetic, l)?;
-                gamtl[(l, magnetic, order)] = t_matrix / normalization
+            if lambda < right_count {
+                gamtl[lambda * angular_count + l] = t_matrix / normalization
                     * complex_entry(
                         input.second_leg_polynomials,
                         "second_leg_polynomials",
@@ -79,33 +91,32 @@ pub fn scattering_amplitude_matrix(
         Array2::<Complex>::zeros((input.left_lambda_count, input.right_lambda_count).f());
     for left in 0..input.left_lambda_count {
         let m1 = input.m_indices[left];
-        let n1 = lambda_order(input.n_indices[left], left)?;
-        let abs_m1 = lambda_abs_magnetic(m1, left)?;
+        let column = columns[left];
+        let (_, _, combined_mn) = indices[column];
+        let start = column * angular_count;
+        let first_column = &gam[start..start + angular_count];
+        let phase =
+            (input.eta != 0.0).then(|| (-Complex::new(0.0, 1.0) * input.eta * (m1 as Real)).exp());
         for right in 0..input.right_lambda_count {
             let m2 = input.m_indices[right];
-            let n2 = lambda_order(input.n_indices[right], right)?;
-            let abs_m2 = lambda_abs_magnetic(m2, right)?;
-            let combined_mn = abs_m1
-                .checked_add(n1)
-                .ok_or(GenfmtError::InvalidLambdaIndex {
-                    index: left,
-                    field: "nlam",
-                    value: input.n_indices[left],
-                })?;
-            let l_min = abs_m1.max(abs_m2).max(combined_mn).max(n2);
+            let column = columns[right];
+            let (abs_m2, n2, _) = indices[column];
+            let l_min = combined_mn.max(abs_m2).max(n2);
             let mut value = Complex::new(0.0, 0.0);
 
-            for l in l_min..=input.angular_limit {
-                if abs_m1 > l || abs_m2 > l {
-                    continue;
+            if l_min <= input.angular_limit {
+                let (first, second) =
+                    rotation_indices(input.rotation, input.rotation_magnetic_offset, m1, m2)?;
+                let start = column * angular_count;
+                let second_column = &gamtl[start..start + angular_count];
+                for l in l_min..angular_count {
+                    let rotation = rotation_value(input.rotation, l, first, second)?;
+                    value += first_column[l] * second_column[l] * rotation;
                 }
-                let rotation =
-                    rotation_entry(input.rotation, input.rotation_magnetic_offset, l, m1, m2)?;
-                value += gam[(l, abs_m1, n1)] * gamtl[(l, abs_m2, n2)] * rotation;
             }
 
-            if input.eta != 0.0 {
-                value *= (-Complex::new(0.0, 1.0) * input.eta * (m1 as Real)).exp();
+            if let Some(phase) = phase {
+                value *= phase;
             }
             matrix[(left, right)] = value;
         }
@@ -124,22 +135,22 @@ pub fn scattering_amplitude_matrix(
 pub fn polarized_scattering_amplitude_matrix(
     input: PolarizedScatteringAmplitudeInput<'_>,
 ) -> Result<Array2<Complex>, GenfmtError> {
-    validate_polarized_scattering_amplitude_input(input)?;
+    let transition_l = validate_polarized_scattering_amplitude_input(input)?;
     let mut matrix = Array2::<Complex>::zeros((input.lambda_count, input.lambda_count).f());
     if input.lambda_count == 0 {
         return Ok(matrix);
     }
 
-    let transition_l = transition_angular_momenta(input.transition_angular_momenta)?;
     let Some((min_l, max_l)) = active_transition_limits(&transition_l) else {
         return Ok(matrix);
     };
     let angular_count = checked_count("lind", max_l)?;
     let max_n = lambda_n_limit(input.n_indices, input.lambda_count)?;
     let max_n_count = checked_count("nlam", max_n)?;
-    let mut gam = Array3::<Complex>::zeros((angular_count, angular_count, max_n_count).f());
-    let mut gamtl = Array3::<Complex>::zeros((angular_count, angular_count, max_n_count).f());
-
+    let len = angular_count * angular_count * max_n_count;
+    let mut work = vec![Complex::new(0., 0.); 2 * len];
+    let (gam, gamtl) = work.split_at_mut(len);
+    let index = |l, magnetic, order| (order * angular_count + magnetic) * angular_count + l;
     for l in min_l..=max_l {
         let t_matrix = (2 * l + 1) as Real;
         for lambda in 0..input.lambda_count {
@@ -161,7 +172,7 @@ pub fn polarized_scattering_amplitude_matrix(
                         value: input.n_indices[lambda],
                     })?;
             let normalization = xnlm_entry(input.xnlm, magnetic, l)?;
-            gam[(l, magnetic, order)] = if combined_mn <= l {
+            gam[index(l, magnetic, order)] = if combined_mn <= l {
                 let sign = alternating_sign(magnetic);
                 normalization
                     * sign
@@ -174,7 +185,7 @@ pub fn polarized_scattering_amplitude_matrix(
             } else {
                 Complex::new(0.0, 0.0)
             };
-            gamtl[(l, magnetic, order)] = t_matrix / normalization
+            gamtl[index(l, magnetic, order)] = t_matrix / normalization
                 * complex_entry(
                     input.second_leg_polynomials,
                     "second_leg_polynomials",
@@ -184,46 +195,71 @@ pub fn polarized_scattering_amplitude_matrix(
         }
     }
 
+    // A radial factor depends on the transition only. Keep FEFF transition
+    // order and ignore channels no lambda can reach.
+    let min_m = input
+        .m_indices
+        .iter()
+        .take(input.lambda_count)
+        .map(|m| m.unsigned_abs() as usize)
+        .min()
+        .unwrap_or(0);
+    let mut active = smallvec::SmallVec::<[(usize, usize, Complex); 8]>::new();
+    for (k, &l) in transition_l.iter().enumerate() {
+        if let Some(l) = l
+            && l >= min_m
+        {
+            active.push((
+                k,
+                l,
+                complex_vector_entry(input.radial_factors, "radial_factors", k)?,
+            ));
+        }
+    }
     for left in 0..input.lambda_count {
         let m1 = input.m_indices[left];
         let n1 = lambda_order(input.n_indices[left], left)?;
         let abs_m1 = lambda_abs_magnetic(m1, left)?;
+        let phase = (-Complex::new(0.0, 1.0) * input.eta * (m1 as Real)).exp();
         for right in 0..input.lambda_count {
             let m2 = input.m_indices[right];
             let n2 = lambda_order(input.n_indices[right], right)?;
             let abs_m2 = lambda_abs_magnetic(m2, right)?;
             let mut value = Complex::new(0.0, 0.0);
 
-            for (k1, &maybe_l1) in transition_l.iter().enumerate() {
-                let Some(l1) = maybe_l1 else {
-                    continue;
-                };
+            if abs_m1 > max_l || abs_m2 > max_l {
+                matrix[(left, right)] = value * phase;
+                continue;
+            }
+            let (first, second) = transition_matrix_indices(
+                input.transition_matrix,
+                input.transition_magnetic_offset,
+                m1,
+                m2,
+            )?;
+            for &(k1, l1, radial1) in &active {
                 if abs_m1 > l1 {
                     continue;
                 }
-                for (k2, &maybe_l2) in transition_l.iter().enumerate() {
-                    let Some(l2) = maybe_l2 else {
-                        continue;
-                    };
+                for &(k2, l2, radial2) in &active {
                     if abs_m2 > l2 {
                         continue;
                     }
-                    value += transition_matrix_entry(
+                    value += complex4_entry(
                         input.transition_matrix,
-                        input.transition_magnetic_offset,
-                        m1,
+                        "transition_matrix",
+                        first,
                         k1,
-                        m2,
+                        second,
                         k2,
-                    )? * complex_vector_entry(input.radial_factors, "radial_factors", k1)?
-                        * complex_vector_entry(input.radial_factors, "radial_factors", k2)?
-                        * gam[(l1, abs_m1, n1)]
-                        * gamtl[(l2, abs_m2, n2)];
+                    )? * radial1
+                        * radial2
+                        * gam[index(l1, abs_m1, n1)]
+                        * gamtl[index(l2, abs_m2, n2)];
                 }
             }
 
-            matrix[(left, right)] =
-                value * (-Complex::new(0.0, 1.0) * input.eta * (m1 as Real)).exp();
+            matrix[(left, right)] = value * phase;
         }
     }
 
@@ -966,56 +1002,31 @@ pub fn genfmt_ordinary_transition_matrices(
 ) -> Result<GenfmtOrdinaryTransitionMatrices, GenfmtError> {
     validate_ordinary_transition_spin_inputs(input)?;
 
-    let mut per_spin = Vec::with_capacity(input.active_spin_channel_count);
-    let mut b_matrix_spin_indices = Vec::with_capacity(input.active_spin_channel_count);
-    for _active_spin in 0..input.active_spin_channel_count {
-        let b_matrix_spin_index = if input.active_spin_channel_count == 2 {
-            input.available_spin_channels - 1
-        } else {
-            let mmtr_spin_argument = input.spin_selector;
-            mmtr_b_matrix_spin_index(mmtr_spin_argument, input.available_spin_channels)?
-        };
-        let matrix = energy_independent_transition_matrix(EnergyIndependentMatrixInput {
-            transition_angular_momenta: input.transition_angular_momenta,
-            transition_b_matrix: input.transition_b_matrix,
-            transition_magnetic_offset: input.transition_magnetic_offset,
-            spin_index: b_matrix_spin_index,
-            initial_l: input.initial_l,
-            magnetic_limit: input.magnetic_limit,
-            rotation_magnetic_offset: input.rotation_magnetic_offset,
-            rotations: input.rotations,
-        })?;
-        b_matrix_spin_indices.push(b_matrix_spin_index);
-        per_spin.push(matrix);
-    }
-
-    let shape = per_spin[0].shape();
-    let mut matrices = Array5::<Complex>::zeros(
-        (
-            input.active_spin_channel_count,
-            shape[0],
-            shape[1],
-            shape[2],
-            shape[3],
-        )
-            .f(),
-    );
-    for (spin, matrix) in per_spin.iter().enumerate() {
-        for m1 in 0..shape[0] {
-            for transition1 in 0..shape[1] {
-                for m2 in 0..shape[2] {
-                    for transition2 in 0..shape[3] {
-                        matrices[(spin, m1, transition1, m2, transition2)] =
-                            matrix[(m1, transition1, m2, transition2)];
-                    }
-                }
-            }
-        }
-    }
-
+    // The two mmtr calls select the same bmat slot. Rotate once and
+    // duplicate only the result, keeping the spin axis contiguous.
+    let spins = input.active_spin_channel_count;
+    let spin_index = spins - 1;
+    let matrix = energy_independent_transition_matrix(EnergyIndependentMatrixInput {
+        transition_angular_momenta: input.transition_angular_momenta,
+        transition_b_matrix: input.transition_b_matrix,
+        transition_magnetic_offset: input.transition_magnetic_offset,
+        spin_index,
+        initial_l: input.initial_l,
+        magnetic_limit: input.magnetic_limit,
+        rotation_magnetic_offset: input.rotation_magnetic_offset,
+        rotations: input.rotations,
+    })?;
+    let matrices = if spins == 1 {
+        matrix.insert_axis(ndarray::Axis(0))
+    } else {
+        let (m1, k1, m2, k2) = matrix.dim();
+        Array5::from_shape_fn((spins, m1, k1, m2, k2).f(), |(_, i, j, k, l)| {
+            matrix[(i, j, k, l)]
+        })
+    };
     Ok(GenfmtOrdinaryTransitionMatrices {
         matrices,
-        b_matrix_spin_indices,
+        b_matrix_spin_indices: vec![spin_index; spins],
     })
 }
 
@@ -1046,22 +1057,6 @@ fn validate_ordinary_transition_spin_inputs(
         });
     }
     Ok(())
-}
-
-fn mmtr_b_matrix_spin_index(
-    mmtr_spin_argument: i32,
-    available_spin_channels: usize,
-) -> Result<usize, GenfmtError> {
-    if mmtr_spin_argument == 1 {
-        available_spin_channels
-            .checked_sub(1)
-            .ok_or(GenfmtError::InvalidAngularLimit {
-                name: "available_spin_channels",
-                value: available_spin_channels,
-            })
-    } else {
-        Ok(0)
-    }
 }
 
 fn validate_scattering_amplitude_input(
@@ -1131,7 +1126,7 @@ fn validate_scattering_amplitude_input(
 
 fn validate_polarized_scattering_amplitude_input(
     input: PolarizedScatteringAmplitudeInput<'_>,
-) -> Result<(), GenfmtError> {
+) -> Result<TransitionMomenta, GenfmtError> {
     validate_finite_scalar("eta", input.eta)?;
     let lambda_len = input.m_indices.len().min(input.n_indices.len());
     validate_lambda_count("lambda_count", input.lambda_count, lambda_len)?;
@@ -1177,9 +1172,8 @@ fn validate_polarized_scattering_amplitude_input(
         magnetic_required,
     )?;
 
-    if let Some((_, max_l)) = active_transition_limits(&transition_angular_momenta(
-        input.transition_angular_momenta,
-    )?) {
+    let transition_l = transition_angular_momenta(input.transition_angular_momenta)?;
+    if let Some((_, max_l)) = active_transition_limits(&transition_l) {
         let angular_count = checked_count("lind", max_l)?;
         ensure_axis_len("xnlm", "m", input.xnlm.shape()[0], angular_count)?;
         ensure_axis_len("xnlm", "l", input.xnlm.shape()[1], angular_count)?;
@@ -1197,7 +1191,7 @@ fn validate_polarized_scattering_amplitude_input(
         )?;
     }
 
-    Ok(())
+    Ok(transition_l)
 }
 
 fn validate_jas_spin_transition_input(
@@ -1751,9 +1745,11 @@ fn lambda_m_limit(m_indices: ArrayView1<'_, i32>, count: usize) -> Result<usize,
     Ok(max_m)
 }
 
+type TransitionMomenta = smallvec::SmallVec<[Option<usize>; 8]>;
+
 fn transition_angular_momenta(
     transition_l: ArrayView1<'_, i32>,
-) -> Result<Vec<Option<usize>>, GenfmtError> {
+) -> Result<TransitionMomenta, GenfmtError> {
     transition_l
         .iter()
         .enumerate()
@@ -2209,6 +2205,16 @@ fn rotation_entry(
     first_magnetic: i32,
     second_magnetic: i32,
 ) -> Result<Real, GenfmtError> {
+    let (first, second) = rotation_indices(rotation, offset, first_magnetic, second_magnetic)?;
+    rotation_value(rotation, angular_momentum, first, second)
+}
+
+fn rotation_indices(
+    rotation: ArrayView3<'_, Real>,
+    offset: usize,
+    first_magnetic: i32,
+    second_magnetic: i32,
+) -> Result<(usize, usize), GenfmtError> {
     let first = signed_magnetic_index(
         first_magnetic,
         offset,
@@ -2225,6 +2231,15 @@ fn rotation_entry(
         "m2",
         rotation.shape()[2],
     )?;
+    Ok((first, second))
+}
+
+fn rotation_value(
+    rotation: ArrayView3<'_, Real>,
+    angular_momentum: usize,
+    first: usize,
+    second: usize,
+) -> Result<Real, GenfmtError> {
     let value = rotation[(angular_momentum, first, second)];
     if value.is_finite() {
         Ok(value)
@@ -2238,14 +2253,12 @@ fn rotation_entry(
     }
 }
 
-fn transition_matrix_entry(
+fn transition_matrix_indices(
     transition_matrix: ArrayView4<'_, Complex>,
     offset: usize,
     first_magnetic: i32,
-    first_transition: usize,
     second_magnetic: i32,
-    second_transition: usize,
-) -> Result<Complex, GenfmtError> {
+) -> Result<(usize, usize), GenfmtError> {
     let first = signed_magnetic_index(
         first_magnetic,
         offset,
@@ -2262,14 +2275,7 @@ fn transition_matrix_entry(
         "m2",
         transition_matrix.shape()[2],
     )?;
-    complex4_entry(
-        transition_matrix,
-        "transition_matrix",
-        first,
-        first_transition,
-        second,
-        second_transition,
-    )
+    Ok((first, second))
 }
 
 fn transition_b_matrix_entry(

@@ -23,6 +23,7 @@ mod compton;
 mod crpa;
 #[cfg(feature = "full")]
 mod dmdw;
+mod dmdw_path;
 #[cfg(feature = "full")]
 mod eels;
 #[cfg(feature = "full")]
@@ -784,6 +785,14 @@ fn execute_pipeline(
     output_dir: &Path,
     after_rdinp: impl FnOnce(&RdinpReport) -> Result<()>,
 ) -> Result<RunReport> {
+    refeff_io::handoffs::with_handoffs(|| execute_stages(input, output_dir, after_rdinp))
+}
+
+fn execute_stages(
+    input: &Path,
+    output_dir: &Path,
+    after_rdinp: impl FnOnce(&RdinpReport) -> Result<()>,
+) -> Result<RunReport> {
     // Full runs may intentionally consume pre-existing handoffs from partial
     // inputs. The explicit `check` command validates standalone calculations.
     execution::start("rdinp")?;
@@ -1111,10 +1120,10 @@ pub(crate) fn work_dir_for_input(input: &Path) -> &Path {
 }
 
 pub fn execute_rdinp(input: &Path, output_dir: &Path) -> Result<RdinpReport> {
-    std::fs::create_dir_all(output_dir)
+    refeff_io::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let error_sentinel = output_dir.join(".feff.error");
-    std::fs::write(&error_sentinel, rdinp::rdinp_error_sentinel_string())
+    refeff_io::fs::write(&error_sentinel, rdinp::rdinp_error_sentinel_string())
         .with_context(|| format!("failed to write {}", error_sentinel.display()))?;
 
     let parsed = FeffInput::parse_file(input)?;
@@ -1123,30 +1132,46 @@ pub fn execute_rdinp(input: &Path, output_dir: &Path) -> Result<RdinpReport> {
         Err(error) => {
             if let Ok(content) = rdinp::rdinp_error_log_string(&parsed, &error) {
                 let output_path = output_dir.join("log.dat");
-                std::fs::write(&output_path, content)
+                refeff_io::fs::write(&output_path, content)
                     .with_context(|| format!("failed to write {}", output_path.display()))?;
             }
             return Err(error.into());
         }
     };
     let outputs = rdinp::text_outputs(&document)?;
+    // MPSE reads the external loss table beside the root input. Keep any
+    // workspace-supplied table, including when input and output coincide.
+    if document.i_plsmn > 0 && !document.opcons {
+        use refeff_io::fs::WorkspacePath as _;
+        let source = input.with_file_name("loss.dat");
+        let destination = output_dir.join("loss.dat");
+        if !destination.is_artifact() && source.is_artifact() {
+            refeff_io::fs::copy(&source, &destination).with_context(|| {
+                format!(
+                    "failed to copy MPSE loss table from {} to {}",
+                    source.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
     let log_dat = rdinp::rdinp_log_dat_string(&document).ok();
     let stdout = rdinp::rdinp_stdout_string(&document).ok();
     for (name, content) in outputs {
         let output_path = output_dir.join(name.as_ref());
-        if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = output_path.parent().filter(|parent| *parent != output_dir) {
+            refeff_io::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        std::fs::write(&output_path, content)
+        refeff_io::fs::write(&output_path, content)
             .with_context(|| format!("failed to write {}", output_path.display()))?;
     }
     if let Some(content) = &log_dat {
         let output_path = output_dir.join("log.dat");
-        std::fs::write(&output_path, content)
+        refeff_io::fs::write(&output_path, content)
             .with_context(|| format!("failed to write {}", output_path.display()))?;
     }
-    match std::fs::remove_file(&error_sentinel) {
+    match refeff_io::fs::remove_file(&error_sentinel) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {

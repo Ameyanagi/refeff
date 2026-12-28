@@ -258,13 +258,13 @@ fn read_xsecl_table(
     parse: impl FnOnce(&str) -> Result<XseclDatData>,
 ) -> Result<XseclDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse(&text)
 }
 
 fn write_text(path: impl AsRef<Path>, text: String) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, text).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, text).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_header<'a>(
@@ -364,7 +364,7 @@ fn is_legacy_scalar_noise_row(line: &str) -> bool {
     }
     let Ok(values) = tokens
         .iter()
-        .map(|token| token.replace(['D', 'd'], "E").parse::<f64>())
+        .map(|token| crate::format::parse_fortran_f64(token))
         .collect::<std::result::Result<Vec<_>, _>>()
     else {
         return false;
@@ -583,7 +583,7 @@ fn next_nonempty_line<'a>(
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error_value(
             path,
             line,

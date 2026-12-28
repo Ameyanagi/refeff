@@ -28,13 +28,13 @@ pub fn config_inp_lines_string(lines: &[String]) -> Result<String> {
 
 pub fn write_config_inp(path: impl AsRef<Path>, input: &ConfigInput) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, config_inp_string(input)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, config_inp_string(input)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `config.inp` text from a file.
 pub fn read_config_inp(path: impl AsRef<Path>) -> Result<ConfigInput> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_config_inp(&text)
 }
 

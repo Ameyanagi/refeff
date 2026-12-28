@@ -64,13 +64,13 @@ pub fn parse_misc_dat(text: &str) -> Result<MiscDatData> {
 /// Write FEFF `misc.dat` text to a file.
 pub fn write_misc_dat(path: impl AsRef<Path>, data: &MiscDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, misc_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, misc_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `misc.dat` text from a file.
 pub fn read_misc_dat(path: impl AsRef<Path>) -> Result<MiscDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_misc_dat(&text)
 }
 

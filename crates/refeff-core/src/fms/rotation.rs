@@ -50,6 +50,11 @@ pub fn fms_yprep_geometry(
             .f(),
     );
 
+    let mut small_d = rotation_workspace(lmax);
+    // Indexed by the actual FEFF angles, including signed zero. Lattice
+    // translations often repeat a direction at several different distances.
+    let mut directions = std::collections::HashMap::new();
+    let pair_len = magnetic_count * magnetic_count * angular_count * 2;
     for atom1 in 0..atom_count {
         for atom2 in 0..atom_count {
             let (beta, pair_phi) = pair_polar_angles(&positions, atom1, atom2)?;
@@ -57,24 +62,35 @@ pub fn fms_yprep_geometry(
             if atom1 == atom2 {
                 continue;
             }
-            let forward =
-                fms_rotation_matrix(lmax, mmax, beta, pair_phi, FmsRotationDirection::Forward)?;
-            copy_rotation_table(
-                &forward.view(),
-                &mut rotations,
-                atom2,
-                atom1,
-                FmsRotationDirection::Forward,
-            );
-            let backward =
-                fms_rotation_matrix(lmax, mmax, -beta, pair_phi, FmsRotationDirection::Backward)?;
-            copy_rotation_table(
-                &backward.view(),
-                &mut rotations,
-                atom2,
-                atom1,
-                FmsRotationDirection::Backward,
-            );
+            let offset = (atom1 * atom_count + atom2) * pair_len;
+            let key = (beta.to_bits(), pair_phi.to_bits());
+            if let Some(&first) = directions.get(&key)
+                && let Some(values) = rotations.as_slice_memory_order_mut()
+            {
+                values.copy_within(first..first + pair_len, offset);
+                continue;
+            }
+            directions.insert(key, offset);
+            let mut pair = rotations
+                .index_axis_mut(Axis(5), atom1)
+                .index_axis_move(Axis(4), atom2);
+            for (branch, (angle, direction)) in [
+                (beta, FmsRotationDirection::Forward),
+                (-beta, FmsRotationDirection::Backward),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                fill_rotation_matrix(
+                    lmax,
+                    mmax,
+                    angle,
+                    pair_phi,
+                    direction,
+                    &mut small_d,
+                    pair.index_axis_mut(Axis(3), branch),
+                )?;
+            }
         }
     }
 
@@ -94,6 +110,33 @@ pub fn fms_rotation_matrix(
     direction: FmsRotationDirection,
 ) -> Result<Array3<Complex32>, FmsError> {
     validate_rotation_limits(lmax, mmax)?;
+    let mut drix = Array3::zeros((2 * lmax + 1, 2 * lmax + 1, lmax + 1).f());
+    fill_rotation_matrix(
+        lmax,
+        mmax,
+        beta,
+        phi,
+        direction,
+        &mut rotation_workspace(lmax),
+        drix.view_mut(),
+    )?;
+    Ok(drix)
+}
+
+// ROTXAN uses one-based indices through lmax + 1 and 2*lmax + 1.
+fn rotation_workspace(lmax: usize) -> Array3<f32> {
+    Array3::zeros((lmax + 2, 2 * lmax + 2, 2 * lmax + 2).f())
+}
+
+fn fill_rotation_matrix(
+    lmax: usize,
+    mmax: usize,
+    beta: f32,
+    phi: f32,
+    direction: FmsRotationDirection,
+    small_d: &mut Array3<f32>,
+    mut drix: ndarray::ArrayViewMut3<'_, Complex32>,
+) -> Result<(), FmsError> {
     if !beta.is_finite() {
         return Err(FmsError::NonFiniteRotationAngle { name: "beta" });
     }
@@ -101,17 +144,9 @@ pub fn fms_rotation_matrix(
         return Err(FmsError::NonFiniteRotationAngle { name: "phi" });
     }
 
-    let mut drix = Array3::zeros((2 * lmax + 1, 2 * lmax + 1, lmax + 1).f());
-    let mut dri0 = Array3::<f32>::zeros(
-        (
-            FMS_ROTATION_LMAX + 2,
-            2 * FMS_ROTATION_LMAX + 2,
-            2 * FMS_ROTATION_LMAX + 2,
-        )
-            .f(),
-    );
-    fill_rotxan_small_d(lmax, mmax, beta, &mut dri0);
-    copy_rotxan_small_d(lmax, mmax, &dri0.view(), &mut drix)?;
-    apply_rotxan_phase(lmax, phi, direction, &mut drix)?;
-    Ok(drix)
+    // The recurrence reads zero padding beyond the previous angular shell.
+    small_d.fill(0.0);
+    fill_rotxan_small_d(lmax, mmax, beta, small_d);
+    copy_rotxan_small_d(lmax, mmax, &small_d.view(), &mut drix)?;
+    apply_rotxan_phase(lmax, phi, direction, &mut drix)
 }

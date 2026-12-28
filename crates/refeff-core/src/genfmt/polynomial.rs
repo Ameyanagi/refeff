@@ -80,6 +80,15 @@ pub fn curved_wave_polynomials(
             value: input.lmaxp1,
         })?;
     let mut table = Array2::zeros((rows, input.mmaxp1).f());
+    fill_curved_wave_polynomials(input, table.view_mut())?;
+    Ok(table)
+}
+
+// Both callers pass a zero-filled table, including the extra diagonal row.
+pub(super) fn fill_curved_wave_polynomials(
+    input: CurvedWavePolynomialInput,
+    mut table: ndarray::ArrayViewMut2<'_, Complex>,
+) -> Result<(), GenfmtError> {
     let one = Complex::new(1.0, 0.0);
     let z = -Complex::new(0.0, 1.0) / input.rho;
 
@@ -110,7 +119,7 @@ pub fn curved_wave_polynomials(
         }
     }
 
-    Ok(table)
+    Ok(())
 }
 
 fn snlm_scaled_factorials() -> [Real; SNLM_FACTORIAL_COUNT] {

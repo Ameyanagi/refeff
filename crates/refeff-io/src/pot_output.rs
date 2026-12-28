@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use ndarray::ArrayView2;
 
 use crate::apot_bin::{ApotBinData, ApotBinMatrixValues};
-use crate::format::fortran_exp;
+use crate::format::write_fortran_exp;
 use crate::pot_bin::PotBinData;
 use crate::{IoError, Result};
 
@@ -179,16 +179,18 @@ pub fn write_potential_dat(
     for radial_index in 1..=wpot_output_radial_count() {
         let row = radial_index - 1;
         let radius = legacy_wpot_radius(radial_index);
-        writeln!(
-            out,
-            " {radial_index:>4}{}{}{}{}{}{}",
-            e12_4(radius),
-            e12_4(input.free_coulomb[(row, input.potential_index)]),
-            e12_4(input.free_density[(row, input.potential_index)] / PI4),
-            e12_4(input.overlapped_coulomb[(row, input.potential_index)]),
-            e12_4(input.total_potential[(row, input.potential_index)]),
-            e12_4(input.electron_density[(row, input.potential_index)] / PI4)
-        )?;
+        write!(out, " {radial_index:>4}")?;
+        for value in [
+            radius,
+            input.free_coulomb[(row, input.potential_index)],
+            input.free_density[(row, input.potential_index)] / PI4,
+            input.overlapped_coulomb[(row, input.potential_index)],
+            input.total_potential[(row, input.potential_index)],
+            input.electron_density[(row, input.potential_index)] / PI4,
+        ] {
+            write_fortran_exp(out, value, 12, 4)?;
+        }
+        out.write_char('\n')?;
     }
 
     Ok(())
@@ -379,10 +381,6 @@ fn checked_count(field: &'static str, zero_based_index: usize) -> Result<usize> 
 
 fn trim_feff_title(title: &str) -> &str {
     title.trim_end_matches(' ')
-}
-
-fn e12_4(value: f64) -> String {
-    fortran_exp(value, 12, 4)
 }
 
 fn wpot_output_radial_count() -> usize {

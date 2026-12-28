@@ -1,6 +1,6 @@
 [package]
 name = "refeff-engine"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Clap-free computational engine for the pure-Rust FEFF10 port"
@@ -15,6 +15,7 @@ license.workspace = true
 workspace = true
 
 [features]
+gpu = ["refeff-core/gpu"]
 default = ["full"]
 # The smallest complete path-expansion pipeline. Shared FMS and SCREEN
 # implementation support remains available internally because ATOMIC/POT and
@@ -28,14 +29,14 @@ sfconv = ["exafs"]
 full = ["exafs", "sfconv"]
 
 [dependencies]
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 anyhow.workspace = true
 ndarray.workspace = true
 num-complex.workspace = true
 rayon.workspace = true
-refeff-core = { path = "../refeff-core", version = "0.3.0" }
-refeff-io = { path = "../refeff-io", version = "0.3.0" }
-refeff-linalg = { path = "../refeff-linalg", version = "0.3.0" }
+refeff-core = { path = "../refeff-core", version = "0.4.0" }
+refeff-io = { path = "../refeff-io", version = "0.4.0" }
+refeff-linalg = { path = "../refeff-linalg", version = "0.4.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

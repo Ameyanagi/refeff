@@ -232,10 +232,71 @@ fn compton_jzzp_from_rhorrp_matches_explicit_callback() -> Result<(), ComptonErr
         explicit_rhorrp_density(tables.input(), first_point, second_point)
     })?;
 
-    assert_matrix_close(actual.view(), expected.view(), 1.0e-12);
+    assert_eq!(actual, expected);
     Ok(())
 }
 
+#[test]
+fn compton_projected_lines_match_scalar_point_pairs() -> Result<(), ComptonError> {
+    let mut grid = rhorrp_compton_grid()?;
+    grid.z = Array1::linspace(-0.2, 0.2, 17);
+    grid.rotate = true;
+    grid.rotation_matrix = compton_rotation_matrix([0., 1., 0.], 0.23)?;
+    // Some first points fall outside the central Voronoi cell. The second
+    // point selects either the on-site GG or a distinct off-site slice.
+    let mut tables = reference_rhorrp_compton_tables();
+    tables.atom_positions = ndarray::arr2(&[[0., 0., 0.], [0., 0., 0.25]]);
+    tables.atom_potentials.push(0);
+    let diagonal = Array4::from_shape_fn((tables.energies.len(), 2, 4, 4), |(e, _, i, j)| {
+        tables.diagonal_scattering[(e, 0, i, j)]
+    });
+    let central = diagonal.mapv(|g| g * Complex64::new(2., -1.));
+    let input = ComptonRhorrpDensityInput {
+        fms_atom_count: Some(2),
+        diagonal_scattering_matrices: Some(diagonal.view()),
+        central_scattering_matrices: Some(central.view()),
+        ..tables.input()
+    };
+    let actual = compton_jzzp_from_rhorrp(&grid, input)?;
+    let expected = compton_jzzp(&grid, |first, second| {
+        explicit_rhorrp_density(input, first, second)
+    })?;
+    for (&value, &reference) in actual.iter().zip(&expected) {
+        assert_close(value, reference, 1e-14 * reference.abs().max(1.));
+    }
+    Ok(())
+}
+
+#[test]
+fn compton_energy_contiguous_scattering_preserves_values_and_error_indices()
+-> Result<(), ComptonError> {
+    let grid = rhorrp_compton_grid()?;
+    let mut tables = reference_rhorrp_compton_tables();
+    let expected = compton_jzzp_from_rhorrp(&grid, tables.input())?;
+    // GG handoffs have the energy axis innermost in memory.
+    tables.diagonal_scattering = tables
+        .diagonal_scattering
+        .view()
+        .permuted_axes([1, 2, 3, 0])
+        .as_standard_layout()
+        .into_owned()
+        .permuted_axes([3, 0, 1, 2]);
+    assert_eq!(expected, compton_jzzp_from_rhorrp(&grid, tables.input())?);
+    tables.diagonal_scattering[(2, 0, 1, 3)].im = Real::NAN;
+    assert!(matches!(
+        compton_jzzp_from_rhorrp(&grid, tables.input()),
+        Err(ComptonError::RhorrpDensity {
+            source: crate::rhorrp::RhorrpError::NonFiniteValue {
+                name: "scattering_matrix.imag",
+                index: 39,
+                ..
+            }
+        })
+    ));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn compton_jzzp_is_identical_with_one_and_four_workers() -> Result<(), Box<dyn std::error::Error>> {
     let grid = rhorrp_compton_grid()?;
@@ -583,17 +644,6 @@ fn assert_vector_close(actual: Vector3, expected: Vector3, tolerance: Real) {
 fn assert_slice_close(actual: &[Real], expected: &[Real], tolerance: Real) {
     assert_eq!(actual.len(), expected.len());
     for (&actual, &expected) in actual.iter().zip(expected) {
-        assert_close(actual, expected, tolerance);
-    }
-}
-
-fn assert_matrix_close(
-    actual: ndarray::ArrayView2<'_, Real>,
-    expected: ndarray::ArrayView2<'_, Real>,
-    tolerance: Real,
-) {
-    assert_eq!(actual.dim(), expected.dim());
-    for (&actual, &expected) in actual.iter().zip(expected.iter()) {
         assert_close(actual, expected, tolerance);
     }
 }

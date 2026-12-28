@@ -1,4 +1,4 @@
-use ndarray::{Array1, ArrayView1};
+use ndarray::ArrayView1;
 
 use super::plasma::sfconv_q_limits_with_upper;
 use super::support::*;

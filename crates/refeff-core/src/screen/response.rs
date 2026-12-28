@@ -35,6 +35,13 @@ pub fn screen_energy_integration_delta(
         validate_finite_complex_input("energy", energy)?;
     }
 
+    integration_delta(energies, energy_index)
+}
+
+fn integration_delta(
+    energies: ArrayView1<'_, Complex>,
+    energy_index: usize,
+) -> Result<Complex, ScreenError> {
     let delta = if energy_index == 0 {
         (energies[1] - energies[0]) / 2.0
     } else if energy_index + 1 == energies.len() {
@@ -147,18 +154,31 @@ pub fn screen_integrated_response(
         });
     }
 
-    let mut integrated = Array2::zeros((input.active_count, input.active_count).f());
-    for energy_index in 0..energy_count {
-        let delta = screen_energy_integration_delta(input.energies, energy_index)?;
-        let response_at_energy = input.response_slices.index_axis(Axis(0), energy_index);
-        integrated = screen_integrate_response_step(
-            integrated.view(),
-            response_at_energy,
-            delta,
-            input.active_count,
-        )?;
+    validate_count_at_least("active_count", input.active_count, 1)?;
+    for &energy in input.energies {
+        validate_finite_complex_input("energy", energy)?;
     }
-    screen_symmetrize_response_upper(integrated.view(), input.active_count)
+    let deltas = (0..energy_count)
+        .map(|index| integration_delta(input.energies, index))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Energy is the contiguous axis of the Fortran-order response cube.
+    // Sum each element in contour order, then store both symmetric entries.
+    let mut integrated = Array2::zeros((input.active_count, input.active_count).f());
+    for column in 0..input.active_count {
+        let plane = input.response_slices.index_axis(Axis(2), column);
+        for row in 0..=column {
+            let mut value = Complex::new(0.0, 0.0);
+            for (&response, &delta) in plane.column(row).iter().zip(&deltas) {
+                validate_finite_complex_matrix("response_at_energy", row, column, response)?;
+                value += response * delta;
+                validate_result_finite_complex("integrated_response", value)?;
+            }
+            integrated[(row, column)] = value;
+            integrated[(column, row)] = value;
+        }
+    }
+    Ok(integrated)
 }
 
 /// Port the CRPA angular-channel density row.
@@ -230,18 +250,16 @@ pub fn screen_atomic_response_slice(
     validate_result_finite_complex("atomic_response_prefactor", prefactor)?;
 
     let mut response = Array2::zeros((active_count, active_count).f());
-    for row in 0..active_count {
-        let row_radius = radii[row];
-        let regular = regular_solution[row];
-        validate_positive("radius", row_radius)?;
-        validate_finite_complex_input("regular_solution", regular)?;
-        for column in row..active_count {
-            let column_radius = radii[column];
-            let irregular = irregular_solution[column];
-            validate_positive("radius", column_radius)?;
-            validate_finite_complex_input("irregular_solution", irregular)?;
-            let value =
-                prefactor * row_radius * column_radius * regular * regular * irregular * irregular;
+    let mut row_terms = Vec::with_capacity(active_count);
+    for column in 0..active_count {
+        let column_radius = radii[column];
+        let irregular = irregular_solution[column];
+        validate_positive("radius", column_radius)?;
+        validate_finite_complex_input("regular_solution", regular_solution[column])?;
+        validate_finite_complex_input("irregular_solution", irregular)?;
+        row_terms.push((prefactor * column_radius, regular_solution[column]));
+        for (row, &(factor, regular)) in row_terms.iter().enumerate() {
+            let value = factor * column_radius * regular * regular * irregular * irregular;
             validate_result_finite_complex("atomic_response_slice", value)?;
             response[(row, column)] = value;
         }
@@ -257,6 +275,13 @@ pub fn screen_atomic_response_slice(
 /// `fms_count` is FEFF `jnrm`; entries outside that prefix remain zero.
 pub fn screen_fms_response_slice(
     input: ScreenFmsResponseSliceInput<'_>,
+) -> Result<ComplexMat, ScreenError> {
+    screen_fms_response(input, None)
+}
+
+fn screen_fms_response(
+    input: ScreenFmsResponseSliceInput<'_>,
+    atomic: Option<ComplexMat>,
 ) -> Result<ComplexMat, ScreenError> {
     let ScreenFmsResponseSliceInput {
         radii,
@@ -293,26 +318,48 @@ pub fn screen_fms_response_slice(
     validate_result_finite_complex("fms_response_prefactor", prefactor)?;
     let cluster_green_squared = cluster_green * cluster_green;
 
-    let mut response = Array2::zeros((active_count, active_count).f());
-    for row in 0..fms_count {
-        let row_radius = radii[row];
-        let regular_row = regular_solution[row];
-        validate_positive("radius", row_radius)?;
-        validate_finite_complex_input("regular_solution", regular_row)?;
-        let regular_row_squared = regular_row * regular_row;
-        for column in row..fms_count {
-            let column_radius = radii[column];
-            let regular_column = regular_solution[column];
-            let irregular_column = irregular_solution[column];
-            validate_positive("radius", column_radius)?;
-            validate_finite_complex_input("regular_solution", regular_column)?;
-            validate_finite_complex_input("irregular_solution", irregular_column)?;
-            let cluster_term =
-                2.0 * cluster_green * regular_row_squared * regular_column * irregular_column
-                    + cluster_green_squared * regular_row_squared * regular_column * regular_column;
-            let value = prefactor * row_radius * column_radius * cluster_term;
+    // For a full channel, accumulate directly into its atomic triangle.
+    // Check the correction before reporting a sum error, as in the two passes.
+    let combine = atomic.is_some();
+    let mut combined_status = Ok(());
+    let mut response = atomic.unwrap_or_else(|| Array2::zeros((active_count, active_count).f()));
+    let mut row_terms = Vec::with_capacity(fms_count);
+    for column in 0..fms_count {
+        let column_radius = radii[column];
+        let regular = regular_solution[column];
+        let irregular = irregular_solution[column];
+        validate_positive("radius", column_radius)?;
+        validate_finite_complex_input("regular_solution", regular)?;
+        validate_finite_complex_input("irregular_solution", irregular)?;
+        let squared = regular * regular;
+        row_terms.push((
+            prefactor * column_radius,
+            2.0 * cluster_green * squared,
+            cluster_green_squared * squared,
+        ));
+        for (row, &(factor, linear, quadratic)) in row_terms.iter().enumerate() {
+            let cluster_term = linear * regular * irregular + quadratic * regular * regular;
+            let value = factor * column_radius * cluster_term;
             validate_result_finite_complex("fms_response_slice", value)?;
-            response[(row, column)] = value;
+            if combine {
+                let combined = response[(row, column)] + value;
+                if combined_status.is_ok() {
+                    combined_status =
+                        validate_result_finite_complex("cluster_response_slice", combined);
+                }
+                response[(row, column)] = combined;
+            } else {
+                response[(row, column)] = value;
+            }
+        }
+    }
+    combined_status?;
+    if combine {
+        // Preserve the sign of zero produced by adding the empty FMS tail.
+        for column in fms_count..active_count {
+            for row in 0..=column {
+                response[(row, column)] += Complex::default();
+            }
         }
     }
     Ok(response)
@@ -329,7 +376,7 @@ pub fn screen_fms_response_slice(
 pub fn screen_cluster_response_channel_slice(
     input: ScreenFmsResponseSliceInput<'_>,
 ) -> Result<ComplexMat, ScreenError> {
-    let mut response = screen_atomic_response_slice(
+    let response = screen_atomic_response_slice(
         input.radii,
         input.regular_solution,
         input.irregular_solution,
@@ -338,16 +385,7 @@ pub fn screen_cluster_response_channel_slice(
         input.angular_momentum,
         input.active_count,
     )?;
-    let correction = screen_fms_response_slice(input)?;
-    let active_count = response.nrows();
-    for row in 0..active_count {
-        for column in row..active_count {
-            let value = response[(row, column)] + correction[(row, column)];
-            validate_result_finite_complex("cluster_response_slice", value)?;
-            response[(row, column)] = value;
-        }
-    }
-    Ok(response)
+    screen_fms_response(input, Some(response))
 }
 
 /// Build one complete SCREEN response slice by summing angular channels.
@@ -387,8 +425,8 @@ pub fn screen_cluster_response_slice(
             active_count: input.active_count,
             fms_count: input.fms_count,
         })?;
-        for row in 0..input.active_count {
-            for column in row..input.active_count {
+        for column in 0..input.active_count {
+            for row in 0..=column {
                 let value = response[(row, column)] + channel[(row, column)];
                 validate_result_finite_complex("cluster_response_slice", value)?;
                 response[(row, column)] = value;
@@ -440,8 +478,8 @@ pub fn screen_cluster_response_slices(
             active_count: input.active_count,
             fms_count: input.fms_count,
         })?;
-        for row in 0..input.active_count {
-            for column in 0..input.active_count {
+        for column in 0..input.active_count {
+            for row in 0..=column {
                 response_slices[(energy_index, row, column)] = response[(row, column)];
             }
         }
@@ -498,37 +536,26 @@ pub fn screen_crpa_response_slice(
     validate_result_finite_complex("crpa_response_prefactor", prefactor)?;
     let cluster_green_squared = cluster_green * cluster_green;
 
-    let mut projection_weights = Vec::with_capacity(active_count);
-    for &radius in radii.iter().take(active_count) {
+    let mut response = Array2::zeros((active_count, active_count).f());
+    let mut row_factors = Vec::with_capacity(active_count);
+    for column in 0..active_count {
+        let radius = radii[column];
         validate_positive("radius", radius)?;
         let weight = match projection_window {
             Some(window) => crpa_response_projection_weight(radius, window)?,
             None => 1.0,
         };
-        projection_weights.push(weight);
-    }
-
-    let mut response = Array2::zeros((active_count, active_count).f());
-    for row in 0..active_count {
-        let row_radius = radii[row];
-        let regular_row = regular_solution[row];
-        validate_finite_complex_input("regular_solution", regular_row)?;
-        let row_factor = row_radius * projection_weights[row] * regular_row * regular_row;
-        for column in row..active_count {
-            let column_radius = radii[column];
-            let regular_column = regular_solution[column];
-            let irregular_column = irregular_solution[column];
-            validate_finite_complex_input("regular_solution", regular_column)?;
-            validate_finite_complex_input("irregular_solution", irregular_column)?;
-            let response_column = irregular_column * irregular_column
-                + 2.0 * cluster_green * regular_column * irregular_column
-                + cluster_green_squared * regular_column * regular_column;
-            let value = prefactor
-                * angular_weight
-                * row_factor
-                * column_radius
-                * projection_weights[column]
-                * response_column;
+        let regular = regular_solution[column];
+        let irregular = irregular_solution[column];
+        validate_finite_complex_input("regular_solution", regular)?;
+        validate_finite_complex_input("irregular_solution", irregular)?;
+        let row_factor = radius * weight * regular * regular;
+        row_factors.push(prefactor * angular_weight * row_factor);
+        let response_column = irregular * irregular
+            + 2.0 * cluster_green * regular * irregular
+            + cluster_green_squared * regular * regular;
+        for (row, &factor) in row_factors.iter().enumerate() {
+            let value = factor * radius * weight * response_column;
             validate_result_finite_complex("crpa_response_slice", value)?;
             response[(row, column)] = value;
         }

@@ -1,7 +1,8 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2, Array3, ArrayView1};
 use num_complex::Complex64;
 use refeff_core::{
     GenfmtDriverSetup, GenfmtJasDriverOutput, GenfmtJasDriverOutputInput, GenfmtJasDriverSetup,
@@ -10,22 +11,20 @@ use refeff_core::{
     GenfmtNStarRows, GenfmtOrdinaryDriverOutput, GenfmtOrdinaryDriverOutputInput,
     GenfmtOrdinaryPathEnergyGridFromDriverSetupInput,
     GenfmtOrdinaryPathEvaluationFromDriverSetupInput, GenfmtOrdinaryTransitionMatrices,
-    GenfmtPathSetup, PolarizationTensorMode, TransitionBMatrix, genfmt_jas_driver_output,
+    GenfmtPathSetup, PolarizationTensorMode, genfmt_jas_driver_output,
     genfmt_jas_energy_grid_branch_from_transition_setup, genfmt_ordinary_driver_output,
     polarization_tensor,
 };
 use refeff_io::{
-    EelsInput, FeffBinData, GenfmtInput, GenfmtOutputData, GenfmtOutputPaths, GlobalInput,
-    ListDatData, ModuleLogData, PathsDatGenfmtPath, PhaseBinGenfmtData, feff_bin_string,
-    feffl_bin_string, genfmt_core_legendre_normalization_from_feff_dims,
-    genfmt_driver_setup_from_handoffs, genfmt_edge_start_index_from_phase,
-    genfmt_jas_driver_setup_from_handoffs, genfmt_jas_path_setups_from_handoffs,
-    genfmt_jas_q_angles_from_handoffs, genfmt_jas_transition_indices_from_handoffs,
-    genfmt_jas_transition_setups_from_handoff_setups, genfmt_nstar_driver_input_from_handoffs,
-    genfmt_nstar_rows_from_handoffs, genfmt_ordinary_path_setups_from_handoffs,
-    genfmt_ordinary_spin_radial_factors_from_phase,
-    genfmt_ordinary_transition_b_matrix_from_handoffs,
-    genfmt_ordinary_transition_matrices_from_handoff_setups, list_dat_string, nstar_dat_string,
+    EelsInput, FeffBinData, GenfmtInput, GenfmtOrdinaryPathPlan, GenfmtOutputData,
+    GenfmtOutputPaths, GlobalInput, ListDatData, ModuleLogData, PathsDatGenfmtPath,
+    PhaseBinGenfmtData, feff_bin_string, feffl_bin_string,
+    genfmt_core_legendre_normalization_from_feff_dims, genfmt_driver_setup_from_handoffs,
+    genfmt_edge_start_index_from_phase, genfmt_jas_driver_setup_from_handoffs,
+    genfmt_jas_path_setups_from_handoffs, genfmt_jas_q_angles_from_handoffs,
+    genfmt_jas_transition_indices_from_handoffs, genfmt_jas_transition_setups_from_handoff_setups,
+    genfmt_nstar_driver_input_from_handoffs, genfmt_nstar_rows_from_handoffs,
+    genfmt_ordinary_spin_radial_factors_from_phase, list_dat_string, nstar_dat_string,
     read_feff_bin, read_feffl_bin, read_list_dat, read_module_log_dat, read_nstar_dat,
     read_paths_dat, read_phase_bin, write_feff_bin, write_feffl_bin, write_genfmt_output_files,
     write_list_dat, write_module_log_dat, write_nstar_dat,
@@ -303,7 +302,7 @@ fn nonnegative_usize(value: i32, field: &'static str) -> Result<usize> {
 
 fn read_input(work_dir: &Path) -> Result<GenfmtInput> {
     let input_path = work_dir.join("genfmt.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     GenfmtInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -311,10 +310,10 @@ fn read_input(work_dir: &Path) -> Result<GenfmtInput> {
 
 fn genfmt_polarization_selectors(work_dir: &Path) -> Result<Vec<Option<usize>>> {
     let path = work_dir.join("eels.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(vec![None]);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = EelsInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -373,17 +372,17 @@ fn apply_elnes_polarization_tensor(global: &mut GlobalInput, selector: usize) ->
 fn generation_handoffs_present(work_dir: &Path) -> bool {
     ["global.inp", "phase.bin", "paths.dat"]
         .iter()
-        .all(|name| work_dir.join(name).is_file())
+        .all(|name| work_dir.join(name).is_artifact())
 }
 
 fn validate_present_generation_handoffs(work_dir: &Path) -> Result<()> {
     let global_path = work_dir.join("global.inp");
-    if global_path.is_file() {
+    if global_path.is_artifact() {
         read_global_input_path(&global_path)?;
     }
 
     let phase_path = work_dir.join("phase.bin");
-    let phase = if phase_path.is_file() {
+    let phase = if phase_path.is_artifact() {
         let phase = read_phase_bin(&phase_path)
             .with_context(|| format!("failed to read {}", phase_path.display()))?;
         phase
@@ -395,7 +394,7 @@ fn validate_present_generation_handoffs(work_dir: &Path) -> Result<()> {
     };
 
     let paths_path = work_dir.join("paths.dat");
-    if paths_path.is_file() {
+    if paths_path.is_artifact() {
         let paths = read_paths_dat(&paths_path)
             .with_context(|| format!("failed to read {}", paths_path.display()))?;
         if let Some(phase) = &phase {
@@ -439,8 +438,6 @@ impl GenfmtGenerationContext {
         let energy_count = match &self.driver {
             GenfmtGenerationDriver::Ordinary(data) => {
                 debug_assert_eq!(data.transition_matrices.len(), self.path_setups.len());
-                debug_assert_eq!(data.transition_b_matrix.orbital_momenta.len(), 8);
-                debug_assert_eq!(data.transition_angular_momenta.len(), 8);
                 data.setup.header.central_phase_shifts.len()
             }
             GenfmtGenerationDriver::Jas(data) => {
@@ -628,8 +625,7 @@ impl GenfmtJasGenerationData {
 #[derive(Debug)]
 struct GenfmtOrdinaryGenerationData {
     setup: GenfmtDriverSetup,
-    transition_b_matrix: TransitionBMatrix,
-    transition_angular_momenta: Array1<i32>,
+    transition_angular_momenta: [i32; 8],
     spin_radial_factors: Array3<Complex64>,
     transition_matrices: Vec<GenfmtOrdinaryTransitionMatrices>,
     edge_start_index: usize,
@@ -679,7 +675,9 @@ impl GenfmtOrdinaryGenerationData {
                     signed_angular_offset: phase_tables.signed_angular_offset,
                     momentum_zero_epsilon: GENFMT_EPSILON,
                     xnlm: legendre_normalization,
-                    transition_angular_momenta: self.transition_angular_momenta.view(),
+                    transition_angular_momenta: ArrayView1::from(
+                        &self.transition_angular_momenta[..],
+                    ),
                     spin_radial_factors: self.spin_radial_factors.view(),
                     transition_matrices: transition_matrices.matrices.view(),
                     transition_magnetic_offset: transition_magnetic_offset(transition_matrices)?,
@@ -729,7 +727,9 @@ impl GenfmtOrdinaryGenerationData {
                     signed_angular_offset: phase_tables.signed_angular_offset,
                     momentum_zero_epsilon: GENFMT_EPSILON,
                     xnlm: legendre_normalization,
-                    transition_angular_momenta: self.transition_angular_momenta.view(),
+                    transition_angular_momenta: ArrayView1::from(
+                        &self.transition_angular_momenta[..],
+                    ),
                     spin_radial_factors: self.spin_radial_factors.view(),
                     transition_matrices: transition_matrices.matrices.view(),
                     transition_magnetic_offset: transition_magnetic_offset(transition_matrices)?,
@@ -856,27 +856,24 @@ fn prepare_generation_context_for_selector(
     } else {
         let setup = genfmt_driver_setup_from_handoffs(GENFMT_VERSION, input, &global, &phase)
             .context("failed to prepare ordinary GENFMT driver setup")?;
-        let path_setups = genfmt_ordinary_path_setups_from_handoffs(input, &global, &phase, &paths)
+        let plan = GenfmtOrdinaryPathPlan::new(input, &global, &phase)
+            .context("failed to prepare ordinary GENFMT transitions")?;
+        let path_setups = paths
+            .iter()
+            .map(|path| plan.path_setup(path.positions_bohr.view()))
+            .collect::<refeff_io::Result<Vec<_>>>()
             .context("failed to prepare ordinary GENFMT path setup")?;
-        let transition_b_matrix =
-            genfmt_ordinary_transition_b_matrix_from_handoffs(&global, &phase)
-                .context("failed to prepare ordinary GENFMT transition B matrix")?;
-        let transition_angular_momenta =
-            Array1::from_vec(transition_b_matrix.orbital_momenta.to_vec());
         let spin_radial_factors = genfmt_ordinary_spin_radial_factors_from_phase(&phase)
             .context("failed to prepare ordinary GENFMT radial transition factors")?;
-        let transition_matrices = genfmt_ordinary_transition_matrices_from_handoff_setups(
-            &global,
-            &phase,
-            &path_setups,
-            &transition_b_matrix,
-        )
-        .context("failed to prepare ordinary GENFMT transition matrices")?;
+        let transition_matrices = path_setups
+            .iter()
+            .map(|path| plan.transition_matrices(path))
+            .collect::<refeff_io::Result<Vec<_>>>()
+            .context("failed to prepare ordinary GENFMT transition matrices")?;
         (
             GenfmtGenerationDriver::Ordinary(Box::new(GenfmtOrdinaryGenerationData {
                 setup,
-                transition_b_matrix,
-                transition_angular_momenta,
+                transition_angular_momenta: plan.transition_b_matrix().orbital_momenta,
                 spin_radial_factors,
                 transition_matrices,
                 edge_start_index,
@@ -927,7 +924,7 @@ fn write_list_cache(path: &Path, data: &ListDatData) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -939,7 +936,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 
 fn write_or_generate_module_log(work_dir: &Path) -> Result<usize> {
     let path = work_dir.join("log5.dat");
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(&path);
     }
 
@@ -951,7 +948,7 @@ fn write_or_generate_module_log(work_dir: &Path) -> Result<usize> {
 
 fn read_optional_global_input(work_dir: &Path) -> Result<Option<GlobalInput>> {
     let path = work_dir.join("global.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
     read_global_input_path(&path).map(Some)
@@ -962,7 +959,7 @@ fn read_required_global_input(work_dir: &Path) -> Result<GlobalInput> {
 }
 
 fn read_global_input_path(path: &Path) -> Result<GlobalInput> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     GlobalInput::parse_str(path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
@@ -1035,15 +1032,15 @@ impl GenfmtCachePaths {
 
 fn cached_output_paths(work_dir: &Path) -> Result<GenfmtCachePaths> {
     let mut paths = GenfmtCachePaths::default();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry =
             entry.with_context(|| format!("failed to read entry in {}", work_dir.display()))?;
-        let file_type = entry
-            .file_type()
+        let is_file = entry
+            .is_file()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if !file_type.is_file() {
+        if !is_file {
             continue;
         }
 

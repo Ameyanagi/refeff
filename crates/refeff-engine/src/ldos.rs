@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -10,16 +11,17 @@ use refeff_core::{
     FEFF_HARTREE_EV, LdosHubbardStep1Input, LdosRholWavefunctionTablesInput, ldos_hubbard_step1,
     ldos_rhol_wavefunction_tables,
 };
+use refeff_io::handoffs::{read_phase_bin, read_pot_bin};
 use refeff_io::{
-    DimensionsDat, FmsInput, GeomDat, HubbardInput, HubbardTransformationBinData,
-    HubbardVnlmBinData, LdosDatData, LdosDatFromFf2rhoInput, LdosElectronCount, LdosInput,
-    LdosMagneticDatData, LdosMagneticDatFromFf2rhoInput, LdosSpinDatFromFf2rhoInput, ModuleLogData,
-    PotBinData, PotInput, RhocDatData, XsphInput, gtr_bin_ldos_trace_handoff,
+    DimensionsDat, FmsInput, GeomDat, GtrBinData, HubbardInput, HubbardTransformationBinData,
+    HubbardVnlmBinData, LdosDatData, LdosDatFromFf2rho, LdosDatFromFf2rhoInput, LdosElectronCount,
+    LdosInput, LdosMagneticDatData, LdosMagneticDatFromFf2rhoInput, LdosSpinDatFromFf2rhoInput,
+    ModuleLogData, PotBinData, PotInput, RhocDatData, XsphInput, gtr_bin_ldos_trace_handoff,
     hubbard_ldos_gtr_m_trace_handoff, ldos_dat_from_ff2rho, ldos_magnetic_dat_from_ff2rho,
     ldos_spin_dat_from_ff2rho, read_config_dat, read_gtr_bin, read_hubbard_ldos_gtr_bin_inferred,
     read_hubbard_ldos_gtr_m_bin_inferred, read_hubbard_ldos_gtr_off_bin, read_ldos_dat,
-    read_lmdos_dat, read_module_log_dat, read_phase_bin, read_pot_bin, read_rhoc_dat,
-    read_rhocm_dat, read_v_hubbard_bin_inferred, rhorrp_geom_handoff_from_geom_dat, write_ldos_dat,
+    read_lmdos_dat, read_module_log_dat, read_rhoc_dat, read_rhocm_dat,
+    read_v_hubbard_bin_inferred, rhorrp_geom_handoff_from_geom_dat, write_ldos_dat,
     write_lmdos_dat, write_module_log_dat, write_rhoc_dat, write_rhocm_dat,
     write_transformation_hubbard_bin, write_v_hubbard_bin,
 };
@@ -29,7 +31,18 @@ use crate::band::kmesh::{
     has_supported_kmesh_handoff as has_supported_reciprocal_kmesh_handoff,
     prepare_optional_or_generated_kmesh, write_optional_or_generated_kmesh,
 };
+use crate::fms::{LdosFmsGrid, ldos_input_energy_grid_hartree};
 use crate::work_dir_for_input;
+
+impl crate::rhorrp::LdosRholSource {
+    fn fms_grid(&self) -> LdosFmsGrid<'_> {
+        LdosFmsGrid {
+            energies_hartree: self.energies_hartree.view(),
+            reference_hartree: self.reference_hartree,
+            phase_shifts: self.phase_shifts.view(),
+        }
+    }
+}
 
 const LDOS_ORBITAL_COUNT: usize = 4;
 const LDOS_SPIN_COUNT: usize = 2;
@@ -54,7 +67,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF LDOS run can be satisfied from existing `ldosNN.dat` caches.
 pub(crate) fn has_cached_ldos_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ldos.inp").is_file() {
+    if !work_dir.join("ldos.inp").is_artifact() {
         return Ok(false);
     }
     let tables = cached_output_paths(work_dir)?;
@@ -73,7 +86,7 @@ pub(crate) fn has_cached_ldos_output(work_dir: &Path) -> Result<bool> {
 /// Whether a FEFF LDOS run can repair paired cached outputs before reporting
 /// the LDOS stage complete.
 pub(crate) fn has_recoverable_ldos_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ldos.inp").is_file() {
+    if !work_dir.join("ldos.inp").is_artifact() {
         return Ok(false);
     }
     let tables = cached_output_paths(work_dir)?;
@@ -92,7 +105,7 @@ pub(crate) fn has_recoverable_ldos_output(work_dir: &Path) -> Result<bool> {
 /// Whether a FEFF LDOS run can validate or generate the reciprocal `kmesh.dat`
 /// source handoff before the remaining LDOS density solver is available.
 pub(crate) fn has_supported_kmesh_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ldos.inp").is_file() {
+    if !work_dir.join("ldos.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -108,7 +121,7 @@ pub(crate) fn has_supported_kmesh_handoff(work_dir: &Path) -> Result<bool> {
 /// Whether LDOS can produce final table outputs from complete source handoffs.
 ///
 pub(crate) fn has_supported_source_output_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("ldos.inp").is_file() {
+    if !work_dir.join("ldos.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -135,7 +148,7 @@ pub(crate) fn has_supported_source_output_handoff(work_dir: &Path) -> Result<boo
 
 /// Generate only the Rust-backed reciprocal `kmesh.dat` handoff for LDOS.
 pub(crate) fn run_supported_kmesh_handoff_in_dir(work_dir: &Path) -> Result<usize> {
-    if !work_dir.join("ldos.inp").is_file() {
+    if !work_dir.join("ldos.inp").is_artifact() {
         return Ok(0);
     }
 
@@ -156,7 +169,7 @@ pub(crate) fn run_supported_kmesh_handoff_in_dir(work_dir: &Path) -> Result<usiz
 /// `rhocNN.dat` handoffs.
 ///
 /// Supported non-spin handoffs can combine source `gtrNN.bin` traces with
-/// source RHORRP wavefunction tables to generate final LDOS and
+/// source RHOL radial tables to generate final LDOS and
 /// embedded-density tables. As in FEFF, `lfms2 == 0` runs an independent FMS
 /// solve centered on each potential when the geometry handoffs are present;
 /// incomplete legacy handoffs retain the embedded-density-only fallback.
@@ -164,13 +177,21 @@ pub(crate) fn run_supported_kmesh_handoff_in_dir(work_dir: &Path) -> Result<usiz
 /// Cached FEFF directories are preserved by validating and re-rendering the
 /// per-potential tables that downstream modules read, preserving or
 /// regenerating the deterministic top-level `logdos.dat` wrapper.
-/// Active Hubbard LDOS caches require matching magnetic-orbital sidecars
-/// (`lmdosNN.dat` and `rhocmNN.dat`) for every cached potential until the
-/// spin-Hubbard source generator can write them directly.
-/// For no-FMS LDOS (`lfms2 == 0`), a missing `ldosNN.dat` can also be generated
-/// from the matching embedded-density `rhocNN.dat` via the Rust `ff2rho` table
-/// adapter with the scattering correction disabled.
+/// Active Hubbard runs validate or regenerate the magnetic-orbital sidecars
+/// (`lmdosNN.dat` and `rhocmNN.dat`) for each potential. Independent-center
+/// caches with only an embedded-density `rhocNN.dat` can also reconstruct
+/// `ldosNN.dat` through `ff2rho` with the scattering correction disabled.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
+    run_with_spectrum(work_dir, HubbardSpectrum::Standalone)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubbardSpectrum {
+    Standalone,
+    RefreshAfterLdos,
+}
+
+pub(crate) fn run_with_spectrum(work_dir: &Path, spectrum: HubbardSpectrum) -> Result<usize> {
     let input = read_input(work_dir)?;
     if input.control.mldos != 1 {
         return Ok(0);
@@ -205,9 +226,10 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
         source_handoff_written = true;
         tables = cached_output_paths(work_dir)?;
     }
-    let magnetic_repair_count =
-        write_missing_or_unusable_magnetic_from_hubbard_handoffs(&input, work_dir, &tables)
-            .context(LDOS_SOURCE_REQUIREMENT_ERROR)?;
+    let magnetic_repair_count = write_missing_or_unusable_magnetic_from_hubbard_handoffs(
+        &input, work_dir, &tables, spectrum,
+    )
+    .context(LDOS_SOURCE_REQUIREMENT_ERROR)?;
     if magnetic_repair_count > 0 {
         source_handoff_written = true;
     }
@@ -223,12 +245,15 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     }
     let magnetic_table_count = write_cached_magnetic_outputs_if_active(work_dir)?;
     write_or_recover_module_log(&work_dir.join("logdos.dat"), source_handoff_written)?;
+    if source_handoff_written {
+        crate::execution::record_action("ldos", crate::StageStatus::Generated);
+    }
     Ok(tables.len() + magnetic_table_count + magnetic_repair_count + kmesh_count + gtr_count)
 }
 
 pub(crate) fn read_input(work_dir: &Path) -> Result<LdosInput> {
     let input_path = work_dir.join("ldos.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     LdosInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -344,6 +369,7 @@ fn write_missing_or_unusable_magnetic_from_hubbard_handoffs(
     input: &LdosInput,
     work_dir: &Path,
     tables: &[CachedTable],
+    spectrum: HubbardSpectrum,
 ) -> Result<usize> {
     if !active_hubbard_ldos_enabled(work_dir)? {
         return Ok(0);
@@ -360,7 +386,7 @@ fn write_missing_or_unusable_magnetic_from_hubbard_handoffs(
         return Ok(0);
     }
     if input.control.lfms2 != 0 {
-        return write_full_fms_magnetic_from_hubbard_handoffs(input, work_dir, tables);
+        return write_full_fms_magnetic_from_hubbard_handoffs(input, work_dir, tables, spectrum);
     }
 
     // In FEFF's independent-center (`lfms2=0`) mode a one-sided cached pair
@@ -372,7 +398,7 @@ fn write_missing_or_unusable_magnetic_from_hubbard_handoffs(
             && read_rhocm_dat(work_dir.join(format!("rhocm{index}.dat"))).is_err()
     });
     if needs_fresh_pair {
-        return write_full_fms_magnetic_from_hubbard_handoffs(input, work_dir, tables);
+        return write_full_fms_magnetic_from_hubbard_handoffs(input, work_dir, tables, spectrum);
     }
 
     let mut written = 0;
@@ -408,16 +434,18 @@ fn write_full_fms_magnetic_from_hubbard_handoffs(
     input: &LdosInput,
     work_dir: &Path,
     tables: &[CachedTable],
+    spectrum: HubbardSpectrum,
 ) -> Result<usize> {
     let v_hubbard_path = work_dir.join("v_hubbard.bin");
-    if !v_hubbard_path.is_file()
-        && (!work_dir.join("gtr_m00.bin").is_file() || !work_dir.join("gtr_off00.bin").is_file())
+    if !v_hubbard_path.is_artifact()
+        && (!work_dir.join("gtr_m00.bin").is_artifact()
+            || !work_dir.join("gtr_off00.bin").is_artifact())
     {
         crate::fms::write_hubbard_ldos_first_pass_traces(work_dir, input)
             .context("failed to generate active Hubbard first-pass FMS traces")?;
     }
     let generated_first_pass =
-        !v_hubbard_path.is_file() && generate_hubbard_step1_handoffs(input, work_dir)?;
+        !v_hubbard_path.is_artifact() && generate_hubbard_step1_handoffs(input, work_dir)?;
     if generated_first_pass {
         // The input gtr_m/gtr_off files belong to FEFF's first FMS pass.
         // Consume the generated Vnlm/TFrm through XSPH and FMS before using
@@ -427,20 +455,21 @@ fn write_full_fms_magnetic_from_hubbard_handoffs(
             ldos_input_energy_grid_hartree(input)?,
         )
         .context("failed to generate active Hubbard second-pass phase shifts")?;
-        with_transient_active_hubbard_gtr_sources(work_dir, input.lmaxph.len(), || {
-            let fms_count = crate::fms::run_fms_in_dir(work_dir)
-                .context("failed to generate active Hubbard second-pass FMS magnetic trace")?;
-            let mkgtr_count = crate::fms::run_mkgtr_in_dir(work_dir)
-                .context("failed to rebuild MKGTR outputs after active Hubbard FMS refresh")?;
-            let independent_trace_count =
-                crate::fms::write_hubbard_ldos_independent_second_pass_trace(work_dir, input)
-                    .context(
-                        "failed to generate active Hubbard independent second-pass magnetic trace",
-                    )?;
-            Ok(fms_count + mkgtr_count + independent_trace_count)
-        })?;
+        // LDOSSUB_H_UNROLLED consumes only the final independent-center
+        // trace when lfms2=0. A scheduled spectrum refresh will supply GG
+        // and MKGTR on the actual spectrum grid immediately after LDOS.
+        if input.control.lfms2 != 0 || spectrum == HubbardSpectrum::Standalone {
+            with_transient_active_hubbard_gtr_sources(work_dir, input.lmaxph.len(), || {
+                crate::fms::run_fms_in_dir(work_dir)
+                    .context("failed to generate active Hubbard second-pass FMS magnetic trace")?;
+                crate::fms::run_mkgtr_in_dir(work_dir)
+                    .context("failed to rebuild MKGTR outputs after active Hubbard FMS refresh")
+            })?;
+        }
+        crate::fms::write_hubbard_ldos_independent_second_pass_trace(work_dir, input)
+            .context("failed to generate active Hubbard independent second-pass magnetic trace")?;
     }
-    if !v_hubbard_path.is_file() {
+    if !v_hubbard_path.is_artifact() {
         return Ok(0);
     }
     let potential_count = input.lmaxph.len();
@@ -478,7 +507,7 @@ fn write_full_fms_magnetic_from_hubbard_handoffs(
         let index = format!("{potential:02}");
         let specific_trace_path = work_dir.join(format!("gtr_m{index}.bin"));
         let fallback_trace_path = work_dir.join("gtr_m00.bin");
-        let trace_path = if specific_trace_path.is_file() {
+        let trace_path = if specific_trace_path.is_artifact() {
             specific_trace_path
         } else {
             fallback_trace_path
@@ -626,7 +655,7 @@ fn generate_hubbard_step1_handoffs(input: &LdosInput, work_dir: &Path) -> Result
         let index = format!("{potential:02}");
         let gtr_m_path = {
             let specific = work_dir.join(format!("gtr_m{index}.bin"));
-            if specific.is_file() {
+            if specific.is_artifact() {
                 specific
             } else {
                 work_dir.join("gtr_m00.bin")
@@ -634,13 +663,13 @@ fn generate_hubbard_step1_handoffs(input: &LdosInput, work_dir: &Path) -> Result
         };
         let gtr_off_path = {
             let specific = work_dir.join(format!("gtr_off{index}.bin"));
-            if specific.is_file() {
+            if specific.is_artifact() {
                 specific
             } else {
                 work_dir.join("gtr_off00.bin")
             }
         };
-        if !gtr_m_path.is_file() || !gtr_off_path.is_file() {
+        if !gtr_m_path.is_artifact() || !gtr_off_path.is_artifact() {
             return Ok(false);
         }
         let gtr_m_source = read_hubbard_ldos_gtr_m_bin_inferred(&gtr_m_path)
@@ -717,129 +746,132 @@ fn generate_hubbard_step1_handoffs(input: &LdosInput, work_dir: &Path) -> Result
     Ok(true)
 }
 
+struct OrdinaryLdos {
+    source: crate::rhorrp::LdosRholSource,
+    fms: Option<LdosInput>,
+    metadata: Vec<LdosSourceMetadata>,
+}
+
+impl OrdinaryLdos {
+    fn prepare(input: &LdosInput, work_dir: &Path) -> Result<Option<Self>> {
+        if !supported_ldos_wavefunction_source_controls(input)
+            || !ldos_wavefunction_source_files_present(input, work_dir)
+        {
+            return Ok(None);
+        }
+        let mut fms = ldos_effective_fms_source_input(input, work_dir)?;
+        if fms.is_none() && input.control.lfms2 != 0 {
+            return Ok(None);
+        }
+        let angular_count = ldos_angular_count(input, work_dir)?;
+        let source = crate::rhorrp::read_ldos_rhol_source(
+            work_dir,
+            ldos_input_energy_grid_hartree(input)?,
+            input.lmaxph.len(),
+            angular_count,
+        )?;
+        // Independent centers can fall back to embedded densities. A shared
+        // cluster can also use precomputed traces when no solver is available.
+        if input.control.lfms2 == 0
+            && let Some(effective) = &fms
+            && !crate::fms::has_supported_ldos_gtr_bin_source_grid_handoff(
+                work_dir,
+                effective,
+                source.fms_grid(),
+            )?
+        {
+            fms = None;
+        }
+        let metadata = read_ldos_source_metadata(work_dir, source.densities.len(), angular_count)?;
+        Ok(Some(Self {
+            source,
+            fms,
+            metadata,
+        }))
+    }
+
+    fn tables(
+        &self,
+        work_dir: &Path,
+        potential: usize,
+        generated: Option<&GtrBinData>,
+    ) -> Result<Option<LdosDatFromFf2rho>> {
+        let energies = &self.source.energies_hartree;
+        let density = &self.source.densities[potential];
+        let angular_count = density.embedded_ldos.nrows();
+        let metadata = &self.metadata[potential];
+        let trace = if self.fms.is_some() {
+            let Some(trace) = ldos_source_scattering_trace(
+                work_dir,
+                potential,
+                energies.len(),
+                angular_count,
+                generated,
+            )?
+            else {
+                return Ok(None);
+            };
+            trace
+        } else {
+            Array2::zeros((angular_count, energies.len()))
+        };
+        let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
+            header_lines: &[],
+            fermi_level_hartree: Some(self.source.chemical_potential_hartree),
+            charge_transfer: metadata.charge_transfer,
+            electron_counts: &metadata.electron_counts,
+            atom_count: metadata.atom_count,
+            lorentzian_hwhh_hartree: energies.first().map(|energy| energy.im),
+            energy_grid_hartree: energies.view(),
+            embedded_ldos: density.embedded_ldos.view(),
+            scattering_ldos: density.scattering_ldos.view(),
+            scattering_trace: trace.view(),
+            angular_count,
+            apply_scattering: self.fms.is_some(),
+        })
+        .with_context(|| format!("failed to build LDOS dat payload for potential {potential}"))?;
+        Ok(Some(handoff))
+    }
+}
+
 fn write_ldos_from_wavefunction_source_handoffs(
     input: &LdosInput,
     work_dir: &Path,
 ) -> Result<usize> {
-    if !supported_ldos_wavefunction_source_controls(input)
-        || !ldos_wavefunction_source_files_present(input, work_dir)
-    {
+    let Some(ordinary) = OrdinaryLdos::prepare(input, work_dir)? else {
         return Ok(0);
-    }
-
-    if input.control.lfms2 == 0 && !work_dir.join("fms.inp").is_file() {
-        return write_no_fms_ldos_from_rhol_source_handoffs(input, work_dir);
-    }
-
-    let Some(fms_input) = ldos_effective_fms_source_input(input, work_dir)? else {
-        return if input.control.lfms2 == 0 {
-            write_no_fms_ldos_from_rhol_source_handoffs(input, work_dir)
-        } else {
-            Ok(0)
-        };
     };
-
-    let angular_count = ldos_angular_count(input, work_dir)?;
-    let energy_grid = ldos_input_energy_grid_hartree(input)?;
-    let source = crate::rhorrp::read_ldos_wavefunction_source_on_energy_grid(
-        work_dir,
-        energy_grid.clone(),
-        angular_count,
-    )?;
-    if source.wavefunctions.wavefunctions.angular_momentum_count() < angular_count {
-        return Ok(0);
-    }
-    let has_fms_source = crate::fms::has_supported_ldos_gtr_bin_source_grid_handoff(
-        work_dir,
-        &fms_input,
-        source.phase.energies_hartree.view(),
-        source.wavefunctions.wavefunctions.wave_numbers.view(),
-        source.wavefunctions.wavefunctions.phase_shifts.view(),
-    )?;
-    if input.control.lfms2 == 0 && !has_fms_source {
-        return write_no_fms_ldos_from_rhol_source_handoffs(input, work_dir);
-    }
-    let potential_count = source
-        .phase
-        .potential_count()
-        .min(source.wavefunctions.wavefunctions.potential_count())
-        .min(source.norman_radii_bohr.len())
-        .min(input.lmaxph.len());
-    let metadata_by_potential =
-        read_ldos_source_metadata(work_dir, potential_count, angular_count)?;
+    let potential_count = ordinary.source.densities.len();
     with_transient_active_hubbard_gtr_sources(work_dir, potential_count, || {
-        let transient_gtr = active_hubbard_ldos_enabled(work_dir)?;
-        let gtr_written = crate::fms::write_ldos_gtr_bin_source_grid_handoff(
-            work_dir,
-            &fms_input,
-            source.phase.energies_hartree.view(),
-            source.wavefunctions.wavefunctions.wave_numbers.view(),
-            source.wavefunctions.wavefunctions.phase_shifts.view(),
-        )?;
-        let mut written = if transient_gtr { 0 } else { gtr_written };
-
-        for potential in 0..potential_count {
-            let ldos_path = work_dir.join(format!("ldos{potential:02}.dat"));
-            let rhoc_path = work_dir.join(format!("rhoc{potential:02}.dat"));
-            let ldos_valid = ldos_table_is_usable(&ldos_path);
-            let rhoc_valid = rhoc_table_is_usable(&rhoc_path);
-
-            let metadata = metadata_by_potential
-                .get(potential)
-                .cloned()
-                .unwrap_or_default();
-            let Some(scattering_trace) = ldos_source_scattering_trace(
+        let traces = if let Some(fms) = &ordinary.fms {
+            crate::fms::write_ldos_gtr_bin_source_grid_handoff(
                 work_dir,
-                potential,
-                source.phase.energy_count(),
-                angular_count,
+                fms,
+                ordinary.source.fms_grid(),
             )?
-            else {
+        } else {
+            Vec::new()
+        };
+        let generated = traces.len();
+        let mut written = if active_hubbard_ldos_enabled(work_dir)? {
+            0
+        } else {
+            generated
+        };
+        for potential in 0..potential_count {
+            let Some(handoff) = ordinary.tables(work_dir, potential, traces.get(potential))? else {
                 continue;
             };
-
-            let solved = ldos_rhol_wavefunction_tables(LdosRholWavefunctionTablesInput {
-                wavefunctions: &source.wavefunctions.wavefunctions,
-                radii: source.wavefunctions.prepared.radii.view(),
-                potential_index: potential,
-                energy_grid_hartree: source.phase.energies_hartree.view(),
-                scattering_trace: scattering_trace.view(),
-                radial_step: source.wavefunctions.radial_dx,
-                norman_radius: source.norman_radii_bohr[potential],
-                angular_count,
-                apply_scattering: true,
-            })
-            .with_context(|| {
-                format!("failed to solve LDOS rhol source table for potential {potential}")
-            })?;
-            let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
-                header_lines: &[],
-                fermi_level_hartree: Some(source.phase.chemical_potential_hartree),
-                charge_transfer: metadata.charge_transfer,
-                electron_counts: &metadata.electron_counts,
-                atom_count: metadata.atom_count,
-                lorentzian_hwhh_hartree: source
-                    .phase
-                    .energies_hartree
-                    .first()
-                    .map(|energy| energy.im),
-                energy_grid_hartree: source.phase.energies_hartree.view(),
-                embedded_ldos: solved.density_grid.embedded_ldos.view(),
-                scattering_ldos: solved.density_grid.scattering_ldos.view(),
-                scattering_trace: scattering_trace.view(),
-                angular_count,
-                apply_scattering: true,
-            })
-            .with_context(|| {
-                format!("failed to build LDOS dat payload for potential {potential}")
-            })?;
-
-            if !ldos_valid || !ldos_table_matches_source_output(&ldos_path, &handoff.ldos) {
+            let ldos_path = work_dir.join(format!("ldos{potential:02}.dat"));
+            let rhoc_path = work_dir.join(format!("rhoc{potential:02}.dat"));
+            // A freshly computed trace supersedes older rounded tables, even
+            // when their difference is within the legacy cache tolerance.
+            if generated > 0 || !ldos_table_matches_source_output(&ldos_path, &handoff.ldos) {
                 write_ldos_dat(&ldos_path, &handoff.ldos)
                     .with_context(|| format!("failed to write {}", ldos_path.display()))?;
                 written += 1;
             }
-            if !rhoc_valid || !rhoc_table_matches_source_output(&rhoc_path, &handoff.rhoc) {
+            if generated > 0 || !rhoc_table_matches_source_output(&rhoc_path, &handoff.rhoc) {
                 write_rhoc_dat(&rhoc_path, &handoff.rhoc)
                     .with_context(|| format!("failed to write {}", rhoc_path.display()))?;
                 written += 1;
@@ -873,15 +905,15 @@ fn with_transient_active_hubbard_gtr_sources<T>(
 /// LDOS tables stale.
 pub(crate) fn with_preserved_active_hubbard_ldos_magnetic_sources<T>(
     work_dir: &Path,
-    operation: impl FnOnce() -> Result<T>,
+    operation: impl FnOnce(crate::fms::HubbardTrace) -> Result<T>,
 ) -> Result<T> {
-    if !work_dir.join("ldos.inp").is_file() || !active_hubbard_ldos_enabled(work_dir)? {
-        return operation();
+    if !work_dir.join("ldos.inp").is_artifact() || !active_hubbard_ldos_enabled(work_dir)? {
+        return operation(crate::fms::HubbardTrace::Publish);
     }
 
     let input = read_input(work_dir)?;
     if input.control.mldos != 1 {
-        return operation();
+        return operation(crate::fms::HubbardTrace::Publish);
     }
     let potential_count = input.lmaxph.len();
     let mut paths = Vec::with_capacity(2 * potential_count.max(1));
@@ -902,9 +934,9 @@ pub(crate) fn with_preserved_active_hubbard_ldos_magnetic_sources<T>(
 
     let mut preserved = Vec::with_capacity(paths.len());
     for path in paths {
-        let bytes = if path.is_file() {
+        let bytes = if path.is_artifact() {
             Some(
-                std::fs::read(&path)
+                refeff_io::fs::read(&path)
                     .with_context(|| format!("failed to preserve {}", path.display()))?,
             )
         } else {
@@ -913,7 +945,7 @@ pub(crate) fn with_preserved_active_hubbard_ldos_magnetic_sources<T>(
         preserved.push((path, bytes));
     }
 
-    let result = operation();
+    let result = operation(crate::fms::HubbardTrace::PreserveLdos);
     restore_active_hubbard_gtr_sources(Some(preserved))?;
     result
 }
@@ -929,9 +961,9 @@ fn preserve_active_hubbard_gtr_sources(
     let mut preserved = Vec::with_capacity(potential_count);
     for potential in 0..potential_count {
         let path = work_dir.join(format!("gtr{potential:02}.bin"));
-        let bytes = if path.is_file() {
+        let bytes = if path.is_artifact() {
             Some(
-                std::fs::read(&path)
+                refeff_io::fs::read(&path)
                     .with_context(|| format!("failed to preserve {}", path.display()))?,
             )
         } else {
@@ -949,75 +981,14 @@ fn restore_active_hubbard_gtr_sources(preserved: Option<PreservedHubbardGtrSourc
 
     for (path, bytes) in preserved {
         if let Some(bytes) = bytes {
-            std::fs::write(&path, bytes)
+            refeff_io::fs::write(&path, bytes)
                 .with_context(|| format!("failed to restore {}", path.display()))?;
-        } else if path.is_file() {
-            std::fs::remove_file(&path)
+        } else if path.is_artifact() {
+            refeff_io::fs::remove_file(&path)
                 .with_context(|| format!("failed to remove transient {}", path.display()))?;
         }
     }
     Ok(())
-}
-
-fn write_no_fms_ldos_from_rhol_source_handoffs(
-    input: &LdosInput,
-    work_dir: &Path,
-) -> Result<usize> {
-    let angular_count = ldos_angular_count(input, work_dir)?;
-    let energy_grid = ldos_input_energy_grid_hartree(input)?;
-    let requested_potentials = (0..input.lmaxph.len()).collect::<Vec<_>>();
-
-    let sources = crate::rhorrp::read_no_fms_ldos_rhol_source_tables(
-        work_dir,
-        energy_grid.clone(),
-        &requested_potentials,
-        angular_count,
-    )?;
-    let metadata_by_potential =
-        read_ldos_source_metadata(work_dir, input.lmaxph.len(), angular_count)?;
-    let mut written = 0;
-
-    for source in sources {
-        let potential = source.potential_index;
-        let ldos_path = work_dir.join(format!("ldos{potential:02}.dat"));
-        let rhoc_path = work_dir.join(format!("rhoc{potential:02}.dat"));
-        let ldos_valid = ldos_table_is_usable(&ldos_path);
-        let rhoc_valid = rhoc_table_is_usable(&rhoc_path);
-
-        let metadata = metadata_by_potential
-            .get(potential)
-            .cloned()
-            .unwrap_or_default();
-        let scattering_trace = Array2::zeros((angular_count, energy_grid.len()));
-        let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
-            header_lines: &[],
-            fermi_level_hartree: Some(source.chemical_potential_hartree),
-            charge_transfer: metadata.charge_transfer,
-            electron_counts: &metadata.electron_counts,
-            atom_count: metadata.atom_count,
-            lorentzian_hwhh_hartree: energy_grid.first().map(|energy| energy.im),
-            energy_grid_hartree: energy_grid.view(),
-            embedded_ldos: source.table.density_grid.embedded_ldos.view(),
-            scattering_ldos: source.table.density_grid.scattering_ldos.view(),
-            scattering_trace: scattering_trace.view(),
-            angular_count,
-            apply_scattering: false,
-        })
-        .with_context(|| format!("failed to build LDOS dat payload for potential {potential}"))?;
-
-        if !ldos_valid || !ldos_table_matches_source_output(&ldos_path, &handoff.ldos) {
-            write_ldos_dat(&ldos_path, &handoff.ldos)
-                .with_context(|| format!("failed to write {}", ldos_path.display()))?;
-            written += 1;
-        }
-        if !rhoc_valid || !rhoc_table_matches_source_output(&rhoc_path, &handoff.rhoc) {
-            write_rhoc_dat(&rhoc_path, &handoff.rhoc)
-                .with_context(|| format!("failed to write {}", rhoc_path.display()))?;
-            written += 1;
-        }
-    }
-
-    Ok(written)
 }
 
 fn ldos_table_matches_source_output(path: &Path, source: &LdosDatData) -> bool {
@@ -1145,190 +1116,13 @@ fn ldos_cache_matches_wavefunction_source_output(
     input: &LdosInput,
     work_dir: &Path,
 ) -> Result<Option<bool>> {
-    if !supported_ldos_wavefunction_source_controls(input)
-        || !ldos_wavefunction_source_files_present(input, work_dir)
-    {
-        return Ok(None);
-    }
-
-    let angular_count = ldos_angular_count(input, work_dir)?;
-    let energy_grid = ldos_input_energy_grid_hartree(input)?;
-    if input.control.lfms2 == 0 && !work_dir.join("fms.inp").is_file() {
-        let requested_potentials = (0..input.lmaxph.len()).collect::<Vec<_>>();
-        let sources = crate::rhorrp::read_no_fms_ldos_rhol_source_tables(
-            work_dir,
-            energy_grid.clone(),
-            &requested_potentials,
-            angular_count,
-        )?;
-        let metadata_by_potential =
-            read_ldos_source_metadata(work_dir, input.lmaxph.len(), angular_count)?;
-
-        for source in sources {
-            let potential = source.potential_index;
-            let metadata = metadata_by_potential
-                .get(potential)
-                .cloned()
-                .unwrap_or_default();
-            let scattering_trace = Array2::zeros((angular_count, energy_grid.len()));
-            let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
-                header_lines: &[],
-                fermi_level_hartree: Some(source.chemical_potential_hartree),
-                charge_transfer: metadata.charge_transfer,
-                electron_counts: &metadata.electron_counts,
-                atom_count: metadata.atom_count,
-                lorentzian_hwhh_hartree: energy_grid.first().map(|energy| energy.im),
-                energy_grid_hartree: energy_grid.view(),
-                embedded_ldos: source.table.density_grid.embedded_ldos.view(),
-                scattering_ldos: source.table.density_grid.scattering_ldos.view(),
-                scattering_trace: scattering_trace.view(),
-                angular_count,
-                apply_scattering: false,
-            })
-            .with_context(|| {
-                format!("failed to build LDOS dat payload for potential {potential}")
-            })?;
-
-            if !ldos_table_matches_source_output(
-                &work_dir.join(format!("ldos{potential:02}.dat")),
-                &handoff.ldos,
-            ) || !rhoc_table_matches_source_output(
-                &work_dir.join(format!("rhoc{potential:02}.dat")),
-                &handoff.rhoc,
-            ) {
-                return Ok(Some(false));
-            }
-        }
-
-        return Ok(Some(true));
-    }
-
-    let Some(fms_input) = ldos_effective_fms_source_input(input, work_dir)? else {
+    let Some(ordinary) = OrdinaryLdos::prepare(input, work_dir)? else {
         return Ok(None);
     };
-    let source = crate::rhorrp::read_ldos_wavefunction_source_on_energy_grid(
-        work_dir,
-        energy_grid,
-        angular_count,
-    )?;
-    if source.wavefunctions.wavefunctions.angular_momentum_count() < angular_count {
-        return Ok(None);
-    }
-    let has_fms_source = crate::fms::has_supported_ldos_gtr_bin_source_grid_handoff(
-        work_dir,
-        &fms_input,
-        source.phase.energies_hartree.view(),
-        source.wavefunctions.wavefunctions.wave_numbers.view(),
-        source.wavefunctions.wavefunctions.phase_shifts.view(),
-    )?;
-    if input.control.lfms2 == 0 && !has_fms_source {
-        let requested_potentials = (0..input.lmaxph.len()).collect::<Vec<_>>();
-        let no_fms_energy_grid = source.phase.energies_hartree.clone();
-        let sources = crate::rhorrp::read_no_fms_ldos_rhol_source_tables(
-            work_dir,
-            no_fms_energy_grid.clone(),
-            &requested_potentials,
-            angular_count,
-        )?;
-        let metadata_by_potential =
-            read_ldos_source_metadata(work_dir, input.lmaxph.len(), angular_count)?;
-
-        for source in sources {
-            let potential = source.potential_index;
-            let metadata = metadata_by_potential
-                .get(potential)
-                .cloned()
-                .unwrap_or_default();
-            let scattering_trace = Array2::zeros((angular_count, no_fms_energy_grid.len()));
-            let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
-                header_lines: &[],
-                fermi_level_hartree: Some(source.chemical_potential_hartree),
-                charge_transfer: metadata.charge_transfer,
-                electron_counts: &metadata.electron_counts,
-                atom_count: metadata.atom_count,
-                lorentzian_hwhh_hartree: no_fms_energy_grid.first().map(|energy| energy.im),
-                energy_grid_hartree: no_fms_energy_grid.view(),
-                embedded_ldos: source.table.density_grid.embedded_ldos.view(),
-                scattering_ldos: source.table.density_grid.scattering_ldos.view(),
-                scattering_trace: scattering_trace.view(),
-                angular_count,
-                apply_scattering: false,
-            })
-            .with_context(|| {
-                format!("failed to build LDOS dat payload for potential {potential}")
-            })?;
-
-            if !ldos_table_matches_source_output(
-                &work_dir.join(format!("ldos{potential:02}.dat")),
-                &handoff.ldos,
-            ) || !rhoc_table_matches_source_output(
-                &work_dir.join(format!("rhoc{potential:02}.dat")),
-                &handoff.rhoc,
-            ) {
-                return Ok(Some(false));
-            }
-        }
-
-        return Ok(Some(true));
-    }
-    let potential_count = source
-        .phase
-        .potential_count()
-        .min(source.wavefunctions.wavefunctions.potential_count())
-        .min(source.norman_radii_bohr.len())
-        .min(input.lmaxph.len());
-    let metadata_by_potential =
-        read_ldos_source_metadata(work_dir, potential_count, angular_count)?;
-
-    for potential in 0..potential_count {
-        let metadata = metadata_by_potential
-            .get(potential)
-            .cloned()
-            .unwrap_or_default();
-        let Some(scattering_trace) = ldos_source_scattering_trace(
-            work_dir,
-            potential,
-            source.phase.energy_count(),
-            angular_count,
-        )?
-        else {
+    for potential in 0..ordinary.source.densities.len() {
+        let Some(handoff) = ordinary.tables(work_dir, potential, None)? else {
             return Ok(Some(false));
         };
-
-        let solved = ldos_rhol_wavefunction_tables(LdosRholWavefunctionTablesInput {
-            wavefunctions: &source.wavefunctions.wavefunctions,
-            radii: source.wavefunctions.prepared.radii.view(),
-            potential_index: potential,
-            energy_grid_hartree: source.phase.energies_hartree.view(),
-            scattering_trace: scattering_trace.view(),
-            radial_step: source.wavefunctions.radial_dx,
-            norman_radius: source.norman_radii_bohr[potential],
-            angular_count,
-            apply_scattering: true,
-        })
-        .with_context(|| {
-            format!("failed to solve LDOS rhol source table for potential {potential}")
-        })?;
-        let handoff = ldos_dat_from_ff2rho(LdosDatFromFf2rhoInput {
-            header_lines: &[],
-            fermi_level_hartree: Some(source.phase.chemical_potential_hartree),
-            charge_transfer: metadata.charge_transfer,
-            electron_counts: &metadata.electron_counts,
-            atom_count: metadata.atom_count,
-            lorentzian_hwhh_hartree: source
-                .phase
-                .energies_hartree
-                .first()
-                .map(|energy| energy.im),
-            energy_grid_hartree: source.phase.energies_hartree.view(),
-            embedded_ldos: solved.density_grid.embedded_ldos.view(),
-            scattering_ldos: solved.density_grid.scattering_ldos.view(),
-            scattering_trace: scattering_trace.view(),
-            angular_count,
-            apply_scattering: true,
-        })
-        .with_context(|| format!("failed to build LDOS dat payload for potential {potential}"))?;
-
         if !ldos_table_matches_source_output(
             &work_dir.join(format!("ldos{potential:02}.dat")),
             &handoff.ldos,
@@ -1348,20 +1142,25 @@ fn ldos_source_scattering_trace(
     potential: usize,
     energy_count: usize,
     angular_count: usize,
+    generated: Option<&GtrBinData>,
 ) -> Result<Option<Array2<Complex64>>> {
-    let potential_gtr_path = work_dir.join(format!("gtr{potential:02}.bin"));
-    let fallback_gtr_path = work_dir.join("gtr00.bin");
-    let gtr_path = if potential_gtr_path.is_file() {
-        potential_gtr_path
-    } else if fallback_gtr_path.is_file() {
-        fallback_gtr_path
+    let mut gtr_path = work_dir.join(format!("gtr{potential:02}.bin"));
+    let cached;
+    let gtr = if let Some(generated) = generated {
+        generated
     } else {
-        return Ok(None);
+        if !gtr_path.is_artifact() {
+            gtr_path = work_dir.join("gtr00.bin");
+            if !gtr_path.is_artifact() {
+                return Ok(None);
+            }
+        }
+        cached = read_gtr_bin(&gtr_path)
+            .with_context(|| format!("failed to read {}", gtr_path.display()))?;
+        &cached
     };
-    let gtr = read_gtr_bin(&gtr_path)
-        .with_context(|| format!("failed to read {}", gtr_path.display()))?;
     let available_angular_count = gtr.angular_channel_count().min(angular_count);
-    let trace = gtr_bin_ldos_trace_handoff(&gtr, potential, available_angular_count)
+    let trace = gtr_bin_ldos_trace_handoff(gtr, potential, available_angular_count)
         .with_context(|| format!("failed to select LDOS trace from {}", gtr_path.display()))?;
     if trace.energy_count != energy_count {
         bail!(
@@ -1411,10 +1210,10 @@ fn read_ldos_source_metadata(
 
 fn read_optional_ldos_atom_count(work_dir: &Path, potential_count: usize) -> Result<Option<usize>> {
     let fms_path = work_dir.join("fms.inp");
-    if !fms_path.is_file() {
+    if !fms_path.is_artifact() {
         return Ok(None);
     }
-    let fms_text = std::fs::read_to_string(&fms_path)
+    let fms_text = refeff_io::fs::read_to_string(&fms_path)
         .with_context(|| format!("failed to read {}", fms_path.display()))?;
     let fms = FmsInput::parse_str(&fms_path, &fms_text)
         .with_context(|| format!("failed to parse {}", fms_path.display()))?;
@@ -1423,11 +1222,11 @@ fn read_optional_ldos_atom_count(work_dir: &Path, potential_count: usize) -> Res
     }
 
     let geom_path = work_dir.join("geom.dat");
-    if !geom_path.is_file() {
+    if !geom_path.is_artifact() {
         return Ok(None);
     }
 
-    let geom_text = std::fs::read_to_string(&geom_path)
+    let geom_text = refeff_io::fs::read_to_string(&geom_path)
         .with_context(|| format!("failed to read {}", geom_path.display()))?;
     let geom = GeomDat::parse_str(&geom_path, &geom_text)
         .with_context(|| format!("failed to parse {}", geom_path.display()))?;
@@ -1479,30 +1278,10 @@ fn ldos_source_metadata_from_pot_bin(
     }
 }
 
-fn ldos_input_energy_grid_hartree(input: &LdosInput) -> Result<Array1<Complex64>> {
-    let energy_count = usize::try_from(input.control.neldos)
-        .context("ldos.inp neldos must be non-negative and fit in usize")?;
-    if energy_count == 0 {
-        bail!("ldos.inp neldos must be positive");
-    }
-
-    let step_ev = if energy_count > 1 {
-        (input.mesh.emax - input.mesh.emin) / (energy_count - 1) as f64
-    } else {
-        0.0
-    };
-    Ok(Array1::from_shape_fn(energy_count, |index| {
-        Complex64::new(
-            (input.mesh.emin + step_ev * index as f64) / FEFF_HARTREE_EV,
-            input.mesh.eimag / FEFF_HARTREE_EV,
-        )
-    }))
-}
-
 fn ldos_angular_count(input: &LdosInput, work_dir: &Path) -> Result<usize> {
     let dimensions_path = work_dir.join(".dimensions.dat");
-    let angular_count = if dimensions_path.is_file() {
-        let text = std::fs::read_to_string(&dimensions_path)
+    let angular_count = if dimensions_path.is_artifact() {
+        let text = refeff_io::fs::read_to_string(&dimensions_path)
             .with_context(|| format!("failed to read {}", dimensions_path.display()))?;
         let dimensions = DimensionsDat::parse_str(&dimensions_path, &text)
             .with_context(|| format!("failed to parse {}", dimensions_path.display()))?;
@@ -1554,21 +1333,16 @@ fn can_generate_ldos_from_wavefunction_source_handoffs(
     };
     let angular_count = ldos_angular_count(input, work_dir)?;
     let energy_grid = ldos_input_energy_grid_hartree(input)?;
-    let source = crate::rhorrp::read_ldos_wavefunction_source_on_energy_grid(
+    let source = crate::rhorrp::read_ldos_rhol_source(
         work_dir,
         energy_grid,
+        input.lmaxph.len(),
         angular_count,
     )?;
-    if source.wavefunctions.wavefunctions.angular_momentum_count() < angular_count {
-        return Ok(false);
-    }
-
     crate::fms::has_supported_ldos_gtr_bin_source_grid_handoff(
         work_dir,
         &fms_input,
-        source.phase.energies_hartree.view(),
-        source.wavefunctions.wavefunctions.wave_numbers.view(),
-        source.wavefunctions.wavefunctions.phase_shifts.view(),
+        source.fms_grid(),
     )
 }
 
@@ -1589,14 +1363,14 @@ fn validate_ldos_wavefunction_source_handoff_files(
         .with_context(|| format!("failed to read {}", phase_path.display()))?;
 
     let pot_input_path = work_dir.join("pot.inp");
-    let pot_input_text = std::fs::read_to_string(&pot_input_path)
+    let pot_input_text = refeff_io::fs::read_to_string(&pot_input_path)
         .with_context(|| format!("failed to read {}", pot_input_path.display()))?;
     PotInput::parse_str(&pot_input_path, &pot_input_text)
         .with_context(|| format!("failed to parse {}", pot_input_path.display()))?;
 
     if input.control.lfms2 != 0 {
         let fms_input_path = work_dir.join("fms.inp");
-        let fms_input_text = std::fs::read_to_string(&fms_input_path)
+        let fms_input_text = refeff_io::fs::read_to_string(&fms_input_path)
             .with_context(|| format!("failed to read {}", fms_input_path.display()))?;
         FmsInput::parse_str(&fms_input_path, &fms_input_text)
             .with_context(|| format!("failed to parse {}", fms_input_path.display()))?;
@@ -1624,11 +1398,11 @@ fn ldos_effective_fms_source_input(
 
 fn ldos_nonmagnetic_ordinary_spin_fms_source_supported(work_dir: &Path) -> Result<bool> {
     let xsph_path = work_dir.join("xsph.inp");
-    if !xsph_path.is_file() {
+    if !xsph_path.is_artifact() {
         return Ok(false);
     }
 
-    let xsph_text = std::fs::read_to_string(&xsph_path)
+    let xsph_text = refeff_io::fs::read_to_string(&xsph_path)
         .with_context(|| format!("failed to read {}", xsph_path.display()))?;
     let xsph = XsphInput::parse_str(&xsph_path, &xsph_text)
         .with_context(|| format!("failed to parse {}", xsph_path.display()))?;
@@ -1641,16 +1415,16 @@ fn ldos_nonmagnetic_ordinary_spin_fms_source_supported(work_dir: &Path) -> Resul
 fn ldos_wavefunction_source_files_present(input: &LdosInput, work_dir: &Path) -> bool {
     let radial_sources_present = ["pot.bin", "config.dat", "phase.bin", "pot.inp"]
         .iter()
-        .all(|name| work_dir.join(name).is_file());
-    radial_sources_present && (input.control.lfms2 == 0 || work_dir.join("fms.inp").is_file())
+        .all(|name| work_dir.join(name).is_artifact());
+    radial_sources_present && (input.control.lfms2 == 0 || work_dir.join("fms.inp").is_artifact())
 }
 
 fn ldos_table_is_usable(path: &Path) -> bool {
-    path.is_file() && read_ldos_dat(path).is_ok()
+    path.is_artifact() && read_ldos_dat(path).is_ok()
 }
 
 fn rhoc_table_is_usable(path: &Path) -> bool {
-    path.is_file() && read_rhoc_dat(path).is_ok()
+    path.is_artifact() && read_rhoc_dat(path).is_ok()
 }
 
 fn active_hubbard_ldos_enabled(work_dir: &Path) -> Result<bool> {
@@ -1666,9 +1440,9 @@ fn active_hubbard_ldos_enabled(work_dir: &Path) -> Result<bool> {
 /// XSPH pass so it can reproduce the final active-spectrum refresh after
 /// LDOS without rerunning it for an already active cache.
 pub(crate) fn active_hubbard_spectrum_bootstrap_pending(work_dir: &Path) -> Result<bool> {
-    if work_dir.join("v_hubbard.bin").is_file()
-        || !work_dir.join("ldos.inp").is_file()
-        || !work_dir.join("xsph.inp").is_file()
+    if work_dir.join("v_hubbard.bin").is_artifact()
+        || !work_dir.join("ldos.inp").is_artifact()
+        || !work_dir.join("xsph.inp").is_artifact()
         || !active_hubbard_ldos_enabled(work_dir)?
     {
         return Ok(false);
@@ -1679,10 +1453,10 @@ pub(crate) fn active_hubbard_spectrum_bootstrap_pending(work_dir: &Path) -> Resu
 
 fn read_hubbard_input_optional(work_dir: &Path) -> Result<Option<HubbardInput>> {
     let input_path = work_dir.join("hubbard.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(None);
     }
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     HubbardInput::parse_str(input_path.clone(), &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -1931,7 +1705,7 @@ fn rhoc_path_for_ldos_table(path: &Path) -> Option<PathBuf> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -1944,14 +1718,14 @@ fn write_module_log(path: &Path, data: &ModuleLogData) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_module_log(path)
 }
 
 fn write_or_recover_module_log(path: &Path, source_handoff_written: bool) -> Result<()> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_module_log(path);
     }
     write_or_generate_module_log(path)
@@ -1961,7 +1735,7 @@ fn recover_existing_module_log_if_malformed(
     path: &Path,
     source_handoff_written: bool,
 ) -> Result<usize> {
-    if !source_handoff_written || !path.is_file() || read_module_log_dat(path).is_ok() {
+    if !source_handoff_written || !path.is_artifact() || read_module_log_dat(path).is_ok() {
         return Ok(0);
     }
     write_generated_module_log(path)?;
@@ -1986,12 +1760,12 @@ fn generated_ldos_module_log() -> ModuleLogData {
 
 fn cached_output_paths(work_dir: &Path) -> Result<Vec<CachedTable>> {
     let mut tables = Vec::new();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry = entry.with_context(|| format!("failed to read {}", work_dir.display()))?;
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_artifact() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -2007,12 +1781,12 @@ fn cached_output_paths(work_dir: &Path) -> Result<Vec<CachedTable>> {
 
 fn cached_magnetic_output_paths(work_dir: &Path) -> Result<Vec<CachedMagneticTable>> {
     let mut tables = Vec::new();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry = entry.with_context(|| format!("failed to read {}", work_dir.display()))?;
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_artifact() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -2093,7 +1867,7 @@ fn has_unrecoverable_ldos_table(tables: &[CachedTable], input: &LdosInput) -> bo
 }
 
 fn prepare_module_log_cache(path: &Path) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         read_module_log_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
     }
     Ok(())
@@ -2294,11 +2068,11 @@ fn cached_ldos_magnetic_pair_or_recoverable(
     let lmdos_path = work_dir.join(format!("lmdos{index}.dat"));
     let rhocm_path = work_dir.join(format!("rhocm{index}.dat"));
 
-    let lmdos = lmdos_path.is_file().then(|| {
+    let lmdos = lmdos_path.is_artifact().then(|| {
         read_lmdos_dat(&lmdos_path)
             .with_context(|| format!("failed to read {}", lmdos_path.display()))
     });
-    let rhocm = rhocm_path.is_file().then(|| {
+    let rhocm = rhocm_path.is_artifact().then(|| {
         read_rhocm_dat(&rhocm_path)
             .with_context(|| format!("failed to read {}", rhocm_path.display()))
     });
@@ -2327,7 +2101,7 @@ fn cached_ldos_ordinary_pair(
 ) -> Result<Option<(LdosDatData, RhocDatData)>> {
     let ldos_path = work_dir.join(format!("ldos{index}.dat"));
     let rhoc_path = work_dir.join(format!("rhoc{index}.dat"));
-    if !ldos_path.is_file() || !rhoc_path.is_file() {
+    if !ldos_path.is_artifact() || !rhoc_path.is_artifact() {
         return Ok(None);
     }
 
@@ -2347,13 +2121,13 @@ fn cached_ldos_recoverable_ordinary_pair(
 ) -> Result<Option<(LdosDatData, RhocDatData)>> {
     let ldos_path = work_dir.join(format!("ldos{index}.dat"));
     let rhoc_path = work_dir.join(format!("rhoc{index}.dat"));
-    if rhoc_path.is_file()
+    if rhoc_path.is_artifact()
         && let Ok(rhoc) = read_rhoc_dat(&rhoc_path)
         && let Ok(ldos) = ldos_from_rhoc_without_scattering(&rhoc, ispin)
     {
         return Ok(Some((ldos, rhoc)));
     }
-    if ldos_path.is_file()
+    if ldos_path.is_artifact()
         && let Ok(ldos) = read_ldos_dat(&ldos_path)
         && let Ok(rhoc) = rhoc_from_ldos_without_scattering(&ldos, ispin)
     {
@@ -2400,9 +2174,9 @@ fn cached_ldos_ordinary_source_contract(
     };
     let specific_path = work_dir.join(format!("gtr{index}.bin"));
     let fallback_path = work_dir.join("gtr00.bin");
-    let path = if specific_path.is_file() {
+    let path = if specific_path.is_artifact() {
         specific_path
-    } else if fallback_path.is_file() {
+    } else if fallback_path.is_artifact() {
         fallback_path
     } else {
         return LdosSourceContract::Absent;
@@ -2493,9 +2267,9 @@ fn cached_ldos_magnetic_source_contract(
     };
     let specific_path = work_dir.join(format!("gtr_m{index}.bin"));
     let fallback_path = work_dir.join("gtr_m00.bin");
-    let path = if specific_path.is_file() {
+    let path = if specific_path.is_artifact() {
         specific_path
-    } else if fallback_path.is_file() {
+    } else if fallback_path.is_artifact() {
         fallback_path
     } else {
         return LdosSourceContract::Absent;
@@ -2560,9 +2334,9 @@ fn cached_ldos_offdiag_source_contract(
     };
     let specific_path = work_dir.join(format!("gtr_off{index}.bin"));
     let fallback_path = work_dir.join("gtr_off00.bin");
-    let path = if specific_path.is_file() {
+    let path = if specific_path.is_artifact() {
         specific_path
-    } else if fallback_path.is_file() {
+    } else if fallback_path.is_artifact() {
         fallback_path
     } else {
         return LdosSourceContract::Absent;

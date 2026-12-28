@@ -70,13 +70,13 @@ pub fn parse_cum_dat(text: &str) -> Result<CumDatData> {
 /// Write FEFF `cum.dat` text.
 pub fn write_cum_dat(path: impl AsRef<Path>, data: &CumDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, cum_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, cum_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `cum.dat` text.
 pub fn read_cum_dat(path: impl AsRef<Path>) -> Result<CumDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_cum_dat_with_path(path.to_path_buf(), &text)
 }
 

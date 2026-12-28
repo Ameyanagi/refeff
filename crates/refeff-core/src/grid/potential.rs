@@ -109,7 +109,9 @@ pub fn scmt_energy_grid(input: ScmtEnergyGridInput) -> Result<ScmtEnergyGrid, Gr
     }
 
     let real_axis_max = input.max_points - lower_imaginary_count - upper_imaginary_count;
-    let minimum_imaginary = 0.05 / FEFF_HARTREE_EV;
+    // FEFF10 POT/grids.f90 evaluates the literal in coni*0.05/hart
+    // as default REAL before widening it for the complex product.
+    let minimum_imaginary = Real::from(0.05_f32) / FEFF_HARTREE_EV;
     let mut energies = Array1::<Complex>::zeros(input.max_points);
     let mut steps = Array1::<Real>::zeros(input.step_count);
 

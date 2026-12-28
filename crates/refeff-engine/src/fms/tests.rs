@@ -679,6 +679,17 @@ fn full_run_scheduler_reports_fms_and_mkgtr_as_separate_stages() -> Result<()> {
         .context("cached run did not report MKGTR")?;
     assert_eq!(second_fms.status, crate::StageStatus::Cached);
     assert_eq!(second_mkgtr.status, crate::StageStatus::Cached);
+
+    let path = temp.path().join("gg.dat");
+    let mut stale = read_gg_dat(&path)?;
+    stale.sections[0].values[(0, 0)].re += 0.25;
+    write_gg_dat(&path, &stale)?;
+    let repaired = crate::run_supported_cached_modules(temp.path())?;
+    for name in ["fms", "mkgtr"] {
+        assert!(repaired.iter().any(|report| {
+            report.name == name && report.status == crate::StageStatus::Generated
+        }));
+    }
     Ok(())
 }
 
@@ -1088,6 +1099,95 @@ fn fms_module_generates_active_hubbard_gg_from_source_handoffs() -> Result<()> {
     assert_log_contains(&log, "Done with module: FMS.");
     assert_log_contains(&log, "MKGTR: Tracing over Green's function ...");
     assert_log_contains(&log, "Done with module: MKGTR.");
+    Ok(())
+}
+
+#[test]
+fn hubbard_spectrum_reuses_only_the_matching_spin_and_preserves_ldos_traces() -> Result<()> {
+    let temp = crate::execution::temporary_workspace("hubbard-spin-")?;
+    let dir = temp.path();
+    let (_, phase) = write_fms_source_handoffs(dir, -1, 0.0)?;
+    write_hubbard_input(dir, 1)?;
+    write_active_hubbard_v_source(dir, 1, phase.potential_count())?;
+    write_transformation_hubbard_bin(
+        dir.join("transformation_hubbard.bin"),
+        &sample_active_hubbard_transformation_bin(phase.potential_count()),
+    )?;
+    let mut shifts = sample_active_aphase_hubbard_bin(&phase);
+    let phase_path = dir.join("aphase_hubbard.bin");
+    let trace_path = dir.join("gtr_m00.bin");
+    let run = |_workers: usize, trace| -> Result<usize> {
+        let solve = || super::run_fms_with_hubbard_trace(dir, trace);
+        #[cfg(target_arch = "wasm32")]
+        {
+            solve()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(_workers)
+                .build()?
+                .install(solve)
+        }
+    };
+
+    // A standalone run publishes both spin traces. With identical inputs the
+    // reused first block must match the independently solved second block.
+    let first = shifts.values.index_axis(Axis(1), 0).to_owned();
+    shifts.values.index_axis_mut(Axis(1), 1).assign(&first);
+    write_aphase_hubbard_bin(&phase_path, &shifts)?;
+    run(1, super::HubbardTrace::Publish)?;
+    let trace = read_hubbard_ldos_gtr_m_bin_inferred(&trace_path)?;
+    let bits = |z: Complex32| (z.re.to_bits(), z.im.to_bits());
+    assert_eq!(
+        trace.values.index_axis(Axis(0), 0).mapv(bits),
+        trace.values.index_axis(Axis(0), 1).mapv(bits)
+    );
+    let gg = std::fs::read(dir.join("gg.bin"))?;
+    let original = std::fs::read(&trace_path)?;
+
+    shifts
+        .values
+        .index_axis_mut(Axis(1), 1)
+        .fill(Complex64::default());
+    write_aphase_hubbard_bin(&phase_path, &shifts)?;
+    std::fs::remove_file(dir.join("gg.dat"))?;
+    std::fs::remove_file(dir.join("gg.bin"))?;
+    run(4, super::HubbardTrace::PreserveLdos)?;
+    assert_eq!(std::fs::read(dir.join("gg.bin"))?, gg);
+    assert_eq!(std::fs::read(&trace_path)?, original);
+    // A cache check must use the same policy as the initial generation.
+    run(4, super::HubbardTrace::PreserveLdos)?;
+    assert_eq!(std::fs::read(&trace_path)?, original);
+
+    // The pre-LDOS projection belongs to a different phase grid even if
+    // both runs happen to produce identical serialized GG values.
+    std::fs::write(dir.join("gtr.dat"), "bootstrap projection")?;
+    super::run_fms_with_hubbard_trace(dir, super::HubbardTrace::RefreshAfterLdos)?;
+    assert!(!dir.join("gtr.dat").exists());
+    assert_eq!(std::fs::read(dir.join("gg.bin"))?, gg);
+    assert_eq!(std::fs::read(&trace_path)?, original);
+
+    run_fms_in_dir(dir)?;
+    let standalone = read_hubbard_ldos_gtr_m_bin_inferred(&trace_path)?;
+    assert_eq!(
+        standalone.values.index_axis(Axis(0), 0),
+        trace.values.index_axis(Axis(0), 0)
+    );
+    assert!(
+        standalone
+            .values
+            .index_axis(Axis(0), 1)
+            .iter()
+            .all(|&z| z == Complex32::default())
+    );
+
+    // A nonzero second spin still goes through the ordinary narrowing checks.
+    shifts.values[(0, 1, 0, 0, 0)] = Complex64::new(f64::MAX, 0.);
+    write_aphase_hubbard_bin(&phase_path, &shifts)?;
+    let error =
+        run(4, super::HubbardTrace::PreserveLdos).expect_err("invalid independent spin must fail");
+    assert!(format!("{error:#}").contains("active Hubbard FMS phase shift"));
     Ok(())
 }
 
@@ -1741,6 +1841,69 @@ fn pot_scf_fms_source_grid_keeps_each_independent_center_in_slot_zero() -> Resul
             "independent central potential {potential} trace is empty"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn pot_scf_real_space_geometry_tracks_cluster_and_source_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("geom.dat");
+    let mut geom = sample_fms_source_geom();
+    std::fs::write(&path, geom_dat_string(&geom)?)?;
+    let mut pot = sample_pot_scf_fms_input(0, 3.0);
+    let energies = Array1::from_vec(vec![Complex64::new(1.0, 0.02)]);
+    let references = Array2::zeros((1, 2));
+    let phases = Array3::from_elem((1, 2, 2), Complex64::new(0.03, -0.004));
+    let mut cache = PotScfFmsPipelineCache::default();
+    let solve = |pot: &PotInput, cache: &mut PotScfFmsPipelineCache| {
+        super::build_pot_scf_fms_source_grid_handoff_with_cache(
+            temp.path(),
+            PotScfFmsSourceGridInput {
+                pot,
+                energy_grid_hartree: energies.view(),
+                reference_energies_hartree: references.view(),
+                phase_shifts: phases.view(),
+                angular_count: 2,
+            },
+            cache,
+        )
+    };
+    let initial = solve(&pot, &mut cache)?;
+    let plans =
+        |cache: &PotScfFmsPipelineCache| cache.real_space.as_ref().unwrap().centers.as_ptr();
+    let original = plans(&cache);
+    assert_eq!(
+        solve(&pot, &mut cache)?.scattering_trace,
+        initial.scattering_trace
+    );
+    assert_eq!(plans(&cache), original);
+
+    // Change a single site's limit without changing the global maximum.
+    pot.potentials[1].lmaxsc = 0;
+    let changed = solve(&pot, &mut cache)?;
+    assert_ne!(plans(&cache), original);
+    assert_eq!(
+        changed.scattering_trace,
+        solve(&pot, &mut PotScfFmsPipelineCache::default())?.scattering_trace
+    );
+    pot.potentials[1].lmaxsc = 1;
+
+    geom.atoms[1].x = 1.8;
+    std::fs::write(&path, geom_dat_string(&geom)?)?;
+    let moved = solve(&pot, &mut cache)?;
+    assert_ne!(moved.scattering_trace, initial.scattering_trace);
+    assert_eq!(
+        moved.scattering_trace,
+        solve(&pot, &mut PotScfFmsPipelineCache::default())?.scattering_trace
+    );
+
+    pot.scattering.rfms1 = 1.0;
+    assert!(
+        solve(&pot, &mut cache)?
+            .scattering_trace
+            .iter()
+            .all(|z| *z == Complex64::default())
+    );
     Ok(())
 }
 

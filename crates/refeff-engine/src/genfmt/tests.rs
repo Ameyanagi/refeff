@@ -68,7 +68,13 @@ fn genfmt_module_prepares_generation_handoffs_before_solver_loop() -> Result<()>
             assert_eq!(setup.header.order, 2);
             assert_eq!(setup.header.potentials[0].label, "Cu");
             assert_eq!(setup.header.potentials[1].atomic_number, 8);
-            assert_eq!(data.transition_b_matrix.matrix.shape(), &[3, 2, 8, 3, 2, 8]);
+            let global = super::read_required_global_input(temp.path())?;
+            let b = refeff_io::genfmt_ordinary_transition_b_matrix_from_handoffs(
+                &global,
+                &sample_phase_bin_data(),
+            )?;
+            assert_eq!(b.matrix.shape(), &[3, 2, 8, 3, 2, 8]);
+            assert_eq!(data.transition_angular_momenta, b.orbital_momenta);
             assert_eq!(data.spin_radial_factors.dim(), (3, 8, 1));
             assert_eq!(data.transition_matrices.len(), 1);
             assert_eq!(

@@ -183,14 +183,14 @@ pub fn gtr_bin_bytes(data: &GtrBinData) -> Result<Vec<u8>> {
 /// Read FEFF `gtrNN.bin` from a file.
 pub fn read_gtr_bin(path: impl AsRef<Path>) -> Result<GtrBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_gtr_bin(&bytes)
 }
 
 /// Write FEFF `gtrNN.bin` bytes to a file.
 pub fn write_gtr_bin(path: impl AsRef<Path>, data: &GtrBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, gtr_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, gtr_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Package a source-generated LDOS/FMS trace grid as FEFF `gtrNN.bin` data.

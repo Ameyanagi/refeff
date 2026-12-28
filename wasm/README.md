@@ -36,9 +36,9 @@ wasmtime run --dir . --env TMPDIR=target/wasm-tmp \
 ```
 
 Rust applications can cross-compile against `refeff` using the same target.
-`Runner::run_files` and `Runner::run_in_memory` retain their existing APIs;
-the latter still needs the WASI scratch filesystem internally. The `exafs`,
-`sfconv`, `full`, and `serde` Cargo features remain available.
+`Runner::run_files` uses the mounted filesystem. `Runner::run_in_memory`
+keeps handoffs and comparison scratch in RAM. The `exafs`, `sfconv`, `full`,
+and `serde` Cargo features remain available.
 
 ## Browser integration
 

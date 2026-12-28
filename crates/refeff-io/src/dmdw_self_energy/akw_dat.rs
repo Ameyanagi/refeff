@@ -124,12 +124,12 @@ pub fn dmdw_akw_dat_string(data: &DmdwAkwDatData) -> Result<String> {
 /// Read FEFF `dmdw_Akw.dat` text from disk.
 pub fn read_dmdw_akw_dat(path: impl AsRef<Path>) -> Result<DmdwAkwDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_akw_dat(&text)
 }
 
 /// Write FEFF `dmdw_Akw.dat` text to disk.
 pub fn write_dmdw_akw_dat(path: impl AsRef<Path>, data: &DmdwAkwDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_akw_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dmdw_akw_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }

@@ -95,7 +95,7 @@ fn pathfinder_reduction_composes_search_and_pathsd() -> Result<(), PathError> {
     let critical_wave_numbers = [2.0, 3.5, 5.0];
     let critical_mean_free_paths = [7.5, 10.0, 12.0];
 
-    let output = pathfinder_reduction(PathfinderReductionInput {
+    let input = PathfinderReductionInput {
         atom_positions: atom_positions.view(),
         atom_potentials: &[0, 1, 1, 2, 2],
         first_bounce_degeneracies: &[0, 2, 0, 3, 1],
@@ -122,7 +122,8 @@ fn pathfinder_reduction_composes_search_and_pathsd() -> Result<(), PathError> {
         incident_vector: [0.0, 0.0, 0.0],
         symmetry_case_override: None,
         force_no_symmetry: false,
-    })?;
+    };
+    let output = pathfinder_reduction(input)?;
 
     assert_eq!(output.search.records.len(), 4);
     assert_eq!(output.search.records[0].path_indices, vec![1]);
@@ -131,6 +132,22 @@ fn pathfinder_reduction_composes_search_and_pathsd() -> Result<(), PathError> {
     assert_eq!(output.reduction.retained_total_degeneracy, 6);
     assert_eq!(output.reduction.ranges[2].range.groups[0].degeneracy, 3);
     assert!(output.reduction.retention_reference.is_some());
+
+    // The single-precision criteria round all three limits to 2.0. The
+    // heap also compares against the original double-precision cutoff.
+    for limit in [2.0_f64.next_down(), 2.0, 2.0_f64.next_up(), 4.1] {
+        let case = PathfinderReductionInput {
+            max_path_length: limit,
+            ..input
+        };
+        let full = pathfinder_reduction(case)?;
+        let rendered = case.reduce_for_output()?;
+        assert_eq!(full.preparation.neighbor_rows.len(), atom_positions.nrows());
+        assert_eq!(full.search.records.is_empty(), limit < 2.0);
+        assert_eq!(rendered.atom_positions, full.preparation.atom_positions);
+        assert_eq!(rendered.atom_potentials, full.preparation.atom_potentials);
+        assert_eq!(rendered.reduction, full.reduction);
+    }
     Ok(())
 }
 

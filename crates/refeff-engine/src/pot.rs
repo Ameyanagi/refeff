@@ -1,11 +1,13 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use refeff_core::FEFF_HARTREE_EV;
+use refeff_io::handoffs::{read_apot_bin, read_pot_bin};
 use refeff_io::{
     ChemicalDatData, GeomDat, PotInput, cached_pot_stage_module_log, pot_input_string,
-    potential_dat_outputs_from_bins, read_apot_bin, read_chemical_dat, read_config_inp,
-    read_module_log_dat, read_pot_bin, write_chemical_dat, write_module_log_dat,
+    potential_dat_outputs_from_bins, read_chemical_dat, read_config_inp, read_module_log_dat,
+    write_chemical_dat, write_module_log_dat,
 };
 
 use crate::{atomic, work_dir_for_input, wpot};
@@ -181,7 +183,7 @@ pub(crate) fn run_in_dir_with_context(
     } else {
         can_render_final_pot_files_with_context(work_dir, context)?
     }) && (!restart_scf_input || source_scf_pot_count > 0);
-    if final_pot_files_ready && work_dir.join("pot.inp").is_file() {
+    if final_pot_files_ready && work_dir.join("pot.inp").is_artifact() {
         let input = read_input(work_dir)?;
         validate_declared_pot_source_handoffs(work_dir, &input)?;
     }
@@ -210,7 +212,7 @@ pub(crate) fn has_cached_pot_output_with_context(
     work_dir: &Path,
     context: &mut PotRunContext,
 ) -> Result<bool> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -244,7 +246,7 @@ pub(crate) fn has_supported_pot_source_handoff_with_context(
     {
         return Ok(false);
     }
-    if !work_dir.join("pot.bin").is_file() {
+    if !work_dir.join("pot.bin").is_artifact() {
         return Ok(false);
     }
     Ok(source_predicate_or_false(
@@ -276,7 +278,7 @@ pub(crate) fn has_supported_pot_generation_handoff_with_context(
     if has_stale_no_scf_pot_bin_from_sources_with_context(work_dir, context) {
         return Ok(matches!(context.prepared_no_scf(work_dir), Ok(Some(_))));
     }
-    if work_dir.join("pot.bin").is_file() && read_pot_bin(work_dir.join("pot.bin")).is_ok() {
+    if work_dir.join("pot.bin").is_artifact() && read_pot_bin(work_dir.join("pot.bin")).is_ok() {
         return Ok(false);
     }
     Ok(matches!(context.prepared_no_scf(work_dir), Ok(Some(_))))
@@ -333,14 +335,14 @@ pub(crate) fn has_supported_pot_scf_loop_handoff(work_dir: &Path) -> Result<bool
 /// the final source-completion boundary.
 pub(crate) fn has_supported_pot_input_handoff(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file()
+    if !input_path.is_artifact()
         || has_cached_pot_output(work_dir)?
         || has_supported_pot_source_handoff(work_dir)?
         || has_supported_pot_generation_handoff(work_dir)?
         || has_supported_pot_scf_output_handoff(work_dir)?
         || has_supported_pot_scf_loop_handoff(work_dir)?
         || has_supported_pot_scf_initial_handoff(work_dir)?
-        || work_dir.join("geom.dat").is_file()
+        || work_dir.join("geom.dat").is_artifact()
     {
         return Ok(false);
     }
@@ -358,9 +360,9 @@ pub(crate) fn has_supported_pot_input_handoff(work_dir: &Path) -> Result<bool> {
 /// `log1.dat`, and does not report POT completion.
 pub(crate) fn run_supported_pot_input_handoff_in_dir(work_dir: &Path) -> Result<usize> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file()
+    if !input_path.is_artifact()
         || has_cached_pot_output(work_dir)?
-        || work_dir.join("geom.dat").is_file()
+        || work_dir.join("geom.dat").is_artifact()
     {
         return Ok(0);
     }
@@ -375,7 +377,7 @@ pub(crate) fn run_supported_pot_input_handoff_in_dir(work_dir: &Path) -> Result<
 /// final `pot.bin`, `apot.bin`, `log1.dat`, or `potNN.dat`.
 pub(crate) fn run_supported_pot_scf_initial_handoff_in_dir(work_dir: &Path) -> Result<usize> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file() || has_cached_pot_output(work_dir)? {
+    if !input_path.is_artifact() || has_cached_pot_output(work_dir)? {
         return Ok(0);
     }
 
@@ -393,7 +395,7 @@ pub(crate) fn run_supported_pot_scf_initial_handoff_in_dir(work_dir: &Path) -> R
 /// `potNN.dat`.
 pub(crate) fn run_supported_pot_scf_loop_handoff_in_dir(work_dir: &Path) -> Result<usize> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file() || has_cached_pot_output(work_dir)? {
+    if !input_path.is_artifact() || has_cached_pot_output(work_dir)? {
         return Ok(0);
     }
 
@@ -409,32 +411,34 @@ pub(crate) fn run_supported_pot_scf_loop_handoff_in_dir(work_dir: &Path) -> Resu
 pub(crate) fn run_supported_pot_scf_source_handoff_once_in_dir(
     work_dir: &Path,
 ) -> Result<Option<usize>> {
-    let enabled = match pot_enabled(work_dir) {
-        Ok(enabled) => enabled,
-        Err(_) => return Ok(None),
-    };
-    if !enabled || can_render_final_pot_files(work_dir)? {
-        return Ok(None);
-    }
-    if !work_dir.join("pot.inp").is_file() || !work_dir.join("geom.dat").is_file() {
-        return Ok(None);
-    }
+    run_pot_scf_with_prepared_atom(work_dir, None)
+}
 
+pub(crate) fn run_pot_scf_with_prepared_atom(
+    work_dir: &Path,
+    prepared: Option<atomic::PreparedAtomicSource>,
+) -> Result<Option<usize>> {
     let Ok(input) = read_input(work_dir) else {
         return Ok(None);
     };
-    if !pot_input_handoff_is_supported(&input) || input.run.nscmt <= 0 {
+    if !pot_input_handoff_is_supported(&input)
+        || input.run.nscmt <= 0
+        || can_render_final_pot_files(work_dir)?
+    {
         return Ok(None);
     }
     validate_pot_input_handoff(&input)?;
 
-    let outcome = match atomic::run_scf_pot_source_handoff_once_in_dir(work_dir) {
+    let outcome = match atomic::run_scf_pot_source_handoff_once_in_dir(work_dir, &input, prepared) {
         Ok(outcome) => outcome,
+        Err(error) if atomic::managed_scf_cache(work_dir, &input) => {
+            return Err(error).context("failed to refresh the cached SCF potential");
+        }
         Err(_) => return Ok(None),
     };
     match outcome {
         atomic::PotScfSourceHandoffOutcome::NotApplicable => Ok(None),
-        atomic::PotScfSourceHandoffOutcome::LoopValidated { count } => Ok(Some(count)),
+        atomic::PotScfSourceHandoffOutcome::LoopValidated => Ok(Some(1)),
         atomic::PotScfSourceHandoffOutcome::FinalOutput { count } => {
             if !has_cached_pot_files(work_dir) {
                 bail!(
@@ -454,19 +458,19 @@ pub(crate) fn run_supported_pot_scf_source_handoff_once_in_dir(
 }
 
 fn has_cached_pot_files(work_dir: &Path) -> bool {
-    work_dir.join("pot.bin").is_file() && work_dir.join("apot.bin").is_file()
+    work_dir.join("pot.bin").is_artifact() && work_dir.join("apot.bin").is_artifact()
 }
 
 fn validate_declared_pot_source_handoffs(work_dir: &Path, input: &PotInput) -> Result<()> {
     let geom_path = work_dir.join("geom.dat");
-    if geom_path.is_file() {
-        let geom_text = std::fs::read_to_string(&geom_path)
+    if geom_path.is_artifact() {
+        let geom_text = refeff_io::fs::read_to_string(&geom_path)
             .with_context(|| format!("failed to read {}", geom_path.display()))?;
         GeomDat::parse_str(&geom_path, &geom_text)
             .with_context(|| format!("failed to parse {}", geom_path.display()))?;
     }
     let config_path = work_dir.join("config.inp");
-    if input.config_type == 2 && config_path.is_file() {
+    if input.config_type == 2 && config_path.is_artifact() {
         read_config_inp(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
     }
@@ -513,7 +517,7 @@ fn has_stale_no_scf_pot_bin_from_sources_with_context(
     work_dir: &Path,
     context: &mut PotRunContext,
 ) -> bool {
-    if !work_dir.join("pot.bin").is_file() {
+    if !work_dir.join("pot.bin").is_artifact() {
         return false;
     }
     let source_declares_no_scf_generation = matches!(
@@ -529,7 +533,7 @@ fn has_stale_no_scf_pot_bin_from_sources_with_context(
     if !pot_matches {
         return true;
     }
-    if !work_dir.join("apot.bin").is_file() {
+    if !work_dir.join("apot.bin").is_artifact() {
         return false;
     }
     atomic::prepared_no_scf_pot_outputs_match_cached(work_dir, prepared)
@@ -538,7 +542,7 @@ fn has_stale_no_scf_pot_bin_from_sources_with_context(
 }
 
 fn has_rendered_pot_output_marker(work_dir: &Path) -> bool {
-    if !work_dir.join("pot00.dat").is_file() {
+    if !work_dir.join("pot00.dat").is_artifact() {
         return false;
     }
     let Ok(log) = read_module_log_dat(work_dir.join("log1.dat")) else {
@@ -558,7 +562,7 @@ fn source_predicate_or_false(result: Result<bool>) -> bool {
 }
 
 fn pot_start_from_file_uses_existing_pot_bin(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -568,7 +572,7 @@ fn pot_start_from_file_uses_existing_pot_bin(work_dir: &Path) -> Result<bool> {
 }
 
 fn pot_scf_restart_uses_existing_pot_bin(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(false);
     }
     let input = read_input(work_dir)?;
@@ -611,7 +615,7 @@ fn prepare_pot_scf_initial_state_with_context(
     {
         return Ok(0);
     }
-    if !work_dir.join("pot.inp").is_file() || !work_dir.join("geom.dat").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() || !work_dir.join("geom.dat").is_artifact() {
         return Ok(0);
     }
 
@@ -634,7 +638,7 @@ fn prepare_pot_scf_loop_state_with_context(
     {
         return Ok(0);
     }
-    if !work_dir.join("pot.inp").is_file() || !work_dir.join("geom.dat").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() || !work_dir.join("geom.dat").is_artifact() {
         return Ok(0);
     }
 
@@ -657,7 +661,7 @@ fn prepare_pot_scf_output_state_with_context(
     {
         return Ok(0);
     }
-    if !work_dir.join("pot.inp").is_file() || !work_dir.join("geom.dat").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(0);
     }
 
@@ -667,8 +671,13 @@ fn prepare_pot_scf_output_state_with_context(
     }
     validate_pot_input_handoff(&input)?;
 
-    atomic::try_write_scf_pot_bin_from_sources_in_dir(work_dir)
-        .context("failed to generate POT pot.bin from SCF source handoffs")
+    let outcome = atomic::run_scf_pot_source_handoff_once_in_dir(work_dir, &input, None)
+        .context("failed to generate POT pot.bin from SCF source handoffs")?;
+    Ok(match outcome {
+        atomic::PotScfSourceHandoffOutcome::FinalOutput { count } => count,
+        atomic::PotScfSourceHandoffOutcome::LoopValidated
+        | atomic::PotScfSourceHandoffOutcome::NotApplicable => 0,
+    })
 }
 
 fn prepare_pot_source_sidecars_with_context(
@@ -677,7 +686,7 @@ fn prepare_pot_source_sidecars_with_context(
     context: &mut PotRunContext,
 ) -> Result<usize> {
     if (!force && can_render_final_pot_files_with_context(work_dir, context)?)
-        || !work_dir.join("pot.bin").is_file()
+        || !work_dir.join("pot.bin").is_artifact()
     {
         return Ok(0);
     }
@@ -686,7 +695,7 @@ fn prepare_pot_source_sidecars_with_context(
 }
 
 fn pot_enabled(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(true);
     }
 
@@ -695,7 +704,7 @@ fn pot_enabled(work_dir: &Path) -> Result<bool> {
 }
 
 fn pot_enabled_for_discovery(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(true);
     }
 
@@ -707,7 +716,7 @@ fn pot_enabled_for_discovery(work_dir: &Path) -> Result<bool> {
 
 fn read_input(work_dir: &Path) -> Result<PotInput> {
     let input_path = work_dir.join("pot.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     PotInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -724,7 +733,7 @@ fn validate_pot_input_handoff(input: &PotInput) -> Result<()> {
 }
 
 fn validate_pot_input_handoff_if_present(work_dir: &Path) -> Result<()> {
-    if !work_dir.join("pot.inp").is_file() {
+    if !work_dir.join("pot.inp").is_artifact() {
         return Ok(());
     }
     let input = read_input(work_dir)?;
@@ -732,7 +741,7 @@ fn validate_pot_input_handoff_if_present(work_dir: &Path) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<usize> {
-    let existing = if path.is_file() {
+    let existing = if path.is_artifact() {
         read_module_log_dat(path).ok()
     } else {
         None
@@ -746,7 +755,7 @@ fn write_or_generate_module_log(path: &Path) -> Result<usize> {
 fn write_or_repair_chemical_dat(work_dir: &Path) -> Result<usize> {
     let input_path = work_dir.join("pot.inp");
     let pot_path = work_dir.join("pot.bin");
-    if !input_path.is_file() || !pot_path.is_file() {
+    if !input_path.is_artifact() || !pot_path.is_artifact() {
         return Ok(0);
     }
     let input = read_input(work_dir)?;
@@ -2170,9 +2179,96 @@ mod tests {
 
         assert!(has_cached_pot_output(temp.path())?);
         assert!(
-            std::fs::read_to_string(&sidecar)?.starts_with("refeff-pot-scf-cache-v1\n"),
+            std::fs::read_to_string(&sidecar)?.starts_with("refeff-pot-scf-cache-v2\n"),
             "malformed sidecar should be replaced after legacy cache comparison"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pot_module_rejects_unverifiable_legacy_scf_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_beryllium_iterative_scf_source_handoffs(dir)?;
+        run_in_dir(dir)?;
+        let sidecar = pot_scf_cache_path(dir);
+        let previous = std::fs::read_to_string(&sidecar)?
+            .lines()
+            .filter(|line| {
+                !line.starts_with("reciprocal_inp=")
+                    && !line.starts_with("klist_override=")
+                    && !line.starts_with("fms_backend=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replacen("refeff-pot-scf-cache-v2", "refeff-pot-scf-cache-v1", 1);
+        std::fs::write(&sidecar, &previous)?;
+        let pot = std::fs::read(dir.join("pot.bin"))?;
+        let apot = std::fs::read(dir.join("apot.bin"))?;
+        let mut input = beryllium_iterative_scf_pot_input()?;
+        input.thermal.scf_temperature = 0.861_734_23;
+        input.thermal.iscfth = 1;
+        std::fs::write(dir.join("pot.inp"), pot_input_string(&input)?)?;
+
+        assert!(!has_cached_pot_output(dir)?);
+        let error = run_supported_pot_scf_source_handoff_once_in_dir(dir).unwrap_err();
+        assert!(format!("{error:#}").contains("Sommerfeld"), "{error:#}");
+        let error = run_in_dir(dir).unwrap_err();
+        assert!(format!("{error:#}").contains("Sommerfeld"), "{error:#}");
+        assert_eq!(std::fs::read(dir.join("pot.bin"))?, pot);
+        assert_eq!(std::fs::read(dir.join("apot.bin"))?, apot);
+        assert_eq!(std::fs::read_to_string(sidecar)?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn pot_module_requires_geometry_to_verify_managed_scf_but_allows_imports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_beryllium_iterative_scf_source_handoffs(dir)?;
+        run_in_dir(dir)?;
+        std::fs::remove_file(dir.join("geom.dat"))?;
+        assert!(!has_cached_pot_output(dir)?);
+        let error = run_in_dir(dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing geom.dat"),
+            "{error:#}"
+        );
+        let error = run_supported_pot_scf_source_handoff_once_in_dir(dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing geom.dat"),
+            "{error:#}"
+        );
+
+        std::fs::remove_file(pot_scf_cache_path(dir))?;
+        assert!(has_cached_pot_output(dir)?);
+        run_in_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pot_module_scf_cache_provenance_tracks_reciprocal_inputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_beryllium_iterative_scf_source_handoffs(dir)?;
+        let mut input = beryllium_iterative_scf_pot_input()?;
+        input.scattering.rfms1 = 5.0;
+        std::fs::write(dir.join("pot.inp"), pot_input_string(&input)?)?;
+        let reciprocal = dir.join("reciprocal.inp");
+        std::fs::write(&reciprocal, "ispace\n   1\n")?;
+        run_in_dir(dir)?;
+        assert!(has_cached_pot_output(dir)?);
+        std::fs::write(&reciprocal, "ispace\n   0\n")?;
+        assert!(!has_cached_pot_output(dir)?);
+        let error = run_supported_pot_scf_source_handoff_once_in_dir(dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed to refresh the cached SCF potential"),
+            "{error:#}"
+        );
+        std::fs::write(&reciprocal, "ispace\n   1\n")?;
+        assert!(has_cached_pot_output(dir)?);
+        std::fs::write(dir.join("klist.in"), "")?;
+        assert!(!has_cached_pot_output(dir)?);
         Ok(())
     }
 

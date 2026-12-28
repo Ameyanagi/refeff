@@ -57,6 +57,7 @@ pub mod fms_input;
 pub mod fmsl_bin;
 pub mod format;
 pub mod fpf0_dat;
+pub mod fs;
 pub mod fullspectrum_options;
 pub mod genfmt_input;
 pub mod genfmt_output;
@@ -67,6 +68,7 @@ pub mod gtr_bin;
 pub mod gtr_dat;
 pub mod gtrl_dat;
 pub mod hamaker_dat;
+pub mod handoffs;
 pub mod highz_out;
 pub mod hubbard_bin;
 pub mod hubbard_input;
@@ -432,9 +434,9 @@ pub use paths_dat::{
 };
 pub use paths_input::{PathsControl, PathsCriteria, PathsInput, paths_input_string};
 pub use phase_bin::{
-    PhaseBinBandData, PhaseBinBandSearchSetup, PhaseBinData, PhaseBinGenfmtData,
-    PhaseBinPathHandoff, PhaseBinPotential, PhaseBinRawPads, PhaseBinRixsHandoff, PhaseBinScalars,
-    RhorrpPhaseBinHandoff, band_search_setup_from_handoffs,
+    GenfmtOrdinaryPathPlan, PhaseBinBandData, PhaseBinBandSearchSetup, PhaseBinData,
+    PhaseBinGenfmtData, PhaseBinPathHandoff, PhaseBinPotential, PhaseBinRawPads,
+    PhaseBinRixsHandoff, PhaseBinScalars, RhorrpPhaseBinHandoff, band_search_setup_from_handoffs,
     band_search_setup_from_handoffs_with_lmaxph, genfmt_core_legendre_normalization_from_feff_dims,
     genfmt_driver_setup_from_handoffs, genfmt_edge_start_index_from_phase,
     genfmt_jas_driver_setup_from_handoffs, genfmt_jas_path_setups_from_handoffs,

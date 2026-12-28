@@ -1,6 +1,6 @@
 [package]
 name = "refeff-io"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "FEFF file-format readers and writers (feff.inp, .dat/.bin handoffs, PAD encoding) for the refeff FEFF10 port"
@@ -18,7 +18,7 @@ workspace = true
 ndarray.workspace = true
 num-complex.workspace = true
 rayon.workspace = true
-refeff-core = { path = "../refeff-core", version = "0.3.0" }
+refeff-core = { path = "../refeff-core", version = "0.4.0" }
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -26,6 +26,9 @@ anyhow.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { workspace = true, features = ["rayon"] }
 
 [[bench]]
 name = "rdinp"

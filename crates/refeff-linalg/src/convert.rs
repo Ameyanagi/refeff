@@ -131,6 +131,23 @@ pub fn complex32_from_faer(matrix: &Mat<Complex32>) -> Array2<Complex32> {
     })
 }
 
+fn product<T: faer::traits::ComplexField>(
+    lhs: MatRef<'_, T>,
+    rhs: MatRef<'_, T>,
+    one: T,
+) -> Mat<T> {
+    let mut result = Mat::zeros(lhs.nrows(), rhs.ncols());
+    faer::linalg::matmul::matmul(
+        result.as_mut(),
+        faer::Accum::Replace,
+        lhs,
+        rhs,
+        one,
+        crate::parallelism(),
+    );
+    result
+}
+
 /// Multiply two real matrices through the pure-Rust `faer` backend.
 ///
 /// Borrows `lhs`/`rhs` directly into `faer` without an element-wise copy when
@@ -139,7 +156,7 @@ pub fn complex32_from_faer(matrix: &Mat<Complex32>) -> Array2<Complex32> {
 pub fn real_matmul(lhs: ArrayView2<'_, f64>, rhs: ArrayView2<'_, f64>) -> Array2<f64> {
     let lhs = real_view(lhs);
     let rhs = real_view(rhs);
-    real_from_faer(&(lhs.as_ref() * rhs.as_ref()))
+    real_from_faer(&product(lhs.as_ref(), rhs.as_ref(), 1.))
 }
 
 /// Multiply two complex matrices through the pure-Rust `faer` backend.
@@ -153,5 +170,72 @@ pub fn complex_matmul(
 ) -> Array2<Complex64> {
     let lhs = complex_view(lhs);
     let rhs = complex_view(rhs);
-    complex_from_faer(&(lhs.as_ref() * rhs.as_ref()))
+    complex_from_faer(&product(lhs.as_ref(), rhs.as_ref(), Complex64::new(1., 0.)))
+}
+
+/// Multiply single-complex FEFF matrices. For FMS residuals on Apple
+/// Silicon, view the interleaved complex left operand as twice as many
+/// real rows and use one Accelerate SGEMM for both halves of the RHS.
+pub fn complex32_matmul(
+    lhs: ArrayView2<'_, Complex32>,
+    rhs: ArrayView2<'_, Complex32>,
+) -> Array2<Complex32> {
+    complex32_matmul_rhs(rhs)(lhs)
+}
+
+/// Prepare a single-complex right operand once for a series of row panels.
+/// Each call uses the full inner dimension of the original multiplication.
+pub fn complex32_matmul_rhs<'a>(
+    rhs: ArrayView2<'a, Complex32>,
+) -> impl Fn(ArrayView2<'_, Complex32>) -> Array2<Complex32> + 'a {
+    use ndarray::ShapeBuilder;
+    let n = rhs.ncols();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let packed = if rhs.nrows() >= 48
+        && n > 0
+        && let Some(b) = column_major_slice(rhs)
+    {
+        let mut data = Vec::with_capacity(2 * b.len());
+        data.extend(b.iter().map(|z| z.re));
+        data.extend(b.iter().map(|z| z.im));
+        Array2::from_shape_vec((rhs.nrows(), 2 * n).f(), data).ok()
+    } else {
+        None
+    };
+    let rhs = complex32_view(rhs);
+    move |lhs| {
+        let m = lhs.nrows();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if (m >= 64 || lhs.ncols() >= 1024)
+            && let Some(real_rhs) = &packed
+            && let Some(a) = column_major_slice(lhs)
+            && let Ok(real_lhs) =
+                ArrayView2::<f32>::from_shape((2 * m, lhs.ncols()).f(), bytemuck::cast_slice(a))
+        {
+            use accelerate_src as _;
+            let mut product = Array2::<f32>::zeros((2 * m, 2 * n).f());
+            ndarray::linalg::general_mat_mul(1., &real_lhs, real_rhs, 0., &mut product);
+            // [Ar Br, Ar Bi] and [Ai Br, Ai Bi] occupy alternating rows.
+            return Array2::from_shape_fn((m, n).f(), |(i, j)| {
+                Complex32::new(
+                    product[(2 * i, j)] - product[(2 * i + 1, n + j)],
+                    product[(2 * i + 1, j)] + product[(2 * i, n + j)],
+                )
+            });
+        }
+        let lhs = complex32_view(lhs);
+        let mut output = Array2::zeros((m, n).f());
+        let Some(slice) = output.as_slice_memory_order_mut() else {
+            unreachable!("a new Fortran-order array is contiguous");
+        };
+        faer::linalg::matmul::matmul(
+            faer::MatMut::from_column_major_slice_mut(slice, m, n),
+            faer::Accum::Replace,
+            lhs.as_ref(),
+            rhs.as_ref(),
+            Complex32::new(1.0, 0.0),
+            faer::Par::Seq,
+        );
+        output
+    }
 }

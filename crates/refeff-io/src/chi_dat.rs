@@ -222,13 +222,13 @@ pub fn parse_chi_dat(text: &str) -> Result<ChiDatData> {
 /// Write FEFF `chi.dat` or `chipNNNN.dat` text to a file.
 pub fn write_chi_dat(path: impl AsRef<Path>, data: &ChiDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, chi_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, chi_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `chi.dat` or `chipNNNN.dat` text from a file.
 pub fn read_chi_dat(path: impl AsRef<Path>) -> Result<ChiDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_chi_dat(&text)
 }
 
@@ -307,14 +307,11 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::ChiDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::ChiDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite_row(field: &'static str, value: f64, row: usize) -> Result<()> {
@@ -336,7 +333,7 @@ fn invalid_chi_dat(field: &'static str, message: impl Into<String>) -> IoError {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 fn row_width_label(width: usize) -> &'static str {

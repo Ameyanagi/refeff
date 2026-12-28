@@ -1,8 +1,11 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, concatenate};
 use num_complex::{Complex32, Complex64};
+use rayon::prelude::*;
+use refeff_core::fms::FmsBackend;
 use refeff_core::{
     AtomicCoulombCoefficientInput, AtomicDifferentialIntegralInput, AtomicDifferentialIntegralKind,
     AtomicFormFactor, AtomicFormFactorInput, AtomicOverlapAmplitudeReductionInput,
@@ -28,8 +31,8 @@ use refeff_core::{
     interstitial_fermi_level, interstitial_shell_values, karasiev_sjostrom_dufty_trickey_vxc,
     muffin_tin_interstitial_parameters, muffin_tin_radius_parameters, norman_radius_from_density,
     orbital_configuration, overlap_density_indices, overlap_potential_density, perdew_zunger_vxc,
-    perrot_dharma_wardana_vxc, pot_scf_contour_source_rows, scmt_energy_grid, terp,
-    update_scf_density_potential, von_barth_hedin_potential,
+    perrot_dharma_wardana_vxc, scmt_energy_grid, terp, update_scf_density_potential,
+    von_barth_hedin_potential,
 };
 use refeff_io::{
     APOT_CORE_HOLE_RADIAL_POINTS, APOT_CORE_HOLE_SECTION_NUMBER, ApotAtomicPotsSectionsInput,
@@ -97,8 +100,10 @@ const POT_SCF_MIN_RETRY_MIXING: f64 = 0.01;
 const POT_SCF_ECV_RETRY_TOLERANCE_HARTREE: f64 = 0.05;
 const POT_SCF_TRAILING_ORBITAL_COMPONENT_THRESHOLD: f64 = 1.0e-11;
 const POT_SCF_ORBITAL_OCCUPANCY_TOLERANCE: f64 = 1.0e-8;
-const POT_SCF_CACHE_PROVENANCE_FILE: &str = ".refeff-pot-scf-cache";
-const POT_SCF_CACHE_PROVENANCE_VERSION: &str = "refeff-pot-scf-cache-v1";
+pub(super) const POT_SCF_CACHE_PROVENANCE_FILE: &str = ".refeff-pot-scf-cache";
+// The contour and POT radial matching changed. Recheck v1 outputs
+// against the current sources before trusting their cached potentials.
+const POT_SCF_CACHE_PROVENANCE_VERSION: &str = "refeff-pot-scf-cache-v2";
 const POT_SCF_CACHE_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const POT_SCF_CACHE_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const POT_EXTERNAL_MTDP_FILE: &str = "GeCl4.04.dft.mtdp";
@@ -120,8 +125,8 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
     if has_cached_atomic_output(work_dir)? {
         return run_in_dir(work_dir);
     }
-    if has_supported_atomic_source_handoff(work_dir)? {
-        return run_in_dir(work_dir);
+    if let Some(prepared) = prepare_atomic_source_handoff(work_dir) {
+        return run_in_dir_with_prepared(work_dir, None, Some(&prepared));
     }
     if has_supported_config_handoff(work_dir)? {
         return run_supported_config_handoff_in_dir(work_dir);
@@ -132,7 +137,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 /// Whether a FEFF `ATOM` run can be satisfied from an existing `apot.bin`.
 pub(crate) fn has_cached_atomic_output(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.apot_bin.is_file() || !caches.pot_inp.is_file() {
+    if !caches.apot_bin.is_artifact() || !caches.pot_inp.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -144,21 +149,38 @@ pub(crate) fn has_cached_atomic_output(work_dir: &Path) -> Result<bool> {
     Ok(can_use_cached_atomic_output(&caches, &input))
 }
 
-/// Whether FEFF `ATOM` can build the full source-backed `apot.bin` stream from
-/// typed `pot.inp`, `geom.dat`, and `pot.bin` handoffs.
-pub(crate) fn has_supported_atomic_source_handoff(work_dir: &Path) -> Result<bool> {
-    let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() {
-        return Ok(false);
-    }
+/// Discovery solves the free atom to establish whether this handoff is
+/// supported. Keep both the ATOM output and its unrounded orbitals for POT.
+pub(crate) struct PreparedAtomicSource {
+    input: PotInput,
+    config_inp: Option<Vec<u8>>,
+    apot: ApotBinData,
+    states: Vec<AtomicScfState>,
+}
 
-    let Ok(input) = read_input(work_dir) else {
-        return Ok(false);
-    };
-    if caches.apot_bin.is_file() && can_use_cached_atomic_output(&caches, &input) {
-        return Ok(false);
+pub(crate) fn prepare_atomic_source_handoff(work_dir: &Path) -> Option<PreparedAtomicSource> {
+    let caches = AtomicCachePaths::new(work_dir);
+    if !caches.pot_inp.is_artifact() {
+        return None;
     }
-    Ok(atomic_enabled(&input) && can_generate_atomic_apot_from_sources(&caches, &input))
+    let input = read_input(work_dir).ok()?;
+    if !atomic_enabled(&input)
+        || (caches.apot_bin.is_artifact() && can_use_cached_atomic_output(&caches, &input))
+    {
+        return None;
+    }
+    let config_inp = if input.config_type == 2 {
+        Some(refeff_io::fs::read(&caches.config_inp).ok()?)
+    } else {
+        None
+    };
+    let (apot, states) = generated_atomic_apot_and_states_from_sources(&caches, &input).ok()?;
+    Some(PreparedAtomicSource {
+        input,
+        config_inp,
+        apot,
+        states,
+    })
 }
 
 /// Whether FEFF `ATOM` can validate or generate a source-backed `config.dat`
@@ -166,14 +188,14 @@ pub(crate) fn has_supported_atomic_source_handoff(work_dir: &Path) -> Result<boo
 /// boundary.
 pub(crate) fn has_supported_config_handoff(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() {
+    if !caches.pot_inp.is_artifact() {
         return Ok(false);
     }
 
     let Ok(input) = read_input(work_dir) else {
         return Ok(false);
     };
-    if caches.apot_bin.is_file() && can_use_cached_atomic_output(&caches, &input) {
+    if caches.apot_bin.is_artifact() && can_use_cached_atomic_output(&caches, &input) {
         return Ok(false);
     }
     if !atomic_enabled(&input) || !config_handoff_source_is_available(&caches) {
@@ -217,15 +239,15 @@ fn pot_bin_potential_count(caches: &AtomicCachePaths) -> Result<usize> {
 }
 
 fn config_handoff_source_is_available(caches: &AtomicCachePaths) -> bool {
-    caches.pot_inp.is_file()
+    caches.pot_inp.is_artifact()
 }
 
 fn config_handoff_source_is_compatible(
     caches: &AtomicCachePaths,
     input: &PotInput,
 ) -> Result<bool> {
-    Ok(caches.pot_bin.is_file()
-        && caches.pot_inp.is_file()
+    Ok(caches.pot_bin.is_artifact()
+        && caches.pot_inp.is_artifact()
         && pot_bin_potential_count(caches)? == input.potentials.len())
 }
 
@@ -256,7 +278,7 @@ fn can_generate_atomic_apot_from_sources(caches: &AtomicCachePaths, input: &PotI
 
 pub(crate) fn can_write_atomic_apot_from_sources_in_dir(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() {
+    if !caches.pot_inp.is_artifact() {
         return Ok(false);
     }
     let input = read_input(work_dir)?;
@@ -265,7 +287,7 @@ pub(crate) fn can_write_atomic_apot_from_sources_in_dir(work_dir: &Path) -> Resu
 
 pub(crate) fn write_atomic_apot_from_sources_in_dir(work_dir: &Path) -> Result<usize> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(0);
     }
 
@@ -285,7 +307,7 @@ pub(crate) fn write_atomic_apot_from_sources_in_dir(work_dir: &Path) -> Result<u
 
 pub(crate) fn can_write_no_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(false);
     }
 
@@ -296,7 +318,10 @@ pub(crate) fn can_write_no_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> R
     if input.run.nscmt != 0 {
         return Ok(false);
     }
-    if !input.start_from_file && caches.pot_bin.is_file() && read_pot_bin(&caches.pot_bin).is_ok() {
+    if !input.start_from_file
+        && caches.pot_bin.is_artifact()
+        && read_pot_bin(&caches.pot_bin).is_ok()
+    {
         return Ok(false);
     }
     can_generate_no_scf_pot_bin_from_sources(&caches, &input)
@@ -334,7 +359,7 @@ pub(crate) fn no_scf_pot_source_fingerprint_in_dir(
     work_dir: &Path,
 ) -> Result<Option<NoScfPotSourceFingerprint>> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(None);
     }
 
@@ -342,7 +367,7 @@ pub(crate) fn no_scf_pot_source_fingerprint_in_dir(
     if !atomic_enabled(&input) || input.run.nscmt != 0 || input.start_from_file {
         return Ok(None);
     }
-    if input.config_type == 2 && !caches.config_inp.is_file() {
+    if input.config_type == 2 && !caches.config_inp.is_artifact() {
         return Ok(None);
     }
 
@@ -373,7 +398,7 @@ pub(crate) fn no_scf_pot_source_fingerprint_in_dir(
 }
 
 fn read_no_scf_fingerprint_source(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+    refeff_io::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
 pub(crate) fn prepare_no_scf_pot_outputs_in_dir(
@@ -447,7 +472,7 @@ fn canonical_output_matches(
     expected: &str,
     canonicalize: impl FnOnce(&str) -> refeff_io::Result<String>,
 ) -> Result<bool> {
-    let Ok(actual) = std::fs::read_to_string(path) else {
+    let Ok(actual) = refeff_io::fs::read_to_string(path) else {
         return Ok(false);
     };
     if actual == expected {
@@ -478,7 +503,10 @@ pub(crate) fn write_no_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> Resul
     }
 
     let caches = AtomicCachePaths::new(work_dir);
-    if !input.start_from_file && caches.pot_bin.is_file() && read_pot_bin(&caches.pot_bin).is_ok() {
+    if !input.start_from_file
+        && caches.pot_bin.is_artifact()
+        && read_pot_bin(&caches.pot_bin).is_ok()
+    {
         return Ok(0);
     }
 
@@ -503,7 +531,7 @@ pub(crate) fn refresh_no_scf_pot_bin_from_sources_if_stale_in_dir(
     work_dir: &Path,
 ) -> Result<usize> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(0);
     }
 
@@ -558,9 +586,12 @@ struct PotScfCacheDigest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PotScfCacheProvenance {
+    backend: FmsBackend,
     pot_inp: PotScfCacheDigest,
     geom_dat: PotScfCacheDigest,
     config_inp: Option<PotScfCacheDigest>,
+    reciprocal_inp: Option<PotScfCacheDigest>,
+    klist_override: bool,
     external_mtdp: Option<PotScfCacheDigest>,
     external_sort: Option<PotScfCacheDigest>,
     pot_bin: PotScfCacheDigest,
@@ -592,12 +623,12 @@ fn pot_scf_cache_digest_text(text: &str) -> PotScfCacheDigest {
 
 fn pot_scf_cache_digest_path(path: &Path) -> Result<PotScfCacheDigest> {
     let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        refeff_io::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok(pot_scf_cache_digest_bytes(&bytes))
 }
 
 fn pot_scf_cache_optional_digest_path(path: &Path) -> Result<Option<PotScfCacheDigest>> {
-    if path.is_file() {
+    if path.is_artifact() {
         return pot_scf_cache_digest_path(path).map(Some);
     }
     Ok(None)
@@ -633,10 +664,23 @@ fn pot_scf_cache_provenance_for_outputs(
         (None, None)
     };
 
+    let has_fms = input.scattering.rfms1 > 0.0;
+    let reciprocal_inp =
+        pot_scf_cache_optional_digest_path(&pot_scf_cache_external_path(caches, "reciprocal.inp"))?;
     Ok(PotScfCacheProvenance {
+        backend: if has_fms {
+            crate::execution::fms_solver().backend()
+        } else {
+            FmsBackend::Dense
+        },
         pot_inp: pot_scf_cache_digest_text(&pot_input),
         geom_dat: pot_scf_cache_digest_path(&caches.geom_dat)?,
         config_inp: pot_scf_cache_optional_digest_path(&caches.config_inp)?,
+        reciprocal_inp,
+        // Reciprocal POT rejects an override before reading its contents.
+        klist_override: has_fms
+            && reciprocal_inp.is_some()
+            && pot_scf_cache_external_path(caches, "klist.in").is_artifact(),
         external_mtdp,
         external_sort,
         pot_bin: pot_scf_cache_digest_text(
@@ -666,7 +710,7 @@ fn write_pot_scf_cache_provenance(
     apot: &ApotBinData,
 ) -> Result<()> {
     let provenance = pot_scf_cache_provenance_for_outputs(caches, input, pot, apot)?;
-    std::fs::write(
+    refeff_io::fs::write(
         &caches.pot_scf_cache,
         pot_scf_cache_provenance_string(&provenance),
     )
@@ -677,7 +721,7 @@ fn pot_scf_cache_provenance_status(
     caches: &AtomicCachePaths,
     input: &PotInput,
 ) -> Result<PotScfCacheProvenanceStatus> {
-    if !caches.pot_scf_cache.is_file() {
+    if !caches.pot_scf_cache.is_artifact() {
         return Ok(PotScfCacheProvenanceStatus::Unknown);
     }
     let stored = match read_pot_scf_cache_provenance(&caches.pot_scf_cache) {
@@ -711,6 +755,11 @@ fn pot_scf_cache_provenance_string(provenance: &PotScfCacheProvenance) -> String
             pot_scf_cache_digest_string(provenance.config_inp)
         ),
         format!(
+            "reciprocal_inp={}",
+            pot_scf_cache_digest_string(provenance.reciprocal_inp)
+        ),
+        format!("klist_override={}", provenance.klist_override),
+        format!(
             "external_mtdp={}",
             pot_scf_cache_digest_string(provenance.external_mtdp)
         ),
@@ -726,6 +775,12 @@ fn pot_scf_cache_provenance_string(provenance: &PotScfCacheProvenance) -> String
             "apot_bin={}",
             pot_scf_cache_digest_string(Some(provenance.apot_bin))
         ),
+        match provenance.backend {
+            FmsBackend::Dense => "fms_backend=dense",
+            FmsBackend::Auto => "fms_backend=auto",
+            FmsBackend::Gpu => "fms_backend=gpu",
+        }
+        .to_owned(),
     ]
     .join("\n")
         + "\n"
@@ -739,7 +794,7 @@ fn pot_scf_cache_digest_string(digest: Option<PotScfCacheDigest>) -> String {
 }
 
 fn read_pot_scf_cache_provenance(path: &Path) -> Result<PotScfCacheProvenance> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let mut lines = text.lines();
     ensure!(
@@ -750,10 +805,22 @@ fn read_pot_scf_cache_provenance(path: &Path) -> Result<PotScfCacheProvenance> {
         pot_inp: parse_pot_scf_cache_required_digest_line(&mut lines, "pot_inp")?,
         geom_dat: parse_pot_scf_cache_required_digest_line(&mut lines, "geom_dat")?,
         config_inp: parse_pot_scf_cache_optional_digest_line(&mut lines, "config_inp")?,
+        reciprocal_inp: parse_pot_scf_cache_optional_digest_line(&mut lines, "reciprocal_inp")?,
+        klist_override: match lines.next() {
+            Some("klist_override=true") => true,
+            Some("klist_override=false") => false,
+            _ => bail!("POT SCF cache provenance missing or invalid klist override"),
+        },
         external_mtdp: parse_pot_scf_cache_optional_digest_line(&mut lines, "external_mtdp")?,
         external_sort: parse_pot_scf_cache_optional_digest_line(&mut lines, "external_sort")?,
         pot_bin: parse_pot_scf_cache_required_digest_line(&mut lines, "pot_bin")?,
         apot_bin: parse_pot_scf_cache_required_digest_line(&mut lines, "apot_bin")?,
+        backend: match lines.next() {
+            Some("fms_backend=dense") => FmsBackend::Dense,
+            Some("fms_backend=auto") => FmsBackend::Auto,
+            Some("fms_backend=gpu") => FmsBackend::Gpu,
+            _ => bail!("POT SCF cache provenance missing or invalid FMS backend"),
+        },
     };
     ensure!(
         lines.next().is_none(),
@@ -802,7 +869,7 @@ pub(crate) fn can_prepare_scf_pot_initial_state_from_sources_in_dir(
     work_dir: &Path,
 ) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(false);
     }
 
@@ -818,7 +885,7 @@ pub(crate) fn can_prepare_scf_pot_initial_state_from_sources_in_dir(
 
 pub(crate) fn can_prepare_scf_pot_loop_from_sources_in_dir(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(false);
     }
 
@@ -832,16 +899,16 @@ pub(crate) fn can_prepare_scf_pot_loop_from_sources_in_dir(work_dir: &Path) -> R
     Ok(generated_scf_pot_run_from_sources(&caches, &input).is_ok())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum PotScfSourceHandoffOutcome {
     NotApplicable,
-    LoopValidated { count: usize },
+    LoopValidated,
     FinalOutput { count: usize },
 }
 
 pub(crate) fn can_write_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() || !caches.geom_dat.is_artifact() {
         return Ok(false);
     }
 
@@ -887,25 +954,47 @@ pub(crate) fn prepare_scf_pot_loop_from_sources_in_dir(work_dir: &Path) -> Resul
     Ok(1)
 }
 
+pub(crate) fn managed_scf_cache(work_dir: &Path, input: &PotInput) -> bool {
+    !input.start_from_file && work_dir.join(POT_SCF_CACHE_PROVENANCE_FILE).is_artifact()
+}
+
 pub(crate) fn run_scf_pot_source_handoff_once_in_dir(
     work_dir: &Path,
+    input: &PotInput,
+    prepared: Option<PreparedAtomicSource>,
 ) -> Result<PotScfSourceHandoffOutcome> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.geom_dat.is_artifact() {
+        if managed_scf_cache(work_dir, input) {
+            bail!("missing geom.dat for the cached SCF potential");
+        }
+        return Ok(PotScfSourceHandoffOutcome::NotApplicable);
+    }
+    if existing_pot_bin_is_fresh_final_scf_cache(&caches, input)? {
         return Ok(PotScfSourceHandoffOutcome::NotApplicable);
     }
 
-    let input = read_input(work_dir)?;
-    if !atomic_enabled(&input) || input.run.nscmt <= 0 {
-        return Ok(PotScfSourceHandoffOutcome::NotApplicable);
-    }
-    if existing_pot_bin_is_fresh_final_scf_cache(&caches, &input)? {
-        return Ok(PotScfSourceHandoffOutcome::NotApplicable);
-    }
-
-    let run = generated_scf_pot_run_from_sources(&caches, &input)?;
+    // The scheduler may run other modules between ATOM and POT. Only
+    // reuse the orbitals when the configuration inputs are still identical.
+    let states = prepared
+        .filter(|source| {
+            source.input == *input
+                && source.config_inp.as_ref().is_none_or(|bytes| {
+                    refeff_io::fs::read(&caches.config_inp).is_ok_and(|current| current == *bytes)
+                })
+        })
+        .map(|source| source.states);
+    let run = generated_scf_pot_run_with_states(&caches, input, states)?;
     let Some(final_pot) = run.final_pot.as_ref() else {
-        return Ok(PotScfSourceHandoffOutcome::LoopValidated { count: 1 });
+        // A partial source handoff is useful on a first run. During refresh,
+        // it would leave the previous potential in place for later stages.
+        if managed_scf_cache(work_dir, input) {
+            bail!(
+                run.final_pot_unavailable
+                    .context("POT SCF did not produce a final potential")?
+            );
+        }
+        return Ok(PotScfSourceHandoffOutcome::LoopValidated);
     };
     let final_apot = run
         .final_apot
@@ -915,39 +1004,12 @@ pub(crate) fn run_scf_pot_source_handoff_once_in_dir(
         .with_context(|| format!("failed to write {}", caches.pot_bin.display()))?;
     write_apot_bin(&caches.apot_bin, final_apot)
         .with_context(|| format!("failed to write {}", caches.apot_bin.display()))?;
-    write_pot_scf_cache_provenance(&caches, &input, final_pot, final_apot)?;
+    write_pot_scf_cache_provenance(&caches, input, final_pot, final_apot)?;
     Ok(PotScfSourceHandoffOutcome::FinalOutput { count: 2 })
 }
 
-pub(crate) fn try_write_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> Result<usize> {
-    let input = read_input(work_dir)?;
-    if !atomic_enabled(&input) || input.run.nscmt <= 0 {
-        return Ok(0);
-    }
-
-    let caches = AtomicCachePaths::new(work_dir);
-    if existing_pot_bin_is_fresh_final_scf_cache(&caches, &input)? {
-        return Ok(0);
-    }
-
-    let run = generated_scf_pot_run_from_sources(&caches, &input)?;
-    let Some(final_pot) = run.final_pot.as_ref() else {
-        return Ok(0);
-    };
-    let final_apot = run
-        .final_apot
-        .as_ref()
-        .context("POT SCF final apot.bin sidecar is unavailable")?;
-    write_pot_bin(&caches.pot_bin, final_pot)
-        .with_context(|| format!("failed to write {}", caches.pot_bin.display()))?;
-    write_apot_bin(&caches.apot_bin, final_apot)
-        .with_context(|| format!("failed to write {}", caches.apot_bin.display()))?;
-    write_pot_scf_cache_provenance(&caches, &input, final_pot, final_apot)?;
-    Ok(2)
-}
-
 fn existing_pot_bin_is_final_scf_cache(caches: &AtomicCachePaths, input: &PotInput) -> bool {
-    !input.start_from_file && caches.pot_bin.is_file() && read_pot_bin(&caches.pot_bin).is_ok()
+    !input.start_from_file && caches.pot_bin.is_artifact() && read_pot_bin(&caches.pot_bin).is_ok()
 }
 
 fn existing_pot_bin_is_fresh_final_scf_cache(
@@ -964,13 +1026,16 @@ fn existing_pot_bin_is_fresh_final_scf_cache(
 
 pub(crate) fn has_stale_scf_pot_bin_from_sources_in_dir(work_dir: &Path) -> Result<bool> {
     let caches = AtomicCachePaths::new(work_dir);
-    if !caches.pot_inp.is_file() || !caches.geom_dat.is_file() {
+    if !caches.pot_inp.is_artifact() {
         return Ok(false);
     }
 
     let input = read_input(work_dir)?;
     if !atomic_enabled(&input) || input.run.nscmt <= 0 || input.start_from_file {
         return Ok(false);
+    }
+    if !caches.geom_dat.is_artifact() {
+        return Ok(caches.pot_scf_cache.is_artifact());
     }
 
     scf_pot_final_cache_is_stale_against_sources(&caches, &input)
@@ -990,12 +1055,15 @@ fn scf_pot_final_cache_is_stale_against_sources(
         PotScfCacheProvenanceStatus::Unknown => {}
     }
 
-    let Ok(run) = generated_scf_pot_run_from_sources(caches, input) else {
-        return Ok(false);
-    };
-    let (Some(final_pot), Some(final_apot)) = (run.final_pot.as_ref(), run.final_apot.as_ref())
+    let Ok(PotScfSourceRun {
+        final_pot: Some(ref final_pot),
+        final_apot: Some(ref final_apot),
+        ..
+    }) = generated_scf_pot_run_from_sources(caches, input)
     else {
-        return Ok(false);
+        // An imported FEFF handoff can be the only available source. An
+        // older or damaged managed record must be verified before reuse.
+        return Ok(caches.pot_scf_cache.is_artifact());
     };
 
     let stale = !cached_pot_bin_matches_generated(&caches.pot_bin, final_pot)?
@@ -1007,11 +1075,11 @@ fn scf_pot_final_cache_is_stale_against_sources(
 }
 
 fn atomic_apot_source_files_present(caches: &AtomicCachePaths) -> bool {
-    caches.geom_dat.is_file()
+    caches.geom_dat.is_artifact()
 }
 
 fn atomic_apot_pot_source_files_present(caches: &AtomicCachePaths) -> bool {
-    caches.pot_bin.is_file() && caches.geom_dat.is_file()
+    caches.pot_bin.is_artifact() && caches.geom_dat.is_artifact()
 }
 
 fn prepare_atomic_apot_pot_source_handoff(
@@ -1083,7 +1151,7 @@ fn prepare_atomic_apot_geometry_source_handoff(
     input: &PotInput,
 ) -> Result<GeomDat> {
     ensure!(
-        caches.geom_dat.is_file(),
+        caches.geom_dat.is_artifact(),
         "ATOM source apot.bin generation requires geom.dat handoff"
     );
     let state_count = apot_state_count(input)?;
@@ -1110,7 +1178,7 @@ fn can_generate_no_scf_pot_bin_from_sources(
     caches: &AtomicCachePaths,
     input: &PotInput,
 ) -> Result<bool> {
-    if input.config_type == 2 && !caches.config_inp.is_file() {
+    if input.config_type == 2 && !caches.config_inp.is_artifact() {
         return Ok(false);
     }
     match generated_no_scf_pot_source_state(caches, input) {
@@ -1273,10 +1341,22 @@ struct PotThermalScfAdvance {
     state_advance: PotScfStateAdvance,
 }
 
+// Once the contour has been integrated, later SCF steps need only the
+// potential and its updated state. Release the FOVRG spinors, scattering
+// grids and radial densities instead of retaining a full set per iteration.
+#[derive(Debug, Clone, PartialEq)]
+struct PotScfIterationRecord {
+    iteration: usize,
+    pot: PotBinData,
+    state_advance: Option<PotScfStateAdvance>,
+    last_indices: Array1<usize>,
+    source_points: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PotScfSourceRun {
-    initial: PotScfInitialState,
-    prepared_iterations: Vec<PotScfPreparedNextIteration>,
+    initial: PotScfIterationRecord,
+    prepared_iterations: Vec<PotScfIterationRecord>,
     final_status: Option<PotScfOuterIterationStatus>,
     final_iteration: Option<usize>,
     final_pot: Option<PotBinData>,
@@ -1289,7 +1369,7 @@ fn generated_scf_pot_initial_state_from_sources(
     caches: &AtomicCachePaths,
     input: &PotInput,
 ) -> Result<PotScfInitialState> {
-    let context = scf_pot_source_context_from_sources(caches, input, true)?;
+    let context = scf_pot_source_context_from_sources(caches, input, true, None)?;
     let work_dir = caches.pot_inp.parent().unwrap_or_else(|| Path::new("."));
     let mut fms_cache = PotScfFmsPipelineCache::default();
     scf_pot_initial_state_from_generated_pot(
@@ -1309,9 +1389,22 @@ fn generated_scf_pot_run_from_sources(
     caches: &AtomicCachePaths,
     input: &PotInput,
 ) -> Result<PotScfSourceRun> {
+    generated_scf_pot_run_with_states(caches, input, None)
+}
+
+fn generated_scf_pot_run_with_states(
+    caches: &AtomicCachePaths,
+    input: &PotInput,
+    mut states: Option<Vec<AtomicScfState>>,
+) -> Result<PotScfSourceRun> {
     let work_dir = caches.pot_inp.parent().unwrap_or_else(|| Path::new("."));
     scf_pot_run_with_retries(input, |retry_input, first_scmt_call| {
-        let context = scf_pot_source_context_from_sources(caches, retry_input, first_scmt_call)?;
+        let context = scf_pot_source_context_from_sources(
+            caches,
+            retry_input,
+            first_scmt_call,
+            states.take(),
+        )?;
         let mut fms_cache = PotScfFmsPipelineCache::default();
         let initial = scf_pot_initial_state_from_generated_pot(
             work_dir,
@@ -1438,6 +1531,7 @@ fn scf_pot_source_context_from_sources(
     caches: &AtomicCachePaths,
     input: &PotInput,
     import_restart: bool,
+    prepared_states: Option<Vec<AtomicScfState>>,
 ) -> Result<PotScfSourceContext> {
     let geom = prepare_scf_pot_initial_state_source_handoff(caches, input)?;
     let unique_count = apot_unique_potential_count(input)?;
@@ -1446,41 +1540,39 @@ fn scf_pot_source_context_from_sources(
         &geom,
         Array1::from_elem(unique_count, 1.0),
     )?;
-    let states = generated_atomic_scf_states(input, &caches.config_inp)
-        .context("failed to prepare POT initial SCF atomic state columns")?;
-    let provisional_pot = generated_no_scf_pot_bin_with_core_valence_peaks_from_states(
-        input,
-        &caches.config_inp,
-        &geom,
-        &states,
-        None,
-    )
-    .context("failed to prepare POT initial SCF pot.bin state from source handoffs")?;
+    let states = match prepared_states {
+        Some(states) => states,
+        None => generated_atomic_scf_states(input, &caches.config_inp)
+            .context("failed to prepare POT initial SCF atomic state columns")?,
+    };
+    let (mut pot, preliminary) =
+        prepare_pot_before_core_valence_selection(input, &caches.config_inp, &geom, &states, None)
+            .context("failed to prepare POT initial SCF pot.bin state from source handoffs")?;
     let config = generated_config_dat(input, &caches.config_inp)
         .context("failed to prepare POT initial SCF config.dat state from source handoffs")?;
-    let preliminary_core_valence = no_scf_pot_core_valence_selection(
-        input,
-        &states,
-        &provisional_pot.atomic_numbers,
-        provisional_pot.scalars.interstitial_potential,
-        None,
-    )
-    .context("failed to prepare POT preliminary core-valence selection")?;
-    let core_valence_peaks = scf_pot_corval_peak_energies_for_selection(
-        input,
-        &config,
-        &provisional_pot,
-        &preliminary_core_valence,
-    )
-    .context("failed to scan POT corval LDOS peaks from source handoffs")?;
-    let pot = generated_no_scf_pot_bin_with_core_valence_peaks_from_states(
-        input,
-        &caches.config_inp,
-        &geom,
-        &states,
-        Some(core_valence_peaks.view()),
-    )
-    .context("failed to prepare POT initial SCF pot.bin state with corval LDOS peaks")?;
+    // The LDOS scan uses the provisional separation. CORVAL only changes
+    // these three tables and the separation energy. Always apply the final
+    // selection to the original tables, preserving APOT rounding and ISTPRM.
+    if !preliminary.markers.is_empty() {
+        let original_occupancy = pot.orbital_occupancy.clone();
+        let original_valence = pot.valence_occupancy.clone();
+        let original_density = pot.valence_density.clone();
+        apply_pot_core_valence_selection(&mut pot, &preliminary)?;
+        let peaks = scf_pot_corval_peak_energies_for_selection(input, &config, &pot, &preliminary)
+            .context("failed to scan POT corval LDOS peaks from source handoffs")?;
+        let selection = no_scf_pot_core_valence_selection(
+            input,
+            &states,
+            &pot.atomic_numbers,
+            pot.scalars.interstitial_potential,
+            Some(peaks.view()),
+        )
+        .context("failed to calculate POT core-valence separation with LDOS peaks")?;
+        pot.orbital_occupancy = original_occupancy;
+        pot.valence_occupancy = original_valence;
+        pot.valence_density = original_density;
+        apply_pot_core_valence_selection(&mut pot, &selection)?;
+    }
     let external_source = if input.external_pot {
         Some(read_pot_external_potential_source(
             caches,
@@ -1510,7 +1602,7 @@ fn prepare_no_scf_pot_bin_source_handoff(
     input: &PotInput,
 ) -> Result<GeomDat> {
     ensure!(
-        caches.geom_dat.is_file(),
+        caches.geom_dat.is_artifact(),
         "POT no-SCF pot.bin generation requires geom.dat handoff"
     );
     ensure!(
@@ -1542,7 +1634,7 @@ fn prepare_scf_pot_initial_state_source_handoff(
     input: &PotInput,
 ) -> Result<GeomDat> {
     ensure!(
-        caches.geom_dat.is_file(),
+        caches.geom_dat.is_artifact(),
         "POT initial SCF state preparation requires geom.dat handoff"
     );
     ensure!(
@@ -1623,7 +1715,7 @@ pub(crate) fn validate_pot_external_source_handoff_in_dir(
 }
 
 fn read_pot_external_sort_indices(path: &Path) -> Result<Vec<Option<usize>>> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let mut values = Vec::new();
     for line in text.lines() {
@@ -1744,7 +1836,7 @@ fn pot_start_from_file_source_pot(
         return Ok(None);
     }
     ensure!(
-        caches.pot_bin.is_file(),
+        caches.pot_bin.is_artifact(),
         "POT START_FROM_FILE initial SCF state preparation requires a pot.bin restart handoff"
     );
     let restart = read_pot_bin(&caches.pot_bin)
@@ -1951,6 +2043,24 @@ fn scf_pot_run_from_initial_state(
     fms_cache: &mut PotScfFmsPipelineCache,
 ) -> Result<PotScfSourceRun> {
     let max_iterations = scf_pot_max_iterations(input)?;
+    let PotScfInitialState {
+        pot,
+        state_advance,
+        state_advance_unavailable,
+        mut next_iteration,
+        next_iteration_unavailable,
+        last_indices,
+        contour_rows,
+        ..
+    } = initial;
+    drop((initial.fovrg_grid, initial.fms_grid));
+    let initial = PotScfIterationRecord {
+        iteration: 1,
+        pot,
+        state_advance,
+        last_indices,
+        source_points: contour_rows.map_or(0, |rows| rows.source_energies.len()),
+    };
     let mut prepared_iterations = Vec::new();
     let mut final_status = None;
     let mut final_iteration = None;
@@ -1960,9 +2070,7 @@ fn scf_pot_run_from_initial_state(
 
     let Some(initial_advance) = initial.state_advance.as_ref() else {
         terminal_unavailable = Some(
-            initial
-                .state_advance_unavailable
-                .clone()
+            state_advance_unavailable
                 .unwrap_or_else(|| "POT initial SCF state advance is unavailable".to_string()),
         );
         return Ok(PotScfSourceRun {
@@ -1983,14 +2091,14 @@ fn scf_pot_run_from_initial_state(
 
     final_status = Some(initial_advance.outer.status);
     final_iteration = Some(1);
-    let mut previous_pot = initial.pot.clone();
-    let mut current_state = initial_advance.state.clone();
+    let mut previous_pot = &initial.pot;
+    let mut current_state = &initial_advance.state;
     let mut status = initial_advance.outer.status;
     if scf_pot_status_has_final_pot(status) {
         final_pot = Some(
             scf_pot_final_pot_from_state(
-                &previous_pot,
-                &current_state,
+                previous_pot,
+                current_state,
                 initial_advance.outer.reported_charge_transfer.view(),
                 status,
                 config,
@@ -2002,17 +2110,12 @@ fn scf_pot_run_from_initial_state(
 
     while status == PotScfOuterIterationStatus::NeedsNextIteration && iteration <= max_iterations {
         let prepared = if iteration == 2 {
-            match initial.next_iteration.clone() {
+            match next_iteration.take() {
                 Some(next) => next,
                 None => {
-                    terminal_unavailable = Some(
-                        initial
-                            .next_iteration_unavailable
-                            .clone()
-                            .unwrap_or_else(|| {
-                                "POT next SCF iteration preparation is unavailable".to_string()
-                            }),
-                    );
+                    terminal_unavailable = Some(next_iteration_unavailable.unwrap_or_else(|| {
+                        "POT next SCF iteration preparation is unavailable".to_string()
+                    }));
                     break;
                 }
             }
@@ -2022,8 +2125,8 @@ fn scf_pot_run_from_initial_state(
                 input,
                 static_arrays,
                 config,
-                &previous_pot,
-                &current_state,
+                previous_pot,
+                current_state,
                 iteration,
                 fms_cache,
             )?
@@ -2034,23 +2137,29 @@ fn scf_pot_run_from_initial_state(
             prepared.iteration
         );
 
-        let advance = prepared.state_advance.clone();
-        let unavailable = prepared.state_advance_unavailable.clone();
-        previous_pot = prepared.pot.clone();
-        prepared_iterations.push(prepared);
-        match advance {
+        let unavailable = prepared.state_advance_unavailable;
+        let completed = prepared_iterations.push_mut(PotScfIterationRecord {
+            iteration,
+            pot: prepared.pot,
+            state_advance: prepared.state_advance,
+            last_indices: prepared.last_indices,
+            source_points: prepared
+                .contour_rows
+                .map_or(0, |rows| rows.source_energies.len()),
+        });
+        previous_pot = &completed.pot;
+        match &completed.state_advance {
             Some(advance) => {
                 status = advance.outer.status;
                 final_status = Some(status);
                 final_iteration = Some(iteration);
-                let reported_charge_transfer = advance.outer.reported_charge_transfer.clone();
-                current_state = advance.state;
+                current_state = &advance.state;
                 if scf_pot_status_has_final_pot(status) {
                     final_pot = Some(
                         scf_pot_final_pot_from_state(
-                            &previous_pot,
-                            &current_state,
-                            reported_charge_transfer.view(),
+                            previous_pot,
+                            current_state,
+                            advance.outer.reported_charge_transfer.view(),
                             status,
                             config,
                         )
@@ -2436,37 +2545,52 @@ fn scf_pot_fms_solve_angular_count(input: &PotInput, fovrg_angular_count: usize)
 fn scf_pot_contour_source_rows_from_initial_state(
     pot: &PotBinData,
     fovrg_grid: &PotScfFovrgSourceGridHandoff,
-    fms_grid: &PotScfFmsSourceGridHandoff,
-) -> Result<PotScfContourSourceRows> {
+    solve_fms: impl FnOnce() -> Result<PotScfFmsSourceGridHandoff> + Send,
+) -> Result<(PotScfFmsSourceGridHandoff, PotScfContourSourceRows)> {
     let potential_count = pot.potential_count();
     ensure!(
         potential_count > 0,
         "POT initial SCF contour source rows require at least one potential"
     );
+    let angular_count = fovrg_grid.phase_shifts.dim().1;
+    let output_radii = scf_pot_density_output_grid();
+    // RHOLIE consumes only FOVRG spinors. Overlap its integration with the
+    // FMS solve, especially for adaptive steps with just one energy.
+    let integrate = || {
+        PotScfContourSourceRowsInput {
+            source_energies: fovrg_grid.energies_hartree.view(),
+            source_radii: fovrg_grid.source_radii.view(),
+            output_radii: output_radii.view(),
+            radial_step: ATOM_RADIAL_STEP,
+            highest_potential_index: potential_count - 1,
+            norman_radii: pot.norman_radii.view(),
+            wave_numbers: fovrg_grid.wave_numbers.view(),
+            angular_count,
+            scattering_trace: (),
+            regular_large: fovrg_grid.regular_large.view(),
+            regular_small: fovrg_grid.regular_small.view(),
+            irregular_large: fovrg_grid.irregular_large.view(),
+            irregular_small: fovrg_grid.irregular_small.view(),
+        }
+        .radial_rows()
+    };
+    // A direct engine call can own a thread-local in-memory workspace
+    // outside Rayon. Entering the global pool would hide it from FMS.
+    let (fms, radial) = if rayon::current_thread_index().is_some() {
+        rayon::join(solve_fms, integrate)
+    } else {
+        (solve_fms(), integrate())
+    };
+    let fms_grid = fms.context("failed to build POT SCF FMS source grid")?;
     ensure!(
         fms_grid.energies_hartree == fovrg_grid.energies_hartree,
         "POT initial SCF FMS and FOVRG source grids use different energy rows"
     );
-    let angular_count = fovrg_grid.phase_shifts.dim().1;
     let scattering_trace = pot_scf_scattering_trace_as_complex32(fms_grid.scattering_trace.view())?;
-    let output_radii = scf_pot_density_output_grid();
-    let rows = pot_scf_contour_source_rows(PotScfContourSourceRowsInput {
-        source_energies: fovrg_grid.energies_hartree.view(),
-        source_radii: fovrg_grid.source_radii.view(),
-        output_radii: output_radii.view(),
-        radial_step: ATOM_RADIAL_STEP,
-        highest_potential_index: potential_count - 1,
-        norman_radii: pot.norman_radii.view(),
-        wave_numbers: fovrg_grid.wave_numbers.view(),
-        angular_count,
-        scattering_trace: scattering_trace.view(),
-        regular_large: fovrg_grid.regular_large.view(),
-        regular_small: fovrg_grid.regular_small.view(),
-        irregular_large: fovrg_grid.irregular_large.view(),
-        irregular_small: fovrg_grid.irregular_small.view(),
-    })
-    .context("failed to assemble POT initial SCF contour source rows")?;
-    Ok(rows)
+    let rows = radial
+        .and_then(|rows| rows.with_scattering_trace(scattering_trace))
+        .context("failed to assemble POT initial SCF contour source rows")?;
+    Ok((fms_grid, rows))
 }
 
 fn scf_pot_density_output_grid() -> Array1<f64> {
@@ -2715,87 +2839,52 @@ fn scf_pot_source_grids_for_energies_from_fovrg_plan(
 )> {
     let fovrg_grid = scf_pot_fovrg_source_grid_for_energies_from_plan(input, fovrg_plan, energies)
         .context("failed to build POT SCF FOVRG source grid")?;
-    let fms_grid =
-        scf_pot_fms_source_grid_from_initial_state(work_dir, input, &fovrg_grid, fms_cache)
-            .context("failed to build POT SCF FMS source grid")?;
-    let contour_rows = scf_pot_contour_source_rows_from_initial_state(pot, &fovrg_grid, &fms_grid)
-        .context("failed to assemble POT SCF contour source rows")?;
+    let (fms_grid, contour_rows) =
+        scf_pot_contour_source_rows_from_initial_state(pot, &fovrg_grid, || {
+            scf_pot_fms_source_grid_from_initial_state(work_dir, input, &fovrg_grid, fms_cache)
+        })?;
     Ok((fovrg_grid, fms_grid, contour_rows))
 }
 
 fn append_scf_pot_contour_source_rows(
-    accumulated: Option<PotScfContourSourceRows>,
+    accumulated: &mut PotScfContourSourceRows,
     next: PotScfContourSourceRows,
-) -> Result<PotScfContourSourceRows> {
-    let Some(accumulated) = accumulated else {
-        return Ok(next);
-    };
-
-    Ok(PotScfContourSourceRows {
-        source_energies: concatenate(
-            Axis(0),
-            &[
-                accumulated.source_energies.view(),
-                next.source_energies.view(),
-            ],
-        )
-        .context("failed to append POT SCF source energies")?,
-        scattering_trace: concatenate(
-            Axis(0),
-            &[
-                accumulated.scattering_trace.view(),
-                next.scattering_trace.view(),
-            ],
-        )
-        .context("failed to append POT SCF scattering trace rows")?,
-        scattering_ldos: concatenate(
-            Axis(0),
-            &[
-                accumulated.scattering_ldos.view(),
-                next.scattering_ldos.view(),
-            ],
-        )
-        .context("failed to append POT SCF scattering LDOS rows")?,
-        embedded_ldos_source: concatenate(
-            Axis(0),
-            &[
-                accumulated.embedded_ldos_source.view(),
-                next.embedded_ldos_source.view(),
-            ],
-        )
-        .context("failed to append POT SCF embedded LDOS rows")?,
-        scattering_density: concatenate(
-            Axis(0),
-            &[
-                accumulated.scattering_density.view(),
-                next.scattering_density.view(),
-            ],
-        )
-        .context("failed to append POT SCF scattering-density rows")?,
-        embedded_density_source: concatenate(
-            Axis(0),
-            &[
-                accumulated.embedded_density_source.view(),
-                next.embedded_density_source.view(),
-            ],
-        )
-        .context("failed to append POT SCF embedded-density rows")?,
-        density_scale: concatenate(
-            Axis(0),
-            &[accumulated.density_scale.view(), next.density_scale.view()],
-        )
-        .context("failed to append POT SCF density-scale rows")?,
-    })
+) -> Result<()> {
+    accumulated
+        .source_energies
+        .append(Axis(0), next.source_energies.view())
+        .context("failed to append POT SCF source energies")?;
+    accumulated
+        .scattering_trace
+        .append(Axis(0), next.scattering_trace.view())
+        .context("failed to append POT SCF scattering trace rows")?;
+    accumulated
+        .scattering_ldos
+        .append(Axis(0), next.scattering_ldos.view())
+        .context("failed to append POT SCF scattering LDOS rows")?;
+    accumulated
+        .embedded_ldos_source
+        .append(Axis(0), next.embedded_ldos_source.view())
+        .context("failed to append POT SCF embedded LDOS rows")?;
+    accumulated
+        .scattering_density
+        .append(Axis(0), next.scattering_density.view())
+        .context("failed to append POT SCF scattering-density rows")?;
+    accumulated
+        .embedded_density_source
+        .append(Axis(0), next.embedded_density_source.view())
+        .context("failed to append POT SCF embedded-density rows")?;
+    accumulated
+        .density_scale
+        .append(Axis(0), next.density_scale.view())
+        .context("failed to append POT SCF density-scale rows")?;
+    Ok(())
 }
 
 fn append_scf_pot_fovrg_source_grid(
-    accumulated: Option<PotScfFovrgSourceGridHandoff>,
+    accumulated: &mut PotScfFovrgSourceGridHandoff,
     next: PotScfFovrgSourceGridHandoff,
-) -> Result<PotScfFovrgSourceGridHandoff> {
-    let Some(accumulated) = accumulated else {
-        return Ok(next);
-    };
-
+) -> Result<()> {
     ensure!(
         accumulated.source_radii == next.source_radii
             && accumulated.radial_active_counts == next.radial_active_counts
@@ -2806,102 +2895,58 @@ fn append_scf_pot_fovrg_source_grid(
         "POT SCF FOVRG source-grid rows use incompatible radial metadata"
     );
 
-    Ok(PotScfFovrgSourceGridHandoff {
-        source_radii: accumulated.source_radii,
-        energies_hartree: concatenate(
-            Axis(0),
-            &[
-                accumulated.energies_hartree.view(),
-                next.energies_hartree.view(),
-            ],
-        )
-        .context("failed to append POT SCF FOVRG source energies")?,
-        reference_energies_hartree: concatenate(
-            Axis(0),
-            &[
-                accumulated.reference_energies_hartree.view(),
-                next.reference_energies_hartree.view(),
-            ],
-        )
-        .context("failed to append POT SCF FOVRG reference energies")?,
-        wave_numbers: concatenate(
-            Axis(0),
-            &[accumulated.wave_numbers.view(), next.wave_numbers.view()],
-        )
-        .context("failed to append POT SCF FOVRG wave numbers")?,
-        regular_large: concatenate(
-            Axis(0),
-            &[accumulated.regular_large.view(), next.regular_large.view()],
-        )
-        .context("failed to append POT SCF FOVRG regular-large rows")?,
-        regular_small: concatenate(
-            Axis(0),
-            &[accumulated.regular_small.view(), next.regular_small.view()],
-        )
-        .context("failed to append POT SCF FOVRG regular-small rows")?,
-        irregular_large: concatenate(
-            Axis(0),
-            &[
-                accumulated.irregular_large.view(),
-                next.irregular_large.view(),
-            ],
-        )
-        .context("failed to append POT SCF FOVRG irregular-large rows")?,
-        irregular_small: concatenate(
-            Axis(0),
-            &[
-                accumulated.irregular_small.view(),
-                next.irregular_small.view(),
-            ],
-        )
-        .context("failed to append POT SCF FOVRG irregular-small rows")?,
-        phase_shifts: concatenate(
-            Axis(0),
-            &[accumulated.phase_shifts.view(), next.phase_shifts.view()],
-        )
-        .context("failed to append POT SCF FOVRG phase-shift rows")?,
-        phase_amplitudes: concatenate(
-            Axis(0),
-            &[
-                accumulated.phase_amplitudes.view(),
-                next.phase_amplitudes.view(),
-            ],
-        )
-        .context("failed to append POT SCF FOVRG phase-amplitude rows")?,
-        radial_active_counts: accumulated.radial_active_counts,
-        rholie_active_counts: accumulated.rholie_active_counts,
-        muffin_tin_indices_1based: accumulated.muffin_tin_indices_1based,
-        norman_indices_1based: accumulated.norman_indices_1based,
-        radial_handoffs: accumulated.radial_handoffs,
-    })
+    accumulated
+        .energies_hartree
+        .append(Axis(0), next.energies_hartree.view())
+        .context("failed to append POT SCF FOVRG source energies")?;
+    accumulated
+        .reference_energies_hartree
+        .append(Axis(0), next.reference_energies_hartree.view())
+        .context("failed to append POT SCF FOVRG reference energies")?;
+    accumulated
+        .wave_numbers
+        .append(Axis(0), next.wave_numbers.view())
+        .context("failed to append POT SCF FOVRG wave numbers")?;
+    accumulated
+        .regular_large
+        .append(Axis(0), next.regular_large.view())
+        .context("failed to append POT SCF FOVRG regular-large rows")?;
+    accumulated
+        .regular_small
+        .append(Axis(0), next.regular_small.view())
+        .context("failed to append POT SCF FOVRG regular-small rows")?;
+    accumulated
+        .irregular_large
+        .append(Axis(0), next.irregular_large.view())
+        .context("failed to append POT SCF FOVRG irregular-large rows")?;
+    accumulated
+        .irregular_small
+        .append(Axis(0), next.irregular_small.view())
+        .context("failed to append POT SCF FOVRG irregular-small rows")?;
+    accumulated
+        .phase_shifts
+        .append(Axis(0), next.phase_shifts.view())
+        .context("failed to append POT SCF FOVRG phase-shift rows")?;
+    accumulated
+        .phase_amplitudes
+        .append(Axis(0), next.phase_amplitudes.view())
+        .context("failed to append POT SCF FOVRG phase-amplitude rows")?;
+    Ok(())
 }
 
 fn append_scf_pot_fms_source_grid(
-    accumulated: Option<PotScfFmsSourceGridHandoff>,
+    accumulated: &mut PotScfFmsSourceGridHandoff,
     next: PotScfFmsSourceGridHandoff,
-) -> Result<PotScfFmsSourceGridHandoff> {
-    let Some(accumulated) = accumulated else {
-        return Ok(next);
-    };
-
-    Ok(PotScfFmsSourceGridHandoff {
-        energies_hartree: concatenate(
-            Axis(0),
-            &[
-                accumulated.energies_hartree.view(),
-                next.energies_hartree.view(),
-            ],
-        )
-        .context("failed to append POT SCF FMS source energies")?,
-        scattering_trace: concatenate(
-            Axis(0),
-            &[
-                accumulated.scattering_trace.view(),
-                next.scattering_trace.view(),
-            ],
-        )
-        .context("failed to append POT SCF FMS scattering-trace rows")?,
-    })
+) -> Result<()> {
+    accumulated
+        .energies_hartree
+        .append(Axis(0), next.energies_hartree.view())
+        .context("failed to append POT SCF FMS source energies")?;
+    accumulated
+        .scattering_trace
+        .append(Axis(0), next.scattering_trace.view())
+        .context("failed to append POT SCF FMS scattering-trace rows")?;
+    Ok(())
 }
 
 fn scf_pot_uses_thermal_occupations(input: &PotInput) -> Result<bool> {
@@ -3798,6 +3843,7 @@ fn scf_pot_adaptive_source_advance(
         state,
         iteration,
         first_scmt_call,
+        None,
     )
     .context("failed to advance adaptive POT SCF state from source prefix")?;
     if state_advance.outer.status != PotScfOuterIterationStatus::NeedsMoreSourcePoints {
@@ -3822,23 +3868,22 @@ fn scf_pot_adaptive_source_advance(
                 fms_cache,
             )
             .context("failed to build adaptive POT SCF source row")?;
-        accumulated_fovrg_grid =
-            append_scf_pot_fovrg_source_grid(Some(accumulated_fovrg_grid), fovrg_grid)?;
-        accumulated_fms_grid =
-            append_scf_pot_fms_source_grid(Some(accumulated_fms_grid), fms_grid)?;
-        accumulated_rows = append_scf_pot_contour_source_rows(Some(accumulated_rows), contour_row)?;
+        append_scf_pot_fovrg_source_grid(&mut accumulated_fovrg_grid, fovrg_grid)?;
+        append_scf_pot_fms_source_grid(&mut accumulated_fms_grid, fms_grid)?;
         state_advance = scf_pot_state_advance_from_rows(
             input,
             static_arrays,
             pot,
             energy_grid,
-            &accumulated_rows,
+            &contour_row,
             last_indices,
             state,
             iteration,
             first_scmt_call,
+            Some(state_advance),
         )
         .context("failed to advance adaptive POT SCF state from source rows")?;
+        append_scf_pot_contour_source_rows(&mut accumulated_rows, contour_row)?;
         next_energy = state_advance.iteration.contour.current_energy;
         let status = state_advance.outer.status;
         if status != PotScfOuterIterationStatus::NeedsMoreSourcePoints {
@@ -3870,6 +3915,7 @@ fn scf_pot_state_advance_from_rows(
     state: &PotScfState,
     iteration: usize,
     first_scmt_call: bool,
+    previous: Option<PotScfStateAdvance>,
 ) -> Result<PotScfStateAdvance> {
     let unique_count = apot_unique_potential_count(input)?;
     ensure!(
@@ -3908,7 +3954,7 @@ fn scf_pot_state_advance_from_rows(
     let coulomb_mode = scf_pot_coulomb_mode(input);
     let electron_count_target = scf_pot_electron_count_target(pot)?;
 
-    advance_pot_scf_state(PotScfStateAdvanceInput {
+    let advance_input = PotScfStateAdvanceInput {
         contour: PotScfContourRunInput {
             first_scmt_call,
             electron_count_target,
@@ -3945,7 +3991,11 @@ fn scf_pot_state_advance_from_rows(
         charge_tolerance: input.tolerances.tolq,
         charge_sum_tolerance: POT_SCMT_CHARGE_SUM_TOLERANCE,
         partial_charge_tolerance: input.tolerances.tolqp,
-    })
+    };
+    match previous {
+        Some(advance) => advance.extend_contour(advance_input),
+        None => advance_pot_scf_state(advance_input),
+    }
     .context("failed to advance POT SCF state from source rows")
 }
 
@@ -5021,7 +5071,7 @@ fn prepare_fpf0_cache(
         generated_fpf0_dat(apot, input, &caches.config_inp)?;
         return Ok(());
     }
-    if caches.fpf0_dat.is_file() {
+    if caches.fpf0_dat.is_artifact() {
         read_fpf0_dat(&caches.fpf0_dat)
             .with_context(|| format!("failed to read {}", caches.fpf0_dat.display()))?;
     }
@@ -5029,7 +5079,7 @@ fn prepare_fpf0_cache(
 }
 
 fn prepare_module_log_cache(caches: &AtomicCachePaths) -> Result<()> {
-    if caches.log1_dat.is_file() {
+    if caches.log1_dat.is_artifact() {
         read_module_log_dat(&caches.log1_dat)
             .with_context(|| format!("failed to read {}", caches.log1_dat.display()))?;
     }
@@ -5043,12 +5093,13 @@ fn prepare_module_log_cache(caches: &AtomicCachePaths) -> Result<()> {
 /// validate or regenerate the neighboring `config.dat`, `fpf0.dat`, and
 /// deterministic `log1.dat` handoffs from typed metadata.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
-    run_in_dir_with_prepared_no_scf(work_dir, None)
+    run_in_dir_with_prepared(work_dir, None, None)
 }
 
-pub(crate) fn run_in_dir_with_prepared_no_scf(
+pub(crate) fn run_in_dir_with_prepared(
     work_dir: &Path,
     prepared_no_scf: Option<&PreparedNoScfPotOutputs>,
+    prepared_atomic: Option<&PreparedAtomicSource>,
 ) -> Result<usize> {
     let input = read_input(work_dir)?;
     if !atomic_enabled(&input) {
@@ -5059,48 +5110,35 @@ pub(crate) fn run_in_dir_with_prepared_no_scf(
     let config_source_handoff =
         config_handoff_needs_generation(&caches.config_dat, &input, &caches.config_inp)?;
     let mut written = write_or_generate_config(&caches.config_dat, &caches.config_inp, &input)?;
-    let mut apot_source_handoff = false;
-    let mut generated_states = None;
-
-    let apot = if !caches.apot_bin.is_file() {
-        if atomic_apot_source_files_present(&caches) {
-            apot_source_handoff = true;
-            if let Some(prepared) = prepared_no_scf {
-                prepared.apot.clone()
-            } else {
-                let (apot, states) =
-                    generated_atomic_apot_and_states_from_sources(&caches, &input)?;
-                generated_states = Some(states);
-                apot
-            }
-        } else {
-            bail!("ATOM source apot.bin generation requires geom.dat handoff");
-        }
-    } else {
+    let cached = if caches.apot_bin.is_artifact() {
         match read_apot_bin(&caches.apot_bin)
             .with_context(|| format!("failed to read {}", caches.apot_bin.display()))
         {
-            Ok(apot) => apot,
-            Err(error) => {
-                if atomic_apot_source_files_present(&caches) {
-                    apot_source_handoff = true;
-                    if let Some(prepared) = prepared_no_scf {
-                        prepared.apot.clone()
-                    } else {
-                        let (apot, states) =
-                            generated_atomic_apot_and_states_from_sources(&caches, &input)?;
-                        generated_states = Some(states);
-                        apot
-                    }
-                } else if config_handoff_source_is_compatible(&caches, &input)? {
-                    bail!("ATOM source apot.bin generation requires geom.dat handoff");
-                } else {
-                    return Err(error);
-                }
+            Ok(apot) => Some(apot),
+            Err(_) if atomic_apot_source_files_present(&caches) => None,
+            Err(_) if config_handoff_source_is_compatible(&caches, &input)? => {
+                bail!("ATOM source apot.bin generation requires geom.dat handoff")
             }
+            Err(error) => return Err(error),
         }
+    } else {
+        None
     };
-    let mut apot = apot;
+    let apot_source_handoff = cached.is_none();
+    let mut generated_states = None;
+    let mut apot = if let Some(apot) = cached {
+        apot
+    } else if !atomic_apot_source_files_present(&caches) {
+        bail!("ATOM source apot.bin generation requires geom.dat handoff")
+    } else if let Some(prepared) = prepared_no_scf {
+        prepared.apot.clone()
+    } else if let Some(prepared) = prepared_atomic {
+        prepared.apot.clone()
+    } else {
+        let (apot, states) = generated_atomic_apot_and_states_from_sources(&caches, &input)?;
+        generated_states = Some(states);
+        apot
+    };
     refresh_apot_core_hole_coulomb_payload(&mut apot, input.run.nohole)
         .with_context(|| format!("failed to refresh {}", caches.apot_bin.display()))?;
     write_apot_bin(&caches.apot_bin, &apot)
@@ -5116,10 +5154,16 @@ pub(crate) fn run_in_dir_with_prepared_no_scf(
     };
     written += write_or_recover_module_log(&caches.log1_dat, &input, log_source_handoff)?;
     if input.control.ipr1 >= 3 {
-        if generated_states.is_none() && atomic_apot_source_files_present(&caches) {
+        if generated_states.is_none()
+            && prepared_atomic.is_none()
+            && atomic_apot_source_files_present(&caches)
+        {
             generated_states = Some(generated_atomic_scf_states(&input, &caches.config_inp)?);
         }
-        if let Some(states) = generated_states.as_deref() {
+        if let Some(states) = generated_states
+            .as_deref()
+            .or_else(|| prepared_atomic.map(|source| source.states.as_slice()))
+        {
             written += write_atomic_diagnostic_outputs(work_dir, &input, states)?;
         }
     }
@@ -5247,20 +5291,20 @@ fn atomic_enabled(input: &PotInput) -> bool {
 
 fn read_input(work_dir: &Path) -> Result<PotInput> {
     let input_path = work_dir.join("pot.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     PotInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
 }
 
 fn read_geom_dat(path: &Path) -> Result<GeomDat> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     GeomDat::parse_str(path, &text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 fn write_optional_config(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -5274,7 +5318,7 @@ fn config_handoff_needs_generation(
     input: &PotInput,
     config_inp: &Path,
 ) -> Result<bool> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         generated_config_dat(input, config_inp)?;
         return Ok(true);
     }
@@ -5354,7 +5398,7 @@ fn write_or_generate_config(path: &Path, config_inp: &Path, input: &PotInput) ->
 }
 
 fn write_optional_fpf0(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data = read_fpf0_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -5374,7 +5418,7 @@ fn write_or_generate_fpf0(
             .with_context(|| format!("failed to write {}", path.display()))?;
         return Ok(1);
     }
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_fpf0(path);
     }
     Ok(0)
@@ -5393,7 +5437,7 @@ fn can_recover_atomic_module_log(caches: &AtomicCachePaths, source_handoff_writt
 }
 
 fn cached_pot_stage_can_share_module_log(caches: &AtomicCachePaths) -> bool {
-    if !caches.pot_bin.is_file() || !caches.apot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() || !caches.apot_bin.is_artifact() {
         return false;
     }
     let Ok(pot) = read_pot_bin(&caches.pot_bin) else {
@@ -5454,7 +5498,7 @@ fn fpf0_needs_generation(
     if !fpf0_source_is_available(apot, input)? {
         return Ok(false);
     }
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(true);
     }
 
@@ -5714,6 +5758,39 @@ fn generated_no_scf_pot_bin_with_core_valence_peaks_from_states(
     states: &[AtomicScfState],
     core_valence_peak_energies: Option<ArrayView2<'_, f64>>,
 ) -> Result<PotBinData> {
+    let (mut pot, selection) = prepare_pot_before_core_valence_selection(
+        input,
+        config_inp,
+        geom,
+        states,
+        core_valence_peak_energies,
+    )?;
+    apply_pot_core_valence_selection(&mut pot, &selection)?;
+    Ok(pot)
+}
+
+fn apply_pot_core_valence_selection(
+    pot: &mut PotBinData,
+    selection: &PotCoreValenceSelection,
+) -> Result<()> {
+    pot.scalars.core_valence_energy = selection.core_valence_energy;
+    no_scf_pot_apply_core_valence_selection(
+        selection,
+        &mut pot.orbital_occupancy,
+        &mut pot.valence_occupancy,
+        &mut pot.valence_density,
+        pot.large_components.view(),
+        pot.small_components.view(),
+    )
+}
+
+fn prepare_pot_before_core_valence_selection(
+    input: &PotInput,
+    config_inp: &Path,
+    geom: &GeomDat,
+    states: &[AtomicScfState],
+    core_valence_peak_energies: Option<ArrayView2<'_, f64>>,
+) -> Result<(PotBinData, PotCoreValenceSelection)> {
     let unique_count = apot_unique_potential_count(input)?;
     ensure!(
         unique_count >= 1,
@@ -5820,18 +5897,10 @@ fn generated_no_scf_pot_bin_with_core_valence_peaks_from_states(
 
     let occupied_orbital_indices =
         no_scf_pot_occupied_orbital_indices(input, config_inp, unique_count)?;
-    let mut valence_occupancy = no_scf_pot_valence_occupancy(input, config_inp, unique_count)?;
-    let mut valence_density = overlap_arrays.overlapped_valence_density.clone();
-    no_scf_pot_apply_core_valence_selection(
-        &core_valence,
-        &mut orbital_occupancy,
-        &mut valence_occupancy,
-        &mut valence_density,
-        large_components.view(),
-        small_components.view(),
-    )?;
+    let valence_occupancy = no_scf_pot_valence_occupancy(input, config_inp, unique_count)?;
+    let valence_density = overlap_arrays.overlapped_valence_density;
 
-    Ok(PotBinData {
+    let pot = PotBinData {
         titles: input.titles.clone(),
         pad_width: POT_BIN_DEFAULT_PAD_WIDTH,
         nohole: input.run.nohole,
@@ -5889,7 +5958,8 @@ fn generated_no_scf_pot_bin_with_core_valence_peaks_from_states(
         norman_charges,
         valence_occupancy,
         raw_text: None,
-    })
+    };
+    Ok((pot, core_valence))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6844,7 +6914,7 @@ fn generated_atomic_scf_states(input: &PotInput, config_inp: &Path) -> Result<Ve
     );
 
     configurations
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(state_index, configuration)| {
             let atomic_number = atomic_number_for_apot_state(input, state_index)?;
@@ -6863,6 +6933,9 @@ fn generated_atomic_scf_states(input: &PotInput, config_inp: &Path) -> Result<Ve
             })
             .with_context(|| format!("failed to generate ATOM SCF state column {state_index}"))
         })
+        // Preserve state order and report the first failed column in FEFF order.
+        .collect::<Vec<_>>()
+        .into_iter()
         .collect()
 }
 
@@ -9323,7 +9396,7 @@ fn apply_config_record(
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -9334,7 +9407,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn write_or_generate_module_log(path: &Path, input: &PotInput) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_module_log(path, input)
@@ -9345,7 +9418,7 @@ fn write_or_recover_module_log(
     input: &PotInput,
     source_handoff_written: bool,
 ) -> Result<usize> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_module_log(path, input);
     }
     write_or_generate_module_log(path, input)
@@ -9356,7 +9429,7 @@ fn recover_existing_module_log_if_malformed(
     input: &PotInput,
     source_handoff_written: bool,
 ) -> Result<usize> {
-    if !source_handoff_written || !path.is_file() || read_module_log_dat(path).is_ok() {
+    if !source_handoff_written || !path.is_artifact() || read_module_log_dat(path).is_ok() {
         return Ok(0);
     }
     write_generated_module_log(path, input)

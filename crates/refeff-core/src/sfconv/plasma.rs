@@ -14,6 +14,23 @@ pub fn sfconv_select_pole(
     weight: ArrayView1<'_, Real>,
     broadening: ArrayView1<'_, Real>,
 ) -> Result<SfconvPole, SfconvError> {
+    let mut poles = validated_poles(energy, weight, broadening)?;
+    pole_index_1based
+        .checked_sub(1)
+        .and_then(|index| poles.nth(index))
+        .ok_or(SfconvError::IndexOutOfRange {
+            field: "pole",
+            index: pole_index_1based,
+            len: energy.len(),
+        })
+}
+
+// Validate the complete FEFF arrays once before traversing the active poles.
+pub(super) fn validated_poles<'a>(
+    energy: ArrayView1<'a, Real>,
+    weight: ArrayView1<'a, Real>,
+    broadening: ArrayView1<'a, Real>,
+) -> Result<impl Iterator<Item = SfconvPole> + 'a, SfconvError> {
     validate_count_at_least("poles", energy.len(), 1)?;
     validate_matching_lengths("energy", energy.len(), "weight", weight.len())?;
     validate_matching_lengths("energy", energy.len(), "broadening", broadening.len())?;
@@ -21,19 +38,11 @@ pub fn sfconv_select_pole(
     validate_finite_array("weight", weight)?;
     validate_finite_array("broadening", broadening)?;
 
-    if pole_index_1based == 0 || pole_index_1based > energy.len() {
-        return Err(SfconvError::IndexOutOfRange {
-            field: "pole",
-            index: pole_index_1based,
-            len: energy.len(),
-        });
-    }
-    let index = pole_index_1based - 1;
-    Ok(SfconvPole {
+    Ok((0..energy.len()).map(move |index| SfconvPole {
         energy: energy[index],
         weight: weight[index],
         broadening: broadening[index],
-    })
+    }))
 }
 
 /// Port of `SFCONV/ppset`: electron-gas parameters for a Wigner-Seitz radius.

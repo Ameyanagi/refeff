@@ -174,7 +174,7 @@ pub fn write_dym_feff_outputs(
     conversion: &DymFeffConversion,
 ) -> Result<()> {
     let feff_path = feff_path.as_ref();
-    std::fs::write(feff_path, dym_feff_inp_string(conversion)?)
+    crate::fs::write(feff_path, dym_feff_inp_string(conversion)?)
         .map_err(|source| IoError::io(feff_path, source))?;
     write_dym(dym_path, &conversion.adjusted_dym)
 }

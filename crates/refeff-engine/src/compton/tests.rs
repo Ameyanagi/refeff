@@ -1,4 +1,4 @@
-use super::{has_supported_outputs, run_in_dir};
+use super::{ComptonRun, run_in_dir};
 use anyhow::{Context, Result};
 use ndarray::{Array1, Array2, Array3, Array4, ShapeBuilder};
 use num_complex::{Complex32, Complex64};
@@ -175,7 +175,7 @@ fn compton_module_does_not_claim_malformed_jzzp_cache_without_source() -> Result
     write_minimal_compton_input(temp.path(), " T F F")?;
     std::fs::write(temp.path().join("jzzp.dat"), b"not a jzzp.dat cache\n")?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     Ok(())
 }
 
@@ -189,7 +189,7 @@ fn compton_module_does_not_claim_malformed_input_during_discovery() -> Result<()
     )?;
     write_jzzp_dat(temp.path().join("jzzp.dat"), &expected)?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     let error = run_in_dir(temp.path())
         .err()
         .context("malformed COMPTON input should fail through explicit run")?;
@@ -212,7 +212,7 @@ fn compton_module_does_not_claim_cached_jzzp_with_malformed_rhorrp_source_handof
     write_rhorrp_callback_handoffs(temp.path())?;
     std::fs::write(temp.path().join("phase.bin"), b"not a phase.bin source\n")?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     let error = run_in_dir(temp.path())
         .err()
         .context("malformed RHORRP callback source should block cached COMPTON completion")?;
@@ -233,7 +233,7 @@ fn compton_module_does_not_claim_orphan_outputs_when_input_is_missing() -> Resul
     write_jzzp_dat(temp.path().join("jzzp.dat"), &expected_jzzp)?;
     write_rhozzp_dat(temp.path().join("rhozzp.dat"), &expected_rhozzp)?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     assert_eq!(read_jzzp_dat(temp.path().join("jzzp.dat"))?, expected_jzzp);
     assert_eq!(
         read_rhozzp_dat(temp.path().join("rhozzp.dat"))?,
@@ -252,7 +252,7 @@ fn compton_module_does_not_claim_incompatible_jzzp_cache_without_source() -> Res
     write_minimal_compton_input(temp.path(), " T F F")?;
     write_jzzp_dat(temp.path().join("jzzp.dat"), &cache)?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     Ok(())
 }
 
@@ -262,7 +262,7 @@ fn compton_module_does_not_claim_malformed_rhozzp_cache_without_source() -> Resu
     write_minimal_compton_input(temp.path(), " F T F")?;
     std::fs::write(temp.path().join("rhozzp.dat"), b"not a rhozzp.dat cache\n")?;
 
-    assert!(!has_supported_outputs(temp.path())?);
+    assert!(ComptonRun::supported(temp.path()).is_none());
     Ok(())
 }
 

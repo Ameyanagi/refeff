@@ -1,5 +1,5 @@
 use super::*;
-use crate::rhorrp::{RhorrpPointPairDensityInput, rhorrp_point_pair_density};
+use crate::rhorrp::{CentralDensity, RhorrpPointPairDensityInput};
 use ndarray::{ArrayViewMut1, Axis};
 use rayon::prelude::*;
 
@@ -15,7 +15,11 @@ where
     validate_grid_for_jzzp(grid)?;
     let mut jzzp = Array2::zeros((grid.nz(), grid.nzp()).f());
     for (izp, column) in jzzp.axis_iter_mut(Axis(1)).enumerate() {
-        integrate_jzzp_column(grid, grid.zp[izp], column, &mut density)?;
+        // Keep the user callback in FEFF order, including its side effects.
+        integrate_jzzp_column(grid, grid.zp[izp], column, 1, |points, rp, values| {
+            values[0] = density(points[0], rp)?;
+            Ok(())
+        })?;
     }
 
     validate_matrix_finite("jzzp", jzzp.view())?;
@@ -26,51 +30,60 @@ fn integrate_jzzp_column<F>(
     grid: &ComptonGrid,
     zp: Real,
     mut column: ArrayViewMut1<'_, Real>,
-    density: &mut F,
+    group: usize,
+    mut density: F,
 ) -> Result<(), ComptonError>
 where
-    F: FnMut(Vector3, Vector3) -> Result<Real, ComptonError>,
+    F: FnMut(&[Vector3], Vector3, &mut [Real]) -> Result<(), ComptonError>,
 {
     let rotation = grid.rotation_matrix.view();
-    for iz in 0..grid.nz() {
-        let z = grid.z[iz];
-        let mut previous_s_integral = 0.0;
-
+    let rotate = |r| {
+        if grid.rotate {
+            rotate_vector_checked_shape(rotation, r)
+        } else {
+            r
+        }
+    };
+    let mut points = vec![[0.; 3]; group];
+    let mut previous_s = vec![0.; group];
+    let mut phi_integral = vec![0.; group];
+    let mut rho = vec![0.; group];
+    let mut previous_rho = vec![0.; group];
+    // A group is either one z for a general callback or the full z axis
+    // for RHORRP. Each integral still visits s and phi in FEFF order.
+    for start in (0..grid.nz()).step_by(group) {
         for is in 0..grid.ns() {
             let s = grid.s[is];
-            let mut phi_integral = 0.0;
-            let mut previous_rho = 0.0;
-
+            phi_integral.fill(0.);
             for iphi in 0..grid.nphi() {
                 let phi = grid.phi[iphi];
                 let (sin_phi, cos_phi) = phi.sin_cos();
                 let x = s * cos_phi;
                 let y = s * sin_phi;
-                let mut r = [x, y, z];
-                let mut rp = [x, y, zp];
-                if grid.rotate {
-                    r = rotate_vector_checked_shape(rotation, r);
-                    rp = rotate_vector_checked_shape(rotation, rp);
+                for (i, r) in points.iter_mut().enumerate() {
+                    *r = rotate([x, y, grid.z[start + i]]);
                 }
-
-                let mut rho = density(r, rp)?;
-                if !rho.is_finite() {
-                    return Err(ComptonError::NonFiniteDensity { value: rho });
+                density(&points, rotate([x, y, zp]), &mut rho)?;
+                for i in 0..group {
+                    if !rho[i].is_finite() {
+                        return Err(ComptonError::NonFiniteDensity { value: rho[i] });
+                    }
+                    rho[i] *= s;
+                    if iphi > 0 {
+                        let dphi = phi - grid.phi[iphi - 1];
+                        phi_integral[i] +=
+                            (previous_rho[i] + rho[i]) * 0.5 * dphi / std::f64::consts::TAU;
+                    }
                 }
-                rho *= s;
-
-                if iphi > 0 {
-                    let dphi = grid.phi[iphi] - grid.phi[iphi - 1];
-                    phi_integral += (previous_rho + rho) * 0.5 * dphi / std::f64::consts::TAU;
-                }
-                previous_rho = rho;
+                std::mem::swap(&mut previous_rho, &mut rho);
             }
-
             if is > 0 {
                 let ds = grid.s[is] - grid.s[is - 1];
-                column[iz] += (phi_integral + previous_s_integral) * 0.5 * ds;
+                for i in 0..group {
+                    column[start + i] += (phi_integral[i] + previous_s[i]) * 0.5 * ds;
+                }
             }
-            previous_s_integral = phi_integral;
+            std::mem::swap(&mut previous_s, &mut phi_integral);
         }
     }
     Ok(())
@@ -88,15 +101,24 @@ pub fn compton_jzzp_from_rhorrp(
 ) -> Result<RealMat, ComptonError> {
     validate_grid_for_jzzp(grid)?;
     let mut jzzp = Array2::zeros((grid.nz(), grid.nzp()).f());
+    let density = prepare_density(density_input)?;
     // Columns are independent. Preserve the serial quadrature order within
     // each column while sharing immutable RHORRP tables across Rayon workers.
     jzzp.axis_iter_mut(Axis(1))
         .into_par_iter()
         .enumerate()
         .try_for_each(|(izp, column)| {
-            integrate_jzzp_column(grid, grid.zp[izp], column, &mut |first, second| {
-                rhorrp_density_sample(density_input, first, second)
-            })
+            integrate_jzzp_column(
+                grid,
+                grid.zp[izp],
+                column,
+                grid.nz(),
+                |points, rp, values| {
+                    density
+                        .sample_line(points, rp, values)
+                        .map_err(|source| ComptonError::RhorrpDensity { source })
+                },
+            )
         })?;
     validate_matrix_finite("jzzp", jzzp.view())?;
     Ok(jzzp)
@@ -157,19 +179,22 @@ pub fn compton_rhozzp_slice_from_rhorrp(
     input: ComptonRhoZzpInput,
     density_input: ComptonRhorrpDensityInput<'_>,
 ) -> Result<ComptonRhoZzpSlice, ComptonError> {
-    compton_rhozzp_slice(grid, input, |first_point, second_point| {
-        rhorrp_density_sample(density_input, first_point, second_point)
+    let density = prepare_density(density_input)?;
+    compton_rhozzp_slice(grid, input, |r, rp| {
+        let mut value = [0.];
+        density
+            .sample_line(&[r], rp, &mut value)
+            .map_err(|source| ComptonError::RhorrpDensity { source })?;
+        Ok(value[0])
     })
 }
 
-fn rhorrp_density_sample(
+fn prepare_density(
     input: ComptonRhorrpDensityInput<'_>,
-    first_point: Vector3,
-    second_point: Vector3,
-) -> Result<Real, ComptonError> {
-    rhorrp_point_pair_density(RhorrpPointPairDensityInput {
-        first_point,
-        second_point,
+) -> Result<CentralDensity<'_>, ComptonError> {
+    CentralDensity::new(RhorrpPointPairDensityInput {
+        first_point: [0.; 3],
+        second_point: [0.; 3],
         atom_positions: input.atom_positions,
         atom_potentials: input.atom_potentials,
         fms_atom_count: input.fms_atom_count,

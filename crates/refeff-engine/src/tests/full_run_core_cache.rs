@@ -1832,53 +1832,16 @@ fn full_run_regenerates_stale_external_scf_pot_from_compatible_sources() -> Resu
 #[test]
 fn full_run_scheduler_does_not_report_cached_external_pot_when_sort_source_handoff_is_malformed()
 -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let seed_input = temp.path().join("seed.inp");
-    let seed_output = temp.path().join("seed");
-    let input = temp.path().join("feff.inp");
-    let output = temp.path().join("out");
-    std::fs::create_dir_all(&seed_output)?;
-    std::fs::create_dir_all(&output)?;
-    write_iterative_scf_input(&seed_input)?;
-    let seed_error = run_feff_to_dir(&seed_input, &seed_output)
-        .err()
-        .context("seed run should stop after writing source-backed POT output")?;
-    let seed_message = seed_error.to_string();
-    assert!(seed_message.contains("pot=5 file(s)"), "{seed_message}");
-    let seed_pot = read_pot_bin(seed_output.join("pot.bin"))?;
-
-    write_external_iterative_scf_input(&input)?;
-    refeff_io::write_mtdp(
-        output.join("GeCl4.04.dft.mtdp"),
-        &sample_external_scf_mtdp_data(&seed_pot),
-    )?;
-    std::fs::write(output.join("sort.aip"), "0\n")?;
-
-    run_feff_to_dir(&input, &output)?;
-    let expected_pot = read_pot_bin(output.join("pot.bin"))?;
-    let expected_apot = read_apot_bin(output.join("apot.bin"))?;
-    std::fs::write(output.join("sort.aip"), "not a sort.aip handoff\n")?;
-
-    let reports = run_supported_cached_modules(&output)?;
-
-    assert!(
-        !reports
-            .iter()
-            .any(|report| matches!(report.name, "pot" | "pot-input" | "pot-scf-source")),
-        "malformed external POT sort source should block cached POT completion: {:?}",
-        reports
-            .iter()
-            .map(|report| (report.name, report.count, report.unit))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(read_pot_bin(output.join("pot.bin"))?, expected_pot);
-    assert_eq!(read_apot_bin(output.join("apot.bin"))?, expected_apot);
-    Ok(())
+    assert_invalid_external_source_stops_pot_refresh("sort.aip")
 }
 
 #[test]
 fn full_run_scheduler_does_not_report_cached_external_pot_when_mtdp_source_handoff_is_malformed()
 -> Result<()> {
+    assert_invalid_external_source_stops_pot_refresh("GeCl4.04.dft.mtdp")
+}
+
+fn assert_invalid_external_source_stops_pot_refresh(name: &str) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let seed_input = temp.path().join("seed.inp");
     let seed_output = temp.path().join("seed");
@@ -1904,20 +1867,32 @@ fn full_run_scheduler_does_not_report_cached_external_pot_when_mtdp_source_hando
     run_feff_to_dir(&input, &output)?;
     let expected_pot = read_pot_bin(output.join("pot.bin"))?;
     let expected_apot = read_apot_bin(output.join("apot.bin"))?;
-    std::fs::write(output.join("GeCl4.04.dft.mtdp"), "not an MTDP handoff\n")?;
-
-    let reports = run_supported_cached_modules(&output)?;
-
+    std::fs::write(output.join(name), "not a valid external potential input\n")?;
+    // If discovery continues, XSPH and FF2X can replace these files using
+    // the previous potential before the required-stage check reports failure.
+    for file in ["phase.bin", "xmu.dat"] {
+        std::fs::write(output.join(file), "previous result")?;
+    }
+    let mut reports = Vec::new();
+    let error = crate::scheduler::run_supported_cached_modules_into(
+        &output,
+        &mut reports,
+        &mut crate::pot::PotRunContext::default(),
+    )
+    .unwrap_err();
+    let chain = format!("{error:#}");
     assert!(
-        !reports
-            .iter()
-            .any(|report| matches!(report.name, "pot" | "pot-input" | "pot-scf-source")),
-        "malformed external POT MTDP source should block cached POT completion: {:?}",
-        reports
-            .iter()
-            .map(|report| (report.name, report.count, report.unit))
-            .collect::<Vec<_>>()
+        chain.contains("failed to refresh the cached SCF potential"),
+        "{chain}"
     );
+    assert!(chain.contains(name), "{chain}");
+    assert_eq!(
+        reports.iter().map(|report| report.name).collect::<Vec<_>>(),
+        ["atomic"]
+    );
+    for file in ["phase.bin", "xmu.dat"] {
+        assert_eq!(std::fs::read(output.join(file))?, b"previous result");
+    }
     assert_eq!(read_pot_bin(output.join("pot.bin"))?, expected_pot);
     assert_eq!(read_apot_bin(output.join("apot.bin"))?, expected_apot);
     Ok(())

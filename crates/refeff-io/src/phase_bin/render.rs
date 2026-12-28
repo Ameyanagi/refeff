@@ -8,7 +8,7 @@ use crate::format::repeated_ints;
 use crate::pad::{encode_complex, encode_reals};
 
 use super::common::{check_fixed_int, i64_from_usize, validate_label};
-use super::parse::{decode_raw_complex_pad, decode_raw_real_pad, parse_phase_bin};
+use super::parse::{decode_raw_complex_pad, decode_raw_real_pad};
 use super::types::{PhaseBinData, PhaseBinPotential};
 use super::validate::validate_phase_bin;
 
@@ -94,14 +94,12 @@ pub fn phase_bin_string(data: &PhaseBinData) -> Result<String> {
 /// Write FEFF `phase.bin` text to a file.
 pub fn write_phase_bin(path: impl AsRef<Path>, data: &PhaseBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, phase_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, phase_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `phase.bin` text from a file.
 pub fn read_phase_bin(path: impl AsRef<Path>) -> Result<PhaseBinData> {
-    let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
-    parse_phase_bin(&text)
+    crate::handoffs::read_phase_bin(path).map(std::sync::Arc::unwrap_or_clone)
 }
 
 fn write_potential_header(out: &mut String, potential: &PhaseBinPotential) -> Result<()> {

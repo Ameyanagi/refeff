@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -8,12 +9,12 @@ use refeff_core::{
     FEFF_FULLSPECTRUM_FINE_STRUCTURE_HIGH_K, FEFF_FULLSPECTRUM_FINE_STRUCTURE_LOW_K,
     FEFF_FULLSPECTRUM_GRID_CAPACITY, FEFF_FULLSPECTRUM_XK_STEP, FEFF_HARTREE_EV,
     FullSpectrumBackgroundInput, FullSpectrumDefaultGridEdge, FullSpectrumEdgeAssemblyInput,
-    FullSpectrumEdgeGridInput, FullSpectrumFineStructureInput, FullSpectrumKramersKronigInput,
+    FullSpectrumEdgeGridInput, FullSpectrumFineStructureInput,
     FullSpectrumScatteringDielectricInput, edge_index, full_spectrum_assemble_edge,
     full_spectrum_background_from_fprime, full_spectrum_default_energy_grid,
     full_spectrum_edge_energy_grid, full_spectrum_elam_edge_energies,
-    full_spectrum_fine_structure_from_segments, full_spectrum_kramers_kronig,
-    full_spectrum_scattering_to_dielectric, standard_edge_label,
+    full_spectrum_fine_structure_from_segments, full_spectrum_scattering_to_dielectric,
+    standard_edge_label,
 };
 use refeff_io::{
     DrudeDatData, EpsDatData, FullSpectrumAutomaticFineStructure,
@@ -42,7 +43,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 /// Whether FEFF FULLSPECTRUM has cached dielectric data ready for optical tables.
 pub(crate) fn has_cached_optical_inputs(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("fullspectrum.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -61,7 +62,7 @@ pub(crate) fn has_cached_optical_inputs(work_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let eps_path = work_dir.join("eps.dat");
-    if !eps_path.is_file() {
+    if !eps_path.is_artifact() {
         return Ok(false);
     }
     let Ok(eps) = read_eps_dat(&eps_path) else {
@@ -110,8 +111,22 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     )?;
     write_opcons(work_dir, "opcons.dat", &direct)?;
 
-    let kk_bound = kramers_kronig_epsilon_minus_one(&eps.omega, &eps.epsilon)
-        .context("failed to compute FULLSPECTRUM Kramers-Kronig table")?;
+    let imaginary = eps.epsilon.mapv(|v| v.im);
+    let background_imaginary = eps.background_epsilon.mapv(|v| v.im);
+    let [real, background_real] = refeff_core::fullspectrum::full_spectrum_kramers_kronig_grid(
+        eps.omega.view(),
+        [imaginary.view(), background_imaginary.view()],
+    )
+    .context("failed to compute FULLSPECTRUM Kramers-Kronig tables")?;
+    let combine = |re: Array1<f64>, im: Array1<f64>| {
+        Array1::from_iter(
+            re.into_iter()
+                .zip(im)
+                .map(|(re, im)| Complex64::new(re, im)),
+        )
+    };
+    let kk_bound = combine(real, imaginary);
+    let background_kk_bound = combine(background_real, background_imaginary);
     let kk = add_optional_drude_epsilon(&kk_bound, drude.as_ref().map(|data| &data.epsilon));
     let kk_table = opcons_from_eps(
         vec!["# refeff FULLSPECTRUM Kramers-Kronig optical constants from eps.dat".to_string()],
@@ -121,8 +136,6 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     write_opcons(work_dir, "opconsKK.dat", &kk_table)?;
     write_optional_sumrules(work_dir, &kk_table, sumrules_number_density)?;
 
-    let background_kk_bound = kramers_kronig_epsilon_minus_one(&eps.omega, &eps.background_epsilon)
-        .context("failed to compute FULLSPECTRUM background Kramers-Kronig table")?;
     let background_kk = add_optional_drude_epsilon(
         &background_kk_bound,
         drude.as_ref().map(|data| &data.epsilon),
@@ -160,7 +173,7 @@ struct PreparedFullSpectrum {
 }
 
 fn read_or_generate_eps(work_dir: &Path) -> Result<PreparedFullSpectrum> {
-    if work_dir.join("edges").is_dir() {
+    if work_dir.join("edges").is_workspace_dir() {
         return generate_eps_from_sources(work_dir);
     }
 
@@ -188,7 +201,7 @@ fn has_complete_source_layout(work_dir: &Path) -> bool {
             || component
                 .edges
                 .first()
-                .is_some_and(|edge| edge.path.join("fms_im").join("pot.bin").is_file());
+                .is_some_and(|edge| edge.path.join("fms_im").join("pot.bin").is_artifact());
         if !has_density || component.edges.is_empty() {
             return false;
         }
@@ -211,7 +224,7 @@ fn has_complete_source_layout(work_dir: &Path) -> bool {
                 .join(&component.name)
                 .join("valence")
                 .join("xmu.val")
-                .is_file()
+                .is_artifact()
         {
             return false;
         }
@@ -269,7 +282,7 @@ fn read_source_layout(
 
 fn read_options(work_dir: &Path) -> Result<FullSpectrumOptions> {
     let input_path = work_dir.join("fullspectrum.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     FullSpectrumOptions::parse_str(&input_path, &input_text).with_context(|| {
         format!(
@@ -281,7 +294,7 @@ fn read_options(work_dir: &Path) -> Result<FullSpectrumOptions> {
 
 fn read_optical_outputs_enabled(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("fullspectrum.inp");
-    let mut input_text = std::fs::read_to_string(&input_path)
+    let mut input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     // Cached eps.dat restarts can carry only the small mFullSpectrum handoff,
     // while the standalone options parser quite properly requires a component
@@ -301,19 +314,18 @@ fn discover_automatic_edges(
     component_path: &Path,
     fine_structure: &FullSpectrumAutomaticFineStructure,
 ) -> Result<Vec<FullSpectrumSourceEdge>> {
-    if !component_path.is_dir() {
+    if !component_path.is_workspace_dir() {
         return Ok(Vec::new());
     }
-    let entries = std::fs::read_dir(component_path)
+    let entries = refeff_io::fs::read_dir(component_path)
         .with_context(|| format!("failed to read {}", component_path.display()))?;
     let mut edges = Vec::new();
     for entry in entries {
         let entry =
             entry.with_context(|| format!("failed to inspect {}", component_path.display()))?;
         if !entry
-            .file_type()
-            .with_context(|| format!("failed to inspect {}", entry.path().display()))?
             .is_dir()
+            .with_context(|| format!("failed to inspect {}", entry.path().display()))?
         {
             continue;
         }
@@ -559,7 +571,7 @@ fn bail_if_incomplete_source_layout(
                 .path
                 .join("fms_im")
                 .join("pot.bin")
-                .is_file()
+                .is_artifact()
         {
             bail!(
                 "FULLSPECTRUM component {} needs an explicit number density or {}",
@@ -573,13 +585,13 @@ fn bail_if_incomplete_source_layout(
         }
         for edge in &component.edges {
             let fprime = edge.path.join("fprime1").join("xmu.dat");
-            if !fprime.is_file() {
+            if !fprime.is_artifact() {
                 bail!("missing FULLSPECTRUM FPRIME source {}", fprime.display());
             }
             if edge.fine_structure {
                 for branch in ["fms_re", "path_re", "fms_im", "path_im"] {
                     let path = edge.path.join(branch).join("xmu.dat");
-                    if !path.is_file() {
+                    if !path.is_artifact() {
                         bail!(
                             "missing FULLSPECTRUM fine-structure source {}",
                             path.display()
@@ -594,7 +606,7 @@ fn bail_if_incomplete_source_layout(
                 .join(&component.name)
                 .join("valence")
                 .join("xmu.val");
-            if !path.is_file() {
+            if !path.is_artifact() {
                 bail!("missing FULLSPECTRUM valence source {}", path.display());
             }
         }
@@ -672,7 +684,7 @@ fn read_background_segments(edge_path: &Path) -> Result<Vec<FullSpectrumBackgrou
     let mut segments = Vec::new();
     for index in 1.. {
         let path = edge_path.join(format!("fprime{index}")).join("xmu.dat");
-        if !path.is_file() {
+        if !path.is_artifact() {
             break;
         }
         let xmu =
@@ -771,7 +783,7 @@ fn write_optional_sumrules(
 
 fn read_optional_sumrules_number_density(work_dir: &Path) -> Result<Option<f64>> {
     let path = work_dir.join("pot.bin");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
     let pot = read_pot_bin(&path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -810,7 +822,7 @@ fn validate_cached_optical_inputs(work_dir: &Path, eps: &EpsDatData) -> Result<(
 
 fn read_optional_drude_input(work_dir: &Path, omega: &Array1<f64>) -> Result<Option<DrudeDatData>> {
     let path = work_dir.join("drude.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
     let drude =
@@ -834,7 +846,7 @@ fn validate_optional_sidecar_inputs(work_dir: &Path) -> Result<()> {
 }
 
 fn write_optional_osc_str_cache(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -843,7 +855,7 @@ fn write_optional_osc_str_cache(path: &Path) -> Result<()> {
 }
 
 fn validate_optional_osc_str_input(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     read_osc_str_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -851,7 +863,7 @@ fn validate_optional_osc_str_input(path: &Path) -> Result<()> {
 }
 
 fn write_optional_hamaker_cache(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -860,7 +872,7 @@ fn write_optional_hamaker_cache(path: &Path) -> Result<()> {
 }
 
 fn validate_optional_hamaker_input(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     read_hamaker_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -868,7 +880,7 @@ fn validate_optional_hamaker_input(path: &Path) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -877,7 +889,7 @@ fn write_optional_module_log(path: &Path) -> Result<()> {
 }
 
 fn validate_optional_module_log_input(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     read_module_log_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -923,7 +935,7 @@ fn add_optional_drude_epsilon(
 
 fn read_input(work_dir: &Path) -> Result<FullSpectrumInput> {
     let input_path = work_dir.join("fullspectrum.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     FullSpectrumInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -940,20 +952,6 @@ fn opcons_from_eps(
         epsilon_minus_one.view(),
     )
     .context("failed to compute FULLSPECTRUM optical constants")
-}
-
-fn kramers_kronig_epsilon_minus_one(
-    omega: &Array1<f64>,
-    epsilon_minus_one: &Array1<Complex64>,
-) -> Result<Array1<Complex64>> {
-    let epsilon2 = epsilon_minus_one.mapv(|value| value.im);
-    let epsilon1 = full_spectrum_kramers_kronig(FullSpectrumKramersKronigInput {
-        omega: omega.view(),
-        epsilon2: epsilon2.view(),
-    })?;
-    Ok(Array1::from_iter(epsilon1.iter().zip(epsilon2.iter()).map(
-        |(&real, &imaginary)| Complex64::new(real, imaginary),
-    )))
 }
 
 fn write_opcons(work_dir: &Path, file_name: &str, data: &OpconsDatData) -> Result<()> {

@@ -5,6 +5,7 @@
 //! inline comment markers outside protected delimiters.
 
 use std::collections::HashSet;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -117,13 +118,13 @@ impl Reader {
             });
         }
 
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical = crate::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if !self.seen.insert(canonical.clone()) {
             return Err(IoError::RecursiveInclude { path: canonical });
         }
 
         self.stack.push(canonical.clone());
-        let text = fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+        let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
         let mut parsed = Vec::new();
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 

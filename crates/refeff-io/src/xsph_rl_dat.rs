@@ -109,14 +109,14 @@ pub fn xsph_rl_dat_string(data: &XsphRlDatData) -> Result<String> {
 /// Read FEFF XSPH `rl.dat` from a file.
 pub fn read_xsph_rl_dat(path: impl AsRef<Path>) -> Result<XsphRlDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_xsph_rl_dat(&text)
 }
 
 /// Write FEFF-compatible XSPH `rl.dat` text to a file.
 pub fn write_xsph_rl_dat(path: impl AsRef<Path>, data: &XsphRlDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, xsph_rl_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, xsph_rl_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Build the FEFF RIXS radial-function handoff from parsed XSPH `rl.dat`.

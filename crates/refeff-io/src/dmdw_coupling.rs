@@ -126,14 +126,14 @@ pub fn dmdw_coupling_table_string(data: &DmdwCouplingTable) -> Result<String> {
 /// Read a FEFF DMDW run-type 2 PDS or `a2f` table from disk.
 pub fn read_dmdw_coupling_table(path: impl AsRef<Path>) -> Result<DmdwCouplingTable> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_coupling_table(&text)
 }
 
 /// Write a FEFF DMDW run-type 2 PDS or `a2f` table to disk.
 pub fn write_dmdw_coupling_table(path: impl AsRef<Path>, data: &DmdwCouplingTable) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_coupling_table_string(data)?)
+    crate::fs::write(path, dmdw_coupling_table_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -209,14 +209,14 @@ pub fn dmdw_a2_dat_string(data: &DmdwA2DatData) -> Result<String> {
 /// Read FEFF DMDW `dmdw_A2.dat` text from disk.
 pub fn read_dmdw_a2_dat(path: impl AsRef<Path>) -> Result<DmdwA2DatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_a2_dat(&text)
 }
 
 /// Write FEFF DMDW `dmdw_A2.dat` text to disk.
 pub fn write_dmdw_a2_dat(path: impl AsRef<Path>, data: &DmdwA2DatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_a2_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dmdw_a2_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn validate_dmdw_coupling_table(data: &DmdwCouplingTable) -> Result<()> {
@@ -307,9 +307,7 @@ fn parse_a2_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    let value = token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    let value = crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(path, line, format!("invalid {field} value {token:?}")))?;
     if value.is_finite() {
         Ok(value)

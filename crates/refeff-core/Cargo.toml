@@ -1,6 +1,6 @@
 [package]
 name = "refeff-core"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Numerical kernels of refeff, a pure-Rust port of the FEFF10 X-ray spectroscopy code"
@@ -14,16 +14,28 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "num-complex/bytemuck"]
+
 [dependencies]
 smallvec = "1.15"
 ndarray.workspace = true
 num-complex.workspace = true
 rayon.workspace = true
-refeff-linalg = { path = "../refeff-linalg", version = "0.3.0" }
+refeff-linalg = { path = "../refeff-linalg", version = "0.4.0" }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "27.0.1", optional = true, default-features = false, features = ["std", "wgsl", "metal", "vulkan"] }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
+pxfm = "0.2.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { workspace = true, features = ["rayon"] }
 
 [[bench]]
 name = "core_tables"

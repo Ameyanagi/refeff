@@ -3,6 +3,91 @@ use ndarray::{Array2, ArrayView1, ArrayView2, ShapeBuilder, array};
 use num_complex::{Complex32, Complex64};
 
 #[test]
+fn blocked_lu_composes_panel_pivots_and_handles_a_short_tail() -> Result<(), LinalgError> {
+    // This row permutation forces swaps across several panel boundaries.
+    let n = 257;
+    let a = Array2::from_shape_fn((n, n).f(), |(i, j)| {
+        let phase = (i * n + j) as f32;
+        let diagonal = if i == (j * 93) % n { 2.0 } else { 0.0 };
+        Complex32::new(diagonal + phase.cos() / n as f32, phase.sin() / n as f32)
+    });
+    let expected = Array2::from_shape_fn((n, 3).f(), |(i, j)| {
+        Complex32::new((i + j) as f32 / n as f32, (i as f32 - j as f32).sin())
+    });
+    let mut b = complex32_matmul(a.view(), expected.view());
+    complex32_solve_blocked(a.clone().view_mut(), b.view_mut())?;
+    assert!(
+        b.iter()
+            .zip(&expected)
+            .all(|(x, y)| (*x - *y).norm() < 5e-6)
+    );
+    // Both another column-major batch and a noncontiguous view must use
+    // the retained factors, including the composed panel permutation.
+    let mut system = a.clone();
+    let lu = Complex32InPlaceLu::factor_blocked(system.view_mut())?;
+    let input = complex32_matmul(a.view(), expected.view());
+    let mut another = input.clone();
+    lu.solve_in_place(another.view_mut())?;
+    assert_eq!(another, b);
+    let mut padded = Array2::zeros((n, 6));
+    let mut view = padded.slice_axis_mut(ndarray::Axis(1), ndarray::Slice::new(0, None, 2));
+    view.assign(&input);
+    lu.solve_in_place(view.view_mut())?;
+    assert_eq!(view, b);
+    assert!(matches!(
+        lu.solve_in_place(Array2::zeros((n - 1, 1)).view_mut()),
+        Err(LinalgError::LengthMismatch { .. })
+    ));
+    assert!(matches!(
+        Complex32InPlaceLu::factor_blocked(system.view_mut().reversed_axes()),
+        Err(LinalgError::NonContiguousLuFactors)
+    ));
+    let mut singular = a;
+    singular.column_mut(n - 1).fill(Complex32::default());
+    assert_eq!(
+        complex32_solve_blocked(singular.view_mut(), b.view_mut()),
+        Err(LinalgError::SingularMatrix { pivot: n - 1 })
+    );
+    Ok(())
+}
+
+#[test]
+fn disposable_lu_preserves_pivots_and_handles_both_layouts() -> Result<(), LinalgError> {
+    let n = 75;
+    let mut a = Array2::from_shape_fn((n, n).f(), |(i, j)| {
+        let phase = (i * n + j) as f32;
+        Complex32::new(phase.cos(), phase.sin()) / (n as f32)
+    });
+    for i in 0..n {
+        a[(i, i)].re += 2.;
+    }
+    for j in 0..n {
+        a.swap((0, j), (n - 1, j));
+    }
+    let expected = Array2::from_shape_fn((n, 7).f(), |(i, j)| {
+        Complex32::new(i as f32 / n as f32, j as f32 / 7.)
+    });
+    let mut b = complex32_matmul(a.view(), expected.view());
+    let mut rows = b.as_standard_layout().into_owned();
+    complex32_solve_disposable(a.clone().view_mut(), rows.view_mut())?;
+    complex32_solve_disposable(a.view_mut(), b.view_mut())?;
+    for x in [rows, b] {
+        assert!(
+            x.iter()
+                .zip(&expected)
+                .all(|(u, v)| (*u - *v).norm() < 5e-6)
+        );
+    }
+    let mut singular = Array2::zeros((3, 3).f());
+    let mut rhs = Array2::zeros((3, 1).f());
+    assert!(matches!(
+        complex32_solve_disposable(singular.view_mut(), rhs.view_mut()),
+        Err(LinalgError::SingularMatrix { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn multiplies_real_matrices_through_faer() {
     let lhs = array![[1.0, 2.0], [3.0, 4.0]];
     let rhs = array![[5.0], [6.0]];
@@ -274,6 +359,28 @@ fn complex32_faer_lu_solve_matches_feff_compatible_lu() -> Result<(), LinalgErro
     let faer_solution = complex32_faer_lu_solve(&faer_lu, right_hand_side.view())?;
 
     assert_complex32_matrix_close(faer_solution.view(), compat_solution.view());
+    Ok(())
+}
+
+#[test]
+fn packed_lu_matches_split_faer_factors_for_multiple_rhs() -> Result<(), LinalgError> {
+    use faer::linalg::solvers::Solve;
+
+    // A permuted dominant diagonal forces row pivots across block boundaries.
+    let n = 129;
+    let matrix = Array2::from_shape_fn((n, n).f(), |(i, j)| {
+        let diagonal = if (i + 37) % n == j { 64.0 } else { 0.0 };
+        Complex32::new(diagonal + (i * j % 7) as f32 / 11.0, (i + j) as f32 / 512.0)
+    });
+    let rhs = Array2::from_shape_fn((n, 9).f(), |(i, j)| Complex32::new(i as f32, j as f32));
+    let split = complex32_to_faer(matrix.view()).partial_piv_lu();
+    let expected = split.solve(complex32_to_faer(rhs.view()).as_ref());
+    let packed = complex32_faer_lu_factor(matrix.view())?;
+    let actual = complex32_faer_lu_solve(&packed, rhs.view())?;
+    for (index, value) in actual.indexed_iter() {
+        assert_eq!(value.re.to_bits(), expected[index].re.to_bits());
+        assert_eq!(value.im.to_bits(), expected[index].im.to_bits());
+    }
     Ok(())
 }
 
@@ -857,5 +964,36 @@ fn assert_complex_vec_close(actual: ArrayView1<'_, Complex64>, expected: &[Compl
     assert_eq!(actual.len(), expected.len());
     for (&actual, &expected) in actual.iter().zip(expected.iter()) {
         assert_complex_close(actual, expected);
+    }
+}
+
+#[test]
+fn complex32_product_handles_strided_inputs_and_returns_column_major() {
+    let lhs = Array2::from_shape_fn((7, 3), |(i, j)| Complex32::new(i as f32, -(j as f32)));
+    let rhs = lhs.slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, 2));
+    let out = complex32_matmul(lhs.view(), rhs.t());
+    assert_eq!(out.strides(), &[1, 7]);
+    assert_eq!(out, lhs.dot(&rhs.t()));
+}
+
+#[test]
+fn complex32_residual_product_matches_double_precision_reference() {
+    use ndarray::{Array2, ShapeBuilder};
+    use num_complex::{Complex32, Complex64};
+    let a = Array2::from_shape_fn((133, 91).f(), |(i, j)| {
+        Complex32::new((i as f32 - 41.) * 0.01, (j as f32 - 26.) * 0.03)
+    });
+    let b = Array2::from_shape_fn((91, 9).f(), |(i, j)| {
+        Complex32::new((j as f32 - 7.) * 0.04, (i as f32 - 58.) * 0.01)
+    });
+    let multiply = super::complex32_matmul_rhs(b.view());
+    let wide = |c: Complex32| Complex64::new(c.re.into(), c.im.into());
+    for rows in [133, 64, 5] {
+        let panel = Array2::from_shape_fn((rows, 91).f(), |ij| a[ij]);
+        let result = multiply(panel.view());
+        for ((i, j), &z) in result.indexed_iter() {
+            let expected: Complex64 = (0..91).map(|k| wide(a[(i, k)]) * wide(b[(k, j)])).sum();
+            assert!((wide(z) - expected).norm() <= 2e-6 * (1. + expected.norm()));
+        }
     }
 }

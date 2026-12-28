@@ -97,19 +97,16 @@ pub fn parse_bphl_dat(text: &str) -> Result<BroadenedHedinLundqvistTable> {
 /// Read and parse a FEFF `bphl.dat` file.
 pub fn read_bphl_dat(path: impl AsRef<Path>) -> Result<BroadenedHedinLundqvistTable> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_bphl_dat(&text)
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::BphlDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::BphlDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 #[cfg(test)]

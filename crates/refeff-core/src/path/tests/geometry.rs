@@ -23,6 +23,18 @@ fn path_heap_helpers_match_feff_reference() -> Result<(), PathError> {
 }
 
 #[test]
+fn path_heap_preserves_feff_ties() -> Result<(), PathError> {
+    let mut keys = [3.0, 1.0, 1.0, 3.0];
+    let mut indices = [30, 10, 11, 31];
+    path_heap_bubble_down(&mut keys, &mut indices)?;
+    // Equal children favor the left one. Equal parent and child do not swap.
+    assert_eq!(indices, [10, 30, 11, 31]);
+    path_heap_bubble_up(&mut keys, &mut indices)?;
+    assert_eq!(indices, [10, 30, 11, 31]);
+    Ok(())
+}
+
+#[test]
 fn path_heap_helpers_reject_invalid_inputs() {
     assert!(matches!(
         path_heap_bubble_up(&mut [1.0, 2.0], &mut [1]),
@@ -34,6 +46,11 @@ fn path_heap_helpers_reject_invalid_inputs() {
     assert!(matches!(
         path_heap_bubble_down(&mut [1.0, Real::NAN], &mut [1, 2]),
         Err(PathError::NonFiniteHeapKey { index: 1, .. })
+    ));
+    // A public caller can supply invalid keys outside the sift path.
+    assert!(matches!(
+        path_heap_bubble_up(&mut [1.0, 2.0, Real::INFINITY, 3.0], &mut [1, 2, 3, 4]),
+        Err(PathError::NonFiniteHeapKey { index: 2, .. })
     ));
 }
 

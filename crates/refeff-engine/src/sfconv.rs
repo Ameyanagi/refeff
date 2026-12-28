@@ -1,4 +1,4 @@
-use std::io::Write as _;
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -45,7 +45,7 @@ pub(crate) fn run_self_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF SELF run can be satisfied from an existing `exc.dat` cache.
 pub(crate) fn has_cached_self_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("sfconv.inp").is_file() {
+    if !work_dir.join("sfconv.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -56,7 +56,7 @@ pub(crate) fn has_cached_self_output(work_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let path = work_dir.join("exc.dat");
-    if path.is_file() && read_exc_dat(&path).is_ok() {
+    if path.is_artifact() && read_exc_dat(&path).is_ok() {
         return Ok(validate_declared_self_source_handoff(work_dir).is_ok());
     }
     has_supported_self_source_handoff_for_input(work_dir, &input)
@@ -65,7 +65,7 @@ pub(crate) fn has_cached_self_output(work_dir: &Path) -> Result<bool> {
 /// Whether FEFF SFCONV can generate S0^2-convoluted targets from supported
 /// source handoffs.
 pub(crate) fn has_supported_sfconv_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("sfconv.inp").is_file() {
+    if !work_dir.join("sfconv.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -85,7 +85,7 @@ pub(crate) fn has_supported_sfconv_source_handoff(work_dir: &Path) -> Result<boo
 
 /// Whether FEFF SELF can generate `exc.dat` from `xsph.inp` plus `loss.dat`.
 pub(crate) fn has_supported_self_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("sfconv.inp").is_file() {
+    if !work_dir.join("sfconv.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -99,8 +99,8 @@ fn has_supported_self_source_handoff_for_input(
     input: &SfconvInput,
 ) -> Result<bool> {
     if !self_enabled(input)
-        || !work_dir.join("xsph.inp").is_file()
-        || !work_dir.join("loss.dat").is_file()
+        || !work_dir.join("xsph.inp").is_artifact()
+        || !work_dir.join("loss.dat").is_artifact()
     {
         return Ok(false);
     }
@@ -128,7 +128,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     } else {
         ""
     };
-    std::fs::write(&log_path, log_text)
+    refeff_io::fs::write(&log_path, log_text)
         .with_context(|| format!("failed to write {}", log_path.display()))?;
 
     if input.control.msfconv == 1 {
@@ -197,7 +197,7 @@ pub(crate) fn run_self_in_dir(work_dir: &Path) -> Result<usize> {
 
     let path = work_dir.join("exc.dat");
     let data = if let Some(generated) = recover_self_exc_dat_from_source_if_available(work_dir)? {
-        if path.is_file() {
+        if path.is_artifact() {
             match read_exc_dat(&path) {
                 Ok(cached) if self_exc_dat_matches_generated(&cached, &generated)? => cached,
                 Ok(_) | Err(_) => generated,
@@ -205,7 +205,7 @@ pub(crate) fn run_self_in_dir(work_dir: &Path) -> Result<usize> {
         } else {
             generated
         }
-    } else if path.is_file() {
+    } else if path.is_artifact() {
         read_exc_dat(&path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
         generate_self_exc_dat(work_dir)?
@@ -220,7 +220,7 @@ fn self_enabled(input: &SfconvInput) -> bool {
 
 fn read_input(work_dir: &Path) -> Result<SfconvInput> {
     let input_path = work_dir.join("sfconv.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     SfconvInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -231,11 +231,11 @@ fn write_self_cache(path: &Path, data: &ExcDatData) -> Result<()> {
 }
 
 fn recover_self_exc_dat_from_source_if_available(work_dir: &Path) -> Result<Option<ExcDatData>> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(None);
     }
     validate_declared_self_source_handoff(work_dir)?;
-    if !work_dir.join("loss.dat").is_file() {
+    if !work_dir.join("loss.dat").is_artifact() {
         return Ok(None);
     }
     if !has_supported_self_source_handoff_for_input(work_dir, &read_input(work_dir)?)? {
@@ -245,13 +245,13 @@ fn recover_self_exc_dat_from_source_if_available(work_dir: &Path) -> Result<Opti
 }
 
 fn validate_declared_self_source_handoff(work_dir: &Path) -> Result<()> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(());
     }
 
     read_xsph_input(work_dir)?;
     let loss_path = work_dir.join("loss.dat");
-    if loss_path.is_file() {
+    if loss_path.is_artifact() {
         read_loss_dat(&loss_path)
             .with_context(|| format!("failed to read {}", loss_path.display()))?;
     }
@@ -294,18 +294,14 @@ fn generate_self_exc_dat(work_dir: &Path) -> Result<ExcDatData> {
 
 fn read_xsph_input(work_dir: &Path) -> Result<XsphInput> {
     let path = work_dir.join("xsph.inp");
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     XsphInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
 }
 
 fn finish_so2conv_log(log_path: &Path) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(log_path)
-        .with_context(|| format!("failed to open {}", log_path.display()))?
-        .write_all(SO2CONV_LOG_DONE.as_bytes())
+    refeff_io::fs::append(log_path, SO2CONV_LOG_DONE.as_bytes())
         .with_context(|| format!("failed to write {}", log_path.display()))
 }
 
@@ -331,7 +327,7 @@ fn so2conv_targets_for_dir(
 
 fn read_optional_eels_input(work_dir: &Path) -> Result<Option<EelsInput>> {
     let path = work_dir.join("eels.inp");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match refeff_io::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -363,7 +359,7 @@ fn so2conv_existing_target_data_for_dir(
     let mut target_data = Vec::new();
     for target in targets {
         let path = work_dir.join(&target.file_name);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match refeff_io::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -397,7 +393,7 @@ fn so2conv_specfunct_cache_preflight_for_dir(
     }
 
     let path = work_dir.join("specfunct.dat");
-    let bytes = match std::fs::read(&path) {
+    let bytes = match refeff_io::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {

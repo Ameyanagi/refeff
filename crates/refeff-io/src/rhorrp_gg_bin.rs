@@ -160,7 +160,7 @@ pub fn rhorrp_gg_slice_bin_bytes(data: &RhorrpGgSliceBinData) -> Result<Vec<u8>>
 /// Read FEFF `gg_slice.bin` from a file.
 pub fn read_rhorrp_gg_slice_bin(path: impl AsRef<Path>) -> Result<RhorrpGgSliceBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_rhorrp_gg_slice_bin(&bytes)
 }
 
@@ -170,7 +170,7 @@ pub fn write_rhorrp_gg_slice_bin(
     data: &RhorrpGgSliceBinData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhorrp_gg_slice_bin_bytes(data)?)
+    crate::fs::write(path, rhorrp_gg_slice_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -253,14 +253,14 @@ pub fn rhorrp_gg_diag_bin_bytes(data: &RhorrpGgDiagBinData) -> Result<Vec<u8>> {
 /// Read FEFF `gg_diag.bin` from a file.
 pub fn read_rhorrp_gg_diag_bin(path: impl AsRef<Path>) -> Result<RhorrpGgDiagBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_rhorrp_gg_diag_bin(&bytes)
 }
 
 /// Write FEFF `gg_diag.bin` bytes to a file.
 pub fn write_rhorrp_gg_diag_bin(path: impl AsRef<Path>, data: &RhorrpGgDiagBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhorrp_gg_diag_bin_bytes(data)?)
+    crate::fs::write(path, rhorrp_gg_diag_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -310,15 +310,15 @@ pub fn rhorrp_gg_diag_matrix(
 /// [`refeff_core::RhorrpPointPairDensityInput::diagonal_scattering_matrices`].
 pub fn rhorrp_gg_diag_matrices(data: &RhorrpGgDiagBinData) -> Result<Array4<Complex64>> {
     validate_rhorrp_gg_diag_shape(data)?;
-    let mut matrices = Array4::from_elem(
-        (
-            data.energy_count(),
-            data.atom_count(),
-            data.row_count(),
-            data.column_count(),
-        ),
-        Complex64::new(0.0, 0.0),
-    );
+    // A density sample reads one atom at a time, iterating all energies
+    // for each state pair. Keep that entire block contiguous in memory.
+    let mut matrices = Array4::zeros((
+        data.atom_count(),
+        data.row_count(),
+        data.column_count(),
+        data.energy_count(),
+    ))
+    .permuted_axes([3, 0, 1, 2]);
 
     for energy in 0..data.energy_count() {
         for atom in 0..data.atom_count() {
@@ -426,15 +426,14 @@ pub fn rhorrp_gg_slice_central_matrices(
     }
 
     let atom_count = data.column_count() / block_dimension;
-    let mut matrices = Array4::from_elem(
-        (
-            data.energy_count(),
-            atom_count,
-            block_dimension,
-            block_dimension,
-        ),
-        Complex64::new(0.0, 0.0),
-    );
+    // Match the energy-contiguous diagonal blocks.
+    let mut matrices = Array4::zeros((
+        atom_count,
+        block_dimension,
+        block_dimension,
+        data.energy_count(),
+    ))
+    .permuted_axes([3, 0, 1, 2]);
     for energy in 0..data.energy_count() {
         for atom in 0..atom_count {
             let column_start = checked_product(atom, block_dimension)?;
@@ -900,6 +899,9 @@ mod tests {
 
         let second = rhorrp_gg_diag_matrix(&parsed, 2)?;
         assert_eq!(matrices.index_axis(Axis(1), 1), second.view());
+        let block = matrices.index_axis(Axis(1), 1);
+        assert_eq!(block.strides()[0], 1);
+        assert!(block.as_slice_memory_order().is_some());
         Ok(())
     }
 
@@ -966,6 +968,9 @@ mod tests {
             wide_matrices[(1, 1, 1, 1)],
             complex32_to_complex64(wide.values[(1, 1, 3)])
         );
+        let block = wide_matrices.index_axis(Axis(1), 1);
+        assert_eq!(block.strides()[0], 1);
+        assert!(block.as_slice_memory_order().is_some());
         Ok(())
     }
 

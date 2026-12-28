@@ -101,7 +101,7 @@ pub fn parse_fmsl_bin(
 /// Write FEFF `fmsl.bin` text to a file.
 pub fn write_fmsl_bin(path: impl AsRef<Path>, data: &FmslBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, fmsl_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, fmsl_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `fmsl.bin` text from a file.
@@ -112,7 +112,7 @@ pub fn read_fmsl_bin(
     max_decomposition_channel: usize,
 ) -> Result<FmslBinData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_fmsl_bin(&text, pad_width, energy_count, max_decomposition_channel)
 }
 

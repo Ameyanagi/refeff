@@ -144,5 +144,5 @@ fn coordinate_needs_extended_field(value: f64) -> bool {
 /// Write FEFF `.dym` text to a file.
 pub fn write_dym(path: impl AsRef<Path>, data: &DymData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dym_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dym_string(data)?).map_err(|source| IoError::io(path, source))
 }

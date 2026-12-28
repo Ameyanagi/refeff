@@ -520,9 +520,7 @@ fn is_placeholder(token: &str) -> bool {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 

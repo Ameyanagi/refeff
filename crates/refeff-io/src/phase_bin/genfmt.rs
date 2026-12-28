@@ -5,7 +5,7 @@
 //! `phase.bin` payload into the tensor layout expected by `refeff-core` GENFMT
 //! driver setup functions.
 
-use ndarray::{Array1, Array2, Array3, Array4, Axis, Slice};
+use ndarray::{Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, Axis, Slice};
 use num_complex::Complex64;
 use refeff_core::{
     Complex, GenfmtDriverSetup, GenfmtDriverSetupInput, GenfmtJasDriverSetup,
@@ -195,6 +195,78 @@ pub fn genfmt_jas_driver_setup_from_handoffs(
     .map_err(genfmt_setup_error)
 }
 
+/// Reusable path and transition setup for a fixed ordinary GENFMT calculation.
+///
+/// Construct once per set of electronic and polarization inputs. The plan owns
+/// the transition tensor and only the phase metadata needed for geometry.
+/// Each path can change independently without another scan of `phase.bin`.
+/// The same plan can be shared across workers.
+#[derive(Debug)]
+pub struct GenfmtOrdinaryPathPlan {
+    calculation: i32,
+    lmaxp1: usize,
+    transitions: OrdinaryTransitions,
+    b_matrix: TransitionBMatrix,
+}
+
+impl GenfmtOrdinaryPathPlan {
+    pub fn new(genfmt: &GenfmtInput, global: &GlobalInput, phase: &PhaseBinData) -> Result<Self> {
+        let lmaxp1 = genfmt_lmaxp1_from_phase(phase)?;
+        let transitions = OrdinaryTransitions::new(global, phase)?;
+        let b_matrix = ordinary_b_matrix(global, phase, lmaxp1 - 1)?;
+        Ok(Self {
+            calculation: genfmt.control.iorder,
+            lmaxp1,
+            transitions,
+            b_matrix,
+        })
+    }
+
+    /// The energy-independent FEFF `bmat`, including the transition orbital momenta.
+    pub fn transition_b_matrix(&self) -> &TransitionBMatrix {
+        &self.b_matrix
+    }
+
+    /// Compute angles and rotations for a path in FEFF leg order, absorber last.
+    pub fn path_setup(&self, positions_bohr: ArrayView2<'_, f64>) -> Result<GenfmtPathSetup> {
+        ordinary_path_setup(
+            positions_bohr,
+            self.transitions.polarized,
+            self.calculation,
+            self.transitions.initial_l,
+            self.lmaxp1,
+        )
+    }
+
+    /// Rotate the prepared tensor using the geometry returned by [Self::path_setup].
+    pub fn transition_matrices(
+        &self,
+        setup: &GenfmtPathSetup,
+    ) -> Result<GenfmtOrdinaryTransitionMatrices> {
+        self.transitions.matrices(setup, &self.b_matrix)
+    }
+}
+
+fn ordinary_path_setup(
+    positions: ArrayView2<'_, f64>,
+    polarized: bool,
+    calculation: i32,
+    initial_l: usize,
+    lmaxp1: usize,
+) -> Result<GenfmtPathSetup> {
+    genfmt_ordinary_path_setup(GenfmtOrdinaryPathSetupInput {
+        positions,
+        polarized,
+        calculation,
+        initial_l,
+        lambda_capacity: GENFMT_LAMBDA_CAPACITY,
+        max_m: GENFMT_MAX_M,
+        max_n: GENFMT_MAX_N,
+        lmaxp1,
+    })
+    .map_err(genfmt_setup_error)
+}
+
 /// Build ordinary GENFMT path-local setup from parsed FEFF handoff files.
 pub fn genfmt_ordinary_path_setups_from_handoffs(
     genfmt: &GenfmtInput,
@@ -208,17 +280,13 @@ pub fn genfmt_ordinary_path_setups_from_handoffs(
     paths
         .iter()
         .map(|path| {
-            genfmt_ordinary_path_setup(GenfmtOrdinaryPathSetupInput {
-                positions: path.positions_bohr.view(),
+            ordinary_path_setup(
+                path.positions_bohr.view(),
                 polarized,
-                calculation: genfmt.control.iorder,
+                genfmt.control.iorder,
                 initial_l,
-                lambda_capacity: GENFMT_LAMBDA_CAPACITY,
-                max_m: GENFMT_MAX_M,
-                max_n: GENFMT_MAX_N,
                 lmaxp1,
-            })
-            .map_err(genfmt_setup_error)
+            )
         })
         .collect()
 }
@@ -424,11 +492,18 @@ pub fn genfmt_ordinary_transition_b_matrix_from_handoffs(
     global: &GlobalInput,
     phase: &PhaseBinData,
 ) -> Result<TransitionBMatrix> {
-    validate_phase_bin(phase)?;
+    ordinary_b_matrix(global, phase, genfmt_lmaxp1_from_phase(phase)? - 1)
+}
+
+fn ordinary_b_matrix(
+    global: &GlobalInput,
+    phase: &PhaseBinData,
+    lmax: usize,
+) -> Result<TransitionBMatrix> {
     let core_hole = core_hole_quantum_numbers(phase.ihole)
         .map_err(|source| invalid_phase_bin("ihole", source.to_string()))?;
     transition_b_matrix(TransitionBMatrixInput {
-        lmax: genfmt_lmax_from_phase(phase)?,
+        lmax,
         initial_kappa: core_hole.kappa,
         polarization: global.control.ipol,
         polarization_tensor: genfmt_polarization_tensor(global),
@@ -449,37 +524,64 @@ pub fn genfmt_ordinary_transition_matrices_from_handoff_setups(
     transition_b_matrix: &TransitionBMatrix,
 ) -> Result<Vec<GenfmtOrdinaryTransitionMatrices>> {
     validate_phase_bin(phase)?;
-    let initial_l = genfmt_initial_l_from_phase(phase)?;
-    let active_spin_channel_count = genfmt_spin_channel_count(GenfmtSpinChannelCountInput {
-        spin_selector: global.control.ispin,
-        available_spin_channels: phase.spin_count,
-    })
-    .map_err(genfmt_setup_error)?;
-    let transition_angular_momenta = Array1::from_vec(transition_b_matrix.orbital_momenta.to_vec());
-    let polarized = global.control.ipol > 0;
-
+    let transitions = OrdinaryTransitions::new(global, phase)?;
     path_setups
         .iter()
-        .map(|setup| {
-            let rotations = setup
-                .rotations
-                .transition_rotations(setup.angles.eta_values.view(), polarized)
-                .map_err(genfmt_setup_error)?;
-            genfmt_ordinary_transition_matrices(GenfmtOrdinaryTransitionMatricesInput {
-                spin_selector: global.control.ispin,
-                active_spin_channel_count,
-                available_spin_channels: phase.spin_count,
-                transition_angular_momenta: transition_angular_momenta.view(),
-                transition_b_matrix: transition_b_matrix.matrix.view(),
-                transition_magnetic_offset: transition_b_matrix.l_offset,
-                initial_l,
-                magnetic_limit: GENFMT_MAX_M,
-                rotation_magnetic_offset: setup.rotations.rotation_magnetic_offset,
-                rotations,
-            })
-            .map_err(genfmt_setup_error)
-        })
+        .map(|setup| transitions.matrices(setup, transition_b_matrix))
         .collect()
+}
+
+#[derive(Debug)]
+struct OrdinaryTransitions {
+    initial_l: usize,
+    polarized: bool,
+    spin_selector: i32,
+    active_spin_channel_count: usize,
+    available_spin_channels: usize,
+}
+
+impl OrdinaryTransitions {
+    fn new(global: &GlobalInput, phase: &PhaseBinData) -> Result<Self> {
+        let initial_l = genfmt_initial_l_from_phase(phase)?;
+        let spin_selector = global.control.ispin;
+        let available_spin_channels = phase.spin_count;
+        let active_spin_channel_count = genfmt_spin_channel_count(GenfmtSpinChannelCountInput {
+            spin_selector,
+            available_spin_channels,
+        })
+        .map_err(genfmt_setup_error)?;
+        Ok(Self {
+            initial_l,
+            polarized: global.control.ipol > 0,
+            spin_selector,
+            active_spin_channel_count,
+            available_spin_channels,
+        })
+    }
+
+    fn matrices(
+        &self,
+        setup: &GenfmtPathSetup,
+        b: &TransitionBMatrix,
+    ) -> Result<GenfmtOrdinaryTransitionMatrices> {
+        let rotations = setup
+            .rotations
+            .transition_rotations(setup.angles.eta_values.view(), self.polarized)
+            .map_err(genfmt_setup_error)?;
+        genfmt_ordinary_transition_matrices(GenfmtOrdinaryTransitionMatricesInput {
+            spin_selector: self.spin_selector,
+            active_spin_channel_count: self.active_spin_channel_count,
+            available_spin_channels: self.available_spin_channels,
+            transition_angular_momenta: ArrayView1::from(&b.orbital_momenta[..]),
+            transition_b_matrix: b.matrix.view(),
+            transition_magnetic_offset: b.l_offset,
+            initial_l: self.initial_l,
+            magnetic_limit: GENFMT_MAX_M,
+            rotation_magnetic_offset: setup.rotations.rotation_magnetic_offset,
+            rotations,
+        })
+        .map_err(genfmt_setup_error)
+    }
 }
 
 /// Extract ordinary GENFMT `rkk2(1:ne,1:8,1:nspx)` radial factors.
@@ -625,23 +727,8 @@ fn genfmt_initial_l_from_phase(phase: &PhaseBinData) -> Result<usize> {
 
 fn genfmt_lmaxp1_from_phase(phase: &PhaseBinData) -> Result<usize> {
     validate_phase_bin(phase)?;
-    let mut lmaxp1 = None;
-    for potential in &phase.potentials {
-        let potential_lmaxp1 = potential
-            .lmax
-            .checked_add(1)
-            .ok_or_else(|| invalid_phase_bin("lmax", "lmaxp1 overflowed"))?;
-        lmaxp1 = Some(lmaxp1.map_or(potential_lmaxp1, |maximum: usize| {
-            maximum.max(potential_lmaxp1)
-        }));
-    }
-    lmaxp1.ok_or_else(|| invalid_phase_bin("potentials", "phase.bin contains no potentials"))
-}
-
-fn genfmt_lmax_from_phase(phase: &PhaseBinData) -> Result<usize> {
-    genfmt_lmaxp1_from_phase(phase)?
-        .checked_sub(1)
-        .ok_or_else(|| invalid_phase_bin("lmax", "lmax underflowed"))
+    // validate_phase_bin requires a potential and checks 2*lmax + 1.
+    Ok(phase.potentials.iter().map(|p| p.lmax).max().unwrap_or(0) + 1)
 }
 
 fn nonnegative_usize(value: i32, field: &'static str) -> Result<usize> {

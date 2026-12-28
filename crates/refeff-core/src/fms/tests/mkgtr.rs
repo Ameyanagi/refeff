@@ -68,6 +68,38 @@ fn mkgtr_green_trace_uses_feff_spin_channel_indexing() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn mkgtr_green_trace_folds_mixed_shells_in_order_across_energies() -> Result<(), FmsError> {
+    let mut matrix = sample_mkgtr_transition_matrix([0, -1, 1, -1, -1, -1, -1, -1]);
+    matrix.l_offset = 2;
+    matrix.matrix = Array6::zeros((5, 2, 8, 5, 2, 8).f());
+    let a = Complex::new(0.75, -0.3);
+    let b = Complex::new(-0.9, 1.1);
+    // s(up) -> p(+1,down), then p(-1,down) -> s(up).
+    matrix.matrix[(3, 1, 2, 2, 0, 0)] = a;
+    matrix.matrix[(2, 0, 0, 1, 1, 2)] = b;
+    let green = Array3::from_shape_fn((5, 8, 8), |(e, i, j)| {
+        Complex32::new((e + i) as f32 * 0.17, (e + j) as f32 * -0.41)
+    });
+    let moments = Array3::from_shape_fn((5, 8, 2).f(), |(e, t, s)| {
+        Complex::new((e + t) as f64 * 0.11, (e + s) as f64 * 0.23)
+    });
+    let result = mkgtr_green_trace(MkgtrGreenTraceInput {
+        active_spin_channels: 2,
+        green_functions: green.view(),
+        transition_matrices: &[matrix],
+        transition_moments: moments.view(),
+    })?;
+    for e in 0..5 {
+        let s = moments[(e, 0, 0)];
+        let p = moments[(e, 2, 1)];
+        let expected = widen_complex32_for_test(green[(e, 0, 7)]) * a * s * p
+            + widen_complex32_for_test(green[(e, 3, 0)]) * b * p * s;
+        assert_eq!(result.traces[(0, e)], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn mkgtr_green_trace_rejects_invalid_inputs() {
     let matrix = sample_mkgtr_transition_matrix([0, -1, -1, -1, -1, -1, -1, -1]);
     let matrices = [matrix];

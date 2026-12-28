@@ -448,7 +448,7 @@ pub fn read_v_hubbard_bin(
     potential_count: usize,
 ) -> Result<HubbardVnlmBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_v_hubbard_bin(&bytes, angular_limit, potential_count)
 }
 
@@ -458,14 +458,14 @@ pub fn read_v_hubbard_bin_inferred(
     potential_count: usize,
 ) -> Result<HubbardVnlmBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_v_hubbard_bin_inferred(&bytes, potential_count)
 }
 
 /// Write FEFF `v_hubbard.bin` bytes to a file.
 pub fn write_v_hubbard_bin(path: impl AsRef<Path>, data: &HubbardVnlmBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, v_hubbard_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, v_hubbard_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Parse FEFF `aphase_hubbard.bin` bytes.
@@ -585,7 +585,7 @@ pub fn read_aphase_hubbard_bin(
     potential_count: usize,
 ) -> Result<HubbardAphaseBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_aphase_hubbard_bin(&bytes, energy_count, angular_limit, potential_count)
 }
 
@@ -596,14 +596,14 @@ pub fn read_aphase_hubbard_bin_inferred(
     potential_count: usize,
 ) -> Result<HubbardAphaseBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_aphase_hubbard_bin_inferred(&bytes, energy_count, potential_count)
 }
 
 /// Write FEFF `aphase_hubbard.bin` bytes to a file.
 pub fn write_aphase_hubbard_bin(path: impl AsRef<Path>, data: &HubbardAphaseBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, aphase_hubbard_bin_bytes(data)?)
+    crate::fs::write(path, aphase_hubbard_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -695,7 +695,7 @@ pub fn read_transformation_hubbard_bin(
     potential_count: usize,
 ) -> Result<HubbardTransformationBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_transformation_hubbard_bin(&bytes, hubbard_l, angular_limit, potential_count)
 }
 
@@ -707,7 +707,7 @@ pub fn read_transformation_hubbard_bin_inferred(
     potential_count: usize,
 ) -> Result<HubbardTransformationBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_transformation_hubbard_bin_inferred(&bytes, hubbard_l, potential_count)
 }
 
@@ -717,7 +717,7 @@ pub fn write_transformation_hubbard_bin(
     data: &HubbardTransformationBinData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, transformation_hubbard_bin_bytes(data)?)
+    crate::fs::write(path, transformation_hubbard_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -831,14 +831,14 @@ pub fn read_hubbard_ldos_gtr_bin(
     angular_limit: usize,
 ) -> Result<HubbardLdosGtrBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_hubbard_ldos_gtr_bin(&bytes, angular_limit)
 }
 
 /// Read FEFF Hubbard LDOS `gtrNN.bin` from a file, inferring `lx`.
 pub fn read_hubbard_ldos_gtr_bin_inferred(path: impl AsRef<Path>) -> Result<HubbardLdosGtrBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_hubbard_ldos_gtr_bin_inferred(&bytes)
 }
 
@@ -848,7 +848,7 @@ pub fn write_hubbard_ldos_gtr_bin(
     data: &HubbardLdosGtrBinData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, hubbard_ldos_gtr_bin_bytes(data)?)
+    crate::fs::write(path, hubbard_ldos_gtr_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -981,7 +981,7 @@ pub fn read_hubbard_ldos_gtr_m_bin(
     angular_limit: usize,
 ) -> Result<HubbardLdosGtrMBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_hubbard_ldos_gtr_m_bin(&bytes, angular_limit)
 }
 
@@ -990,7 +990,7 @@ pub fn read_hubbard_ldos_gtr_m_bin_inferred(
     path: impl AsRef<Path>,
 ) -> Result<HubbardLdosGtrMBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_hubbard_ldos_gtr_m_bin_inferred(&bytes)
 }
 
@@ -1000,7 +1000,7 @@ pub fn write_hubbard_ldos_gtr_m_bin(
     data: &HubbardLdosGtrMBinData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, hubbard_ldos_gtr_m_bin_bytes(data)?)
+    crate::fs::write(path, hubbard_ldos_gtr_m_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -1164,7 +1164,7 @@ pub fn read_hubbard_ldos_gtr_off_bin(
     angular_limit: usize,
 ) -> Result<HubbardLdosGtrOffBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_hubbard_ldos_gtr_off_bin(&bytes, hubbard_l, angular_limit)
 }
 
@@ -1174,7 +1174,7 @@ pub fn write_hubbard_ldos_gtr_off_bin(
     data: &HubbardLdosGtrOffBinData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, hubbard_ldos_gtr_off_bin_bytes(data)?)
+    crate::fs::write(path, hubbard_ldos_gtr_off_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 

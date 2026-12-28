@@ -739,7 +739,7 @@ pub(super) fn parse_spring_input_text(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("spring.inp");
-    let text = std::fs::read_to_string(&path).map_err(|source| IoError::io(&path, source))?;
+    let text = crate::fs::read_to_string(&path).map_err(|source| IoError::io(&path, source))?;
     parse_spring_inp(&text)?;
     Ok(Some(text))
 }
@@ -757,7 +757,7 @@ pub(super) fn parse_dym_input(
 
     let output_name = relative_auxiliary_output_name(dym_file)?;
     let path = resolve_auxiliary_path(input, dym_file);
-    let text = std::fs::read_to_string(&path).map_err(|source| IoError::io(&path, source))?;
+    let text = crate::fs::read_to_string(&path).map_err(|source| IoError::io(&path, source))?;
     parse_dym(&text)?;
     let Some(output_name) = output_name else {
         return Ok(None);

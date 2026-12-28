@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -27,7 +28,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF CRPA run can be satisfied from an existing `crpa.dat` cache.
 pub(crate) fn has_cached_crpa_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("crpa.inp").is_file() || !work_dir.join("crpa.dat").is_file() {
+    if !work_dir.join("crpa.inp").is_artifact() || !work_dir.join("crpa.dat").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -39,7 +40,7 @@ pub(crate) fn has_cached_crpa_output(work_dir: &Path) -> Result<bool> {
 /// Whether FEFF CRPA can recover its optional screened-potential sidecar from
 /// source handoffs when full CRPA output is not yet available.
 pub(crate) fn has_supported_wscrn_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("crpa.inp").is_file() {
+    if !work_dir.join("crpa.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -49,7 +50,7 @@ pub(crate) fn has_supported_wscrn_handoff(work_dir: &Path) -> Result<bool> {
     if input.enabled && can_use_cached_crpa_output_for_discovery(work_dir, &input) {
         return Ok(false);
     }
-    if work_dir.join("screen.inp").is_file() && read_screen_input(work_dir).is_err() {
+    if work_dir.join("screen.inp").is_artifact() && read_screen_input(work_dir).is_err() {
         return Ok(false);
     }
     Ok(input.enabled && screen::has_recoverable_wscrn_from_vtot_and_apot_in_dir(work_dir))
@@ -58,7 +59,7 @@ pub(crate) fn has_supported_wscrn_handoff(work_dir: &Path) -> Result<bool> {
 /// Whether FEFF CRPA can generate `crpa.dat` and `wscrn.dat` from complete
 /// SCREEN/FMS source handoffs.
 pub(crate) fn has_supported_crpa_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("crpa.inp").is_file() || !work_dir.join("screen.inp").is_file() {
+    if !work_dir.join("crpa.inp").is_artifact() || !work_dir.join("screen.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -81,7 +82,7 @@ pub(crate) fn has_supported_crpa_source_handoff(work_dir: &Path) -> Result<bool>
 ///
 /// This intentionally does not report a full CRPA stage without `crpa.dat`.
 pub(crate) fn run_supported_wscrn_handoff_in_dir(work_dir: &Path) -> Result<usize> {
-    if !work_dir.join("crpa.inp").is_file() {
+    if !work_dir.join("crpa.inp").is_artifact() {
         return Ok(0);
     }
 
@@ -117,7 +118,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     }
 
     let output_path = work_dir.join("crpa.dat");
-    if !output_path.is_file() {
+    if !output_path.is_artifact() {
         recover_optional_wscrn_from_vtot_and_apot(work_dir)?;
         bail!(CRPA_SOURCE_REQUIREMENT_ERROR);
     }
@@ -141,7 +142,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 
 fn read_input(work_dir: &Path) -> Result<CrpaInput> {
     let input_path = work_dir.join("crpa.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     CrpaInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -149,7 +150,7 @@ fn read_input(work_dir: &Path) -> Result<CrpaInput> {
 
 fn read_screen_input(work_dir: &Path) -> Result<ScreenInput> {
     let input_path = work_dir.join("screen.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     ScreenInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -175,7 +176,7 @@ fn generated_source_crpa_handoff(
     work_dir: &Path,
     input: &CrpaInput,
 ) -> Result<Option<CrpaResponseAssemblyHandoff>> {
-    if !work_dir.join("screen.inp").is_file() {
+    if !work_dir.join("screen.inp").is_artifact() {
         return Ok(None);
     }
 
@@ -225,7 +226,7 @@ fn can_use_cached_crpa_output(work_dir: &Path, input: &CrpaInput) -> Result<bool
 
     let wscrn_source_handoff = screen::has_recoverable_wscrn_from_vtot_and_apot_in_dir(work_dir);
     let wscrn_path = work_dir.join("wscrn.dat");
-    if wscrn_path.is_file() && read_wscrn_dat(&wscrn_path).is_err() && !wscrn_source_handoff {
+    if wscrn_path.is_artifact() && read_wscrn_dat(&wscrn_path).is_err() && !wscrn_source_handoff {
         return Ok(false);
     }
 
@@ -242,7 +243,7 @@ fn can_use_cached_crpa_output_for_discovery(work_dir: &Path, input: &CrpaInput) 
 
 fn crpa_cache_is_usable(work_dir: &Path) -> bool {
     let output_path = work_dir.join("crpa.dat");
-    output_path.is_file() && read_crpa_dat(&output_path).is_ok()
+    output_path.is_artifact() && read_crpa_dat(&output_path).is_ok()
 }
 
 fn cached_crpa_output_is_stale_against_source(work_dir: &Path, input: &CrpaInput) -> Result<bool> {
@@ -269,8 +270,8 @@ fn validate_or_recover_wscrn_handoff(work_dir: &Path) -> Result<bool> {
     if screen::has_recoverable_wscrn_from_vtot_and_apot_in_dir(work_dir) {
         return recover_optional_wscrn_from_vtot_and_apot(work_dir);
     }
-    Ok(work_dir.join("vtot.dat").is_file()
-        && work_dir.join("apot.bin").is_file()
+    Ok(work_dir.join("vtot.dat").is_artifact()
+        && work_dir.join("apot.bin").is_artifact()
         && screen::has_usable_wscrn_handoff_in_dir(work_dir))
 }
 
@@ -284,7 +285,7 @@ fn recover_optional_wscrn_from_vtot_and_apot(work_dir: &Path) -> Result<bool> {
 }
 
 fn write_optional_wscrn_cache(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -295,7 +296,7 @@ fn write_optional_wscrn_cache(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -305,7 +306,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn prepare_module_log_cache(path: &Path) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         read_module_log_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
     }
     Ok(())
@@ -316,7 +317,7 @@ fn write_module_log(path: &Path, data: &ModuleLogData) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_module_log(path, &generated_crpa_module_log())?;
@@ -324,7 +325,7 @@ fn write_or_generate_module_log(path: &Path) -> Result<usize> {
 }
 
 fn write_or_recover_module_log(path: &Path, source_handoff_written: bool) -> Result<usize> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         write_module_log(path, &generated_crpa_module_log())?;
         return Ok(1);
     }

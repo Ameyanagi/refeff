@@ -268,26 +268,26 @@ pub fn parse_eels_gos2_dat(text: &str) -> Result<EelsGos2DatData> {
 /// Write FEFF `gos1.txt`.
 pub fn write_eels_gos1_dat(path: impl AsRef<Path>, data: &EelsGos1DatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, eels_gos1_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, eels_gos1_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `gos2.txt`.
 pub fn write_eels_gos2_dat(path: impl AsRef<Path>, data: &EelsGos2DatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, eels_gos2_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, eels_gos2_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `gos1.txt`.
 pub fn read_eels_gos1_dat(path: impl AsRef<Path>) -> Result<EelsGos1DatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_eels_gos1_dat(&text)
 }
 
 /// Read FEFF `gos2.txt`.
 pub fn read_eels_gos2_dat(path: impl AsRef<Path>) -> Result<EelsGos2DatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_eels_gos2_dat(&text)
 }
 
@@ -364,16 +364,13 @@ fn validate_finite_array(
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|source| {
-            parse_error(
-                path,
-                line,
-                format!("could not parse {field} from {token:?}: {source}"),
-            )
-        })
+    crate::format::parse_fortran_f64(token).map_err(|source| {
+        parse_error(
+            path,
+            line,
+            format!("could not parse {field} from {token:?}: {source}"),
+        )
+    })
 }
 
 fn parse_usize(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<usize> {

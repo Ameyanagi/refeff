@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -41,7 +42,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 /// Whether a FEFF `BAND` run can be satisfied from an existing band cache.
 pub(crate) fn has_cached_band_output(work_dir: &Path) -> Result<bool> {
     let caches = BandCachePaths::new(work_dir);
-    if !work_dir.join("band.inp").is_file() || !caches.bandstructure_dat.is_file() {
+    if !work_dir.join("band.inp").is_artifact() || !caches.bandstructure_dat.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -56,7 +57,7 @@ pub(crate) fn has_cached_band_output(work_dir: &Path) -> Result<bool> {
 /// Whether partial BAND source state can be parsed and validated before the
 /// complete source-output requirement is evaluated.
 pub(crate) fn has_supported_pre_solver_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("band.inp").is_file() {
+    if !work_dir.join("band.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -67,7 +68,9 @@ pub(crate) fn has_supported_pre_solver_handoff(work_dir: &Path) -> Result<bool> 
     }
 
     let caches = BandCachePaths::new(work_dir);
-    if caches.bandstructure_dat.is_file() && can_use_cached_band_output(work_dir, &caches, &input) {
+    if caches.bandstructure_dat.is_artifact()
+        && can_use_cached_band_output(work_dir, &caches, &input)
+    {
         return Ok(false);
     }
     let count = match supported_pre_solver_handoff_file_count(work_dir, &caches, &input) {
@@ -92,7 +95,7 @@ pub(crate) fn has_supported_pre_solver_handoff(work_dir: &Path) -> Result<bool> 
 /// or unsupported handoffs still stop at validation/kmesh generation before the
 /// complete source-output requirement.
 pub(crate) fn run_supported_pre_solver_handoff_in_dir(work_dir: &Path) -> Result<usize> {
-    if !work_dir.join("band.inp").is_file() {
+    if !work_dir.join("band.inp").is_artifact() {
         return Ok(0);
     }
     let input = read_input(work_dir)?;
@@ -101,7 +104,9 @@ pub(crate) fn run_supported_pre_solver_handoff_in_dir(work_dir: &Path) -> Result
     }
 
     let caches = BandCachePaths::new(work_dir);
-    if caches.bandstructure_dat.is_file() && can_use_cached_band_output(work_dir, &caches, &input) {
+    if caches.bandstructure_dat.is_artifact()
+        && can_use_cached_band_output(work_dir, &caches, &input)
+    {
         return Ok(0);
     }
     let count = match supported_pre_solver_handoff_file_count(work_dir, &caches, &input) {
@@ -148,7 +153,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
         return Ok(written);
     }
 
-    if !caches.bandstructure_dat.is_file() {
+    if !caches.bandstructure_dat.is_artifact() {
         if let Some(band_written) =
             write_source_bandstructure_if_supported(work_dir, &caches, &input)?
         {
@@ -220,7 +225,7 @@ fn prepare_cached_band_output(
     ensure_cached_bandstructure_matches_source_output_if_available(work_dir, caches, input, &data)?;
     let kmesh_source_handoff = kmesh::kmesh_needs_generation(work_dir, &caches.kmesh_dat)?;
     prepare_optional_or_generated_kmesh(work_dir, &caches.kmesh_dat)?;
-    if caches.logband_dat.is_file() {
+    if caches.logband_dat.is_artifact() {
         prepare_module_log_cache(work_dir, caches, input, kmesh_source_handoff)?;
     }
     Ok(())
@@ -248,7 +253,7 @@ fn prepare_module_log_cache(
 
 fn read_input(work_dir: &Path) -> Result<BandInput> {
     let input_path = work_dir.join("band.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     BandInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -259,9 +264,9 @@ fn supported_pre_solver_handoff_file_count(
     caches: &BandCachePaths,
     input: &BandInput,
 ) -> Result<usize> {
-    let mut count = usize::from(!input.freeprop && caches.phase_bin.is_file());
+    let mut count = usize::from(!input.freeprop && caches.phase_bin.is_artifact());
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    if reciprocal_path.is_file() {
+    if reciprocal_path.is_artifact() {
         let reciprocal = kmesh::read_reciprocal_input(&reciprocal_path)?;
         if reciprocal.cell.is_some() {
             count += 1;
@@ -285,7 +290,7 @@ fn build_optional_band_pre_solver_setup(
     if input.freeprop {
         return build_optional_band_k_path_setup(work_dir, input);
     }
-    if phase_path.is_file() && reciprocal_path.is_file() {
+    if phase_path.is_artifact() && reciprocal_path.is_artifact() {
         let phase = read_phase_bin(phase_path)
             .with_context(|| format!("failed to read {}", phase_path.display()))?;
         let reciprocal = kmesh::read_reciprocal_input(&reciprocal_path)?;
@@ -366,11 +371,11 @@ fn build_complete_band_source_setup(
     phase_path: &Path,
     input: &BandInput,
 ) -> Result<Option<BandPreSolverHandoffSetup>> {
-    if !phase_path.is_file() {
+    if !phase_path.is_artifact() {
         return Ok(None);
     }
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    if !reciprocal_path.is_file() {
+    if !reciprocal_path.is_artifact() {
         return Ok(None);
     }
 
@@ -413,7 +418,7 @@ fn build_band_pre_solver_setup_from_handoffs(
 
 fn read_optional_fms_lmaxph(work_dir: &Path, potential_count: usize) -> Result<Option<Vec<usize>>> {
     let path = work_dir.join("fms.inp");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match refeff_io::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -460,7 +465,7 @@ fn apply_global_spin_selector(
 
 fn read_optional_global_input(work_dir: &Path) -> Result<Option<GlobalInput>> {
     let path = work_dir.join("global.inp");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match refeff_io::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -534,7 +539,7 @@ fn has_degenerate_kspace_energy_columns(setup: &BandPreSolverHandoffSetup) -> bo
 }
 
 fn build_optional_band_search_setup(phase_path: &Path, input: &BandInput) -> Result<()> {
-    if !phase_path.is_file() {
+    if !phase_path.is_artifact() {
         return Ok(());
     }
 
@@ -551,7 +556,7 @@ fn build_optional_band_search_setup(phase_path: &Path, input: &BandInput) -> Res
 
 fn build_optional_band_k_path_setup(work_dir: &Path, input: &BandInput) -> Result<()> {
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    if !reciprocal_path.is_file() {
+    if !reciprocal_path.is_artifact() {
         return Ok(());
     }
 
@@ -600,7 +605,7 @@ fn validate_declared_band_source_handoffs(
     phase_path: &Path,
     input: &BandInput,
 ) -> Result<()> {
-    let phase = if !input.freeprop && phase_path.is_file() {
+    let phase = if !input.freeprop && phase_path.is_artifact() {
         Some(read_phase_bin(phase_path).with_context(|| {
             format!(
                 "failed to read {} for BAND source handoff validation",
@@ -612,7 +617,7 @@ fn validate_declared_band_source_handoffs(
     };
 
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    if reciprocal_path.is_file() {
+    if reciprocal_path.is_artifact() {
         kmesh::read_reciprocal_input(&reciprocal_path)?;
     }
     read_optional_global_input(work_dir)?;
@@ -626,7 +631,7 @@ fn validate_declared_band_source_handoffs(
 
 fn validate_declared_fms_source_input(work_dir: &Path) -> Result<()> {
     let path = work_dir.join("fms.inp");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match refeff_io::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -699,7 +704,7 @@ fn can_recover_malformed_module_log(
     input: &BandInput,
     kmesh_source_handoff: bool,
 ) -> Result<bool> {
-    if !caches.logband_dat.is_file() || read_module_log_dat(&caches.logband_dat).is_ok() {
+    if !caches.logband_dat.is_artifact() || read_module_log_dat(&caches.logband_dat).is_ok() {
         return Ok(false);
     }
     if kmesh_source_handoff {
@@ -717,7 +722,7 @@ fn can_recover_malformed_module_log(
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -736,14 +741,14 @@ fn write_empty_module_log(path: &Path) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_module_log(path)
 }
 
 fn write_or_recover_module_log(path: &Path, source_handoff_written: bool) -> Result<usize> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_module_log(path);
     }
     write_or_generate_module_log(path)
@@ -753,7 +758,7 @@ fn recover_existing_module_log_if_malformed(
     path: &Path,
     source_handoff_written: bool,
 ) -> Result<usize> {
-    if !source_handoff_written || !path.is_file() || read_module_log_dat(path).is_ok() {
+    if !source_handoff_written || !path.is_artifact() || read_module_log_dat(path).is_ok() {
         return Ok(0);
     }
     write_generated_module_log(path)

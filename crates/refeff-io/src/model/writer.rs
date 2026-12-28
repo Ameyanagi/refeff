@@ -71,7 +71,7 @@ pub fn feff_inp_string(document: &FeffDocument) -> Result<String> {
 /// Render `document` and write it to `path`.
 pub fn write_feff_inp(path: impl AsRef<Path>, document: &FeffDocument) -> Result<()> {
     let text = feff_inp_string(document)?;
-    std::fs::write(path.as_ref(), text).map_err(|source| IoError::io(path.as_ref(), source))
+    crate::fs::write(path.as_ref(), text).map_err(|source| IoError::io(path.as_ref(), source))
 }
 
 fn write_titles(out: &mut String, document: &FeffDocument) -> Result<()> {

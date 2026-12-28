@@ -143,7 +143,7 @@ fn validate_dmdw_ir_dipoles(
 
 fn validate_dmdw_lanczos_inputs(
     dynamical_matrix: ArrayView2<'_, Real>,
-    seed: ArrayView1<'_, Real>,
+    seed_len: usize,
     pole_count: usize,
 ) -> Result<(), DebyeError> {
     if pole_count == 0 {
@@ -154,18 +154,17 @@ fn validate_dmdw_lanczos_inputs(
     }
     if dynamical_matrix.nrows() == 0
         || dynamical_matrix.nrows() != dynamical_matrix.ncols()
-        || dynamical_matrix.nrows() != seed.len()
+        || dynamical_matrix.nrows() != seed_len
     {
         return Err(DebyeError::InvalidDmdwLanczosShape {
             rows: dynamical_matrix.nrows(),
             columns: dynamical_matrix.ncols(),
-            seed_len: seed.len(),
+            seed_len,
         });
     }
     for value in dynamical_matrix.iter().copied() {
         ensure_finite("DMDW Lanczos matrix", value)?;
     }
-    validate_dmdw_seed(seed)?;
     Ok(())
 }
 
@@ -434,6 +433,18 @@ fn dmdw_apply_dynamical_matrix(
     matrix: ArrayView2<'_, Real>,
     vector: ArrayView1<'_, Real>,
 ) -> Array1<Real> {
+    // In row-major storage accumulate consecutive columns together. Each
+    // column still visits the rows in FEFF order, including for asymmetric
+    // matrices. Match the negative-zero identity of f64::sum.
+    if let Some(data) = matrix.as_slice() {
+        let mut applied = vec![-0.0; matrix.ncols()];
+        for (row, &x) in data.chunks_exact(matrix.ncols()).zip(vector) {
+            for (sum, &value) in applied.iter_mut().zip(row) {
+                *sum += value * x;
+            }
+        }
+        return Array1::from_vec(applied);
+    }
     Array1::from_iter(matrix.columns().into_iter().map(|column| {
         column
             .iter()

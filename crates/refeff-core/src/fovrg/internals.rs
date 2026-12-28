@@ -1,4 +1,5 @@
 use super::*;
+use ndarray::{ArrayView2, Axis, Slice};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FovrgOutwardMidpoint {
@@ -16,6 +17,31 @@ pub(super) struct FovrgInitialPhotoelectronRadialSolution {
     pub(super) large_coefficients: ComplexVec,
     pub(super) small_coefficients: ComplexVec,
     pub(super) difficult_iterations: usize,
+}
+
+fn validate_bound_components(
+    large: ArrayView2<'_, Real>,
+    small: ArrayView2<'_, Real>,
+    active_len: usize,
+    orbital_count: usize,
+) -> Result<(), FovrgError> {
+    // Fold in memory order so contiguous radial data can be checked in parallel.
+    // Keep row-major error reporting for all layouts.
+    if [large, small].iter().all(|components| {
+        components
+            .slice_axis(Axis(0), Slice::from(..active_len))
+            .slice_axis(Axis(1), Slice::from(..orbital_count))
+            .fold(true, |valid, value| valid & value.is_finite())
+    }) {
+        return Ok(());
+    }
+    for row in 0..active_len {
+        for orbital in 0..orbital_count {
+            validate_real_input("bound_large_components", row, large[(row, orbital)])?;
+            validate_real_input("bound_small_components", row, small[(row, orbital)])?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_dirac_solver_input(
@@ -127,20 +153,12 @@ pub(super) fn validate_dirac_solver_input(
             input.valence_exchange_correlation_potential[row],
         )?;
     }
-    for row in 0..active_len {
-        for orbital in 0..input.bound_orbital_count {
-            validate_real_input(
-                "bound_large_components",
-                row,
-                input.bound_large_components[(row, orbital)],
-            )?;
-            validate_real_input(
-                "bound_small_components",
-                row,
-                input.bound_small_components[(row, orbital)],
-            )?;
-        }
-    }
+    validate_bound_components(
+        input.bound_large_components,
+        input.bound_small_components,
+        active_len,
+        input.bound_orbital_count,
+    )?;
     for coefficient in 0..coefficient_count {
         for orbital in 0..input.bound_orbital_count {
             validate_real_input(
@@ -202,20 +220,12 @@ pub(super) fn validate_orbital_setup_input(
     validate_active_len("kappa", input.bound_orbital_count, input.kappa.len())?;
     validate_nonzero_kappa("target_kappa", 0, input.target_kappa)?;
 
-    for row in 0..input.active_len {
-        for orbital in 0..input.bound_orbital_count {
-            validate_real_input(
-                "bound_large_components",
-                row,
-                input.bound_large_components[(row, orbital)],
-            )?;
-            validate_real_input(
-                "bound_small_components",
-                row,
-                input.bound_small_components[(row, orbital)],
-            )?;
-        }
-    }
+    validate_bound_components(
+        input.bound_large_components,
+        input.bound_small_components,
+        input.active_len,
+        input.bound_orbital_count,
+    )?;
     for orbital in 0..input.bound_orbital_count {
         validate_real_input("electron_counts", orbital, input.electron_counts[orbital])?;
         validate_real_input("valence_counts", orbital, input.valence_counts[orbital])?;
@@ -485,6 +495,24 @@ pub(super) fn fovrg_regular_initial_coefficients(
     Ok((large, small))
 }
 
+fn validate_radial_grid(
+    active_len: usize,
+    potential: ArrayView1<'_, Complex>,
+    large_exchange: ArrayView1<'_, Complex>,
+    small_exchange: ArrayView1<'_, Complex>,
+    c3_potential: ArrayView1<'_, Complex>,
+    radii: ArrayView1<'_, Real>,
+) -> Result<(), FovrgError> {
+    for row in 0..active_len {
+        validate_complex_input("potential", row, potential[row])?;
+        validate_complex_input("large_exchange", row, large_exchange[row])?;
+        validate_complex_input("small_exchange", row, small_exchange[row])?;
+        validate_complex_input("c3_potential", row, c3_potential[row])?;
+        validate_radius(row, radii[row])?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_outward_integration_input(
     input: &FovrgOutwardIntegrationInput<'_>,
 ) -> Result<(), FovrgError> {
@@ -534,13 +562,14 @@ pub(super) fn validate_outward_integration_input(
     validate_complex_input("initial_large_component", 0, input.initial_large_component)?;
     validate_complex_input("initial_small_component", 0, input.initial_small_component)?;
     validate_complex_input("energy", 0, input.energy)?;
-    for row in 0..input.active_len {
-        validate_complex_input("potential", row, input.potential[row])?;
-        validate_complex_input("large_exchange", row, input.large_exchange[row])?;
-        validate_complex_input("small_exchange", row, input.small_exchange[row])?;
-        validate_complex_input("c3_potential", row, input.c3_potential[row])?;
-        validate_radius(row, input.radii[row])?;
-    }
+    validate_radial_grid(
+        input.active_len,
+        input.potential,
+        input.large_exchange,
+        input.small_exchange,
+        input.c3_potential,
+        input.radii,
+    )?;
     for row in 0..input.potential_coefficients.len() {
         validate_complex_input(
             "potential_coefficients",
@@ -644,7 +673,7 @@ pub(super) fn fovrg_outward_c3(
     }
 }
 
-pub(super) fn validate_outgoing_solution_input(
+pub(super) fn validate_outgoing_solution_parameters(
     input: &FovrgOutgoingSolutionInput<'_>,
 ) -> Result<(), FovrgError> {
     validate_count_at_least("active_len", input.active_len, 1)?;
@@ -734,13 +763,21 @@ pub(super) fn validate_outgoing_solution_input(
         });
     }
 
-    for row in 0..input.active_len {
-        validate_complex_input("potential", row, input.potential[row])?;
-        validate_complex_input("large_exchange", row, input.large_exchange[row])?;
-        validate_complex_input("small_exchange", row, input.small_exchange[row])?;
-        validate_complex_input("c3_potential", row, input.c3_potential[row])?;
-        validate_radius(row, input.radii[row])?;
-    }
+    Ok(())
+}
+
+pub(super) fn validate_outgoing_solution_input(
+    input: &FovrgOutgoingSolutionInput<'_>,
+) -> Result<(), FovrgError> {
+    validate_outgoing_solution_parameters(input)?;
+    validate_radial_grid(
+        input.active_len,
+        input.potential,
+        input.large_exchange,
+        input.small_exchange,
+        input.c3_potential,
+        input.radii,
+    )?;
     for coefficient in 0..input.potential_coefficients.len() {
         validate_complex_input(
             "potential_coefficients",
@@ -924,7 +961,7 @@ pub(super) fn fovrg_solout_average_potential(
     Ok(average_potential)
 }
 
-pub(super) fn validate_inward_solution_input(
+pub(super) fn validate_inward_solution_parameters(
     input: &FovrgInwardSolutionInput<'_>,
 ) -> Result<(), FovrgError> {
     validate_count_at_least("active_len", input.active_len, 1)?;
@@ -1007,13 +1044,21 @@ pub(super) fn validate_inward_solution_input(
         validate_count_at_least("inward_history_rows", history_rows, FOVRG_INT_OUT_HISTORY)?;
     }
 
-    for row in 0..input.active_len {
-        validate_complex_input("potential", row, input.potential[row])?;
-        validate_complex_input("large_exchange", row, input.large_exchange[row])?;
-        validate_complex_input("small_exchange", row, input.small_exchange[row])?;
-        validate_complex_input("c3_potential", row, input.c3_potential[row])?;
-        validate_radius(row, input.radii[row])?;
-    }
+    Ok(())
+}
+
+pub(super) fn validate_inward_solution_input(
+    input: &FovrgInwardSolutionInput<'_>,
+) -> Result<(), FovrgError> {
+    validate_inward_solution_parameters(input)?;
+    validate_radial_grid(
+        input.active_len,
+        input.potential,
+        input.large_exchange,
+        input.small_exchange,
+        input.c3_potential,
+        input.radii,
+    )?;
 
     Ok(())
 }

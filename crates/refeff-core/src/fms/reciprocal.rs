@@ -54,8 +54,11 @@ pub enum FmsReciprocalError {
     /// The total k-point integration weight must remain positive and finite.
     #[error("reciprocal FMS total k-point weight must be positive and finite, got {weight}")]
     InvalidTotalKPointWeight { weight: f64 },
-    /// A local absorber block must fit in the integrated Green matrix.
-    #[error("reciprocal FMS absorber block [{offset}..{end}) exceeds Green-matrix order {order}")]
+    /// A site selection needs at least one site and one state per site.
+    #[error("reciprocal FMS site selection needs nonempty sites and a positive site order")]
+    EmptySiteSelection,
+    /// The requested site block must fit in the Green matrix.
+    #[error("reciprocal FMS site block [{offset}..{end}) exceeds Green-matrix order {order}")]
     AbsorberBlockOutOfRange {
         offset: usize,
         end: usize,
@@ -76,6 +79,8 @@ pub enum FmsReciprocalError {
 pub struct FmsReciprocalPlan {
     order: usize,
     t_columns: Vec<Vec<(usize, Complex32)>>,
+    // Empty for full output, otherwise the state indices in output order.
+    selected: Vec<usize>,
 }
 
 impl FmsReciprocalPlan {
@@ -95,7 +100,48 @@ impl FmsReciprocalPlan {
             }
             t_columns.push(entries);
         }
-        Ok(Self { order, t_columns })
+        Ok(Self {
+            order,
+            t_columns,
+            selected: Vec::new(),
+        })
+    }
+
+    /// Request the Green submatrix for a nonempty list of zero-based sites.
+    /// Both axes follow the requested order, including repeated sites. The
+    /// solve uses the full lattice operator and all inter-site couplings.
+    pub fn for_sites(
+        t_matrix: ArrayView2<'_, Complex32>,
+        site_order: usize,
+        sites: &[usize],
+    ) -> Result<Self, FmsReciprocalError> {
+        let mut plan = Self::new(t_matrix)?;
+        if site_order == 0 || sites.is_empty() {
+            return Err(FmsReciprocalError::EmptySiteSelection);
+        }
+        for &site in sites {
+            let offset = site.saturating_mul(site_order);
+            let end = offset.saturating_add(site_order);
+            if end > plan.order {
+                return Err(FmsReciprocalError::AbsorberBlockOutOfRange {
+                    offset,
+                    end,
+                    order: plan.order,
+                });
+            }
+            plan.selected.extend(offset..end);
+        }
+        Ok(plan)
+    }
+
+    /// Matrix order to accumulate after each solve.
+    #[must_use]
+    pub fn output_order(&self) -> usize {
+        if self.selected.is_empty() {
+            self.order
+        } else {
+            self.selected.len()
+        }
     }
 
     /// Matrix order for this reciprocal solve.
@@ -105,6 +151,7 @@ impl FmsReciprocalPlan {
     }
 
     /// Solve one FEFF k-point contribution `(I-G(k)T)^-1 G(k)`.
+    /// A plan built with [`Self::for_sites`] returns the requested submatrix.
     pub fn solve_k_point(
         &self,
         structure_factor: ArrayView2<'_, Complex32>,
@@ -135,6 +182,20 @@ impl FmsReciprocalPlan {
             }
         }
 
+        if !self.selected.is_empty() {
+            // For A X = G the columns of X are independent. Solve all
+            // rows of each requested column before gathering local rows.
+            let mut rhs = Array2::<Complex32>::zeros((self.order, self.selected.len()).f());
+            for (mut column, &index) in rhs.columns_mut().into_iter().zip(&self.selected) {
+                column.assign(&structure_factor.column(index));
+            }
+            refeff_linalg::complex32_solve_disposable(system.view_mut(), rhs.view_mut())?;
+            validate_finite_matrix("reciprocal_fms_k_point_green", rhs.view())?;
+            let order = self.output_order();
+            return Ok(Array2::from_shape_fn((order, order).f(), |(i, j)| {
+                rhs[(self.selected[i], j)]
+            }));
+        }
         let lu = complex32_faer_lu_factor(system.view())?;
         let solved = complex32_faer_lu_solve(&lu, structure_factor)?;
         validate_finite_matrix("reciprocal_fms_k_point_green", solved.view())?;

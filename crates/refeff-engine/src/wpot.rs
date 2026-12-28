@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -30,7 +31,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let count = outputs.len();
     for (name, content) in outputs {
         let output_path = work_dir.join(&name);
-        std::fs::write(&output_path, content)
+        refeff_io::fs::write(&output_path, content)
             .with_context(|| format!("failed to write {}", output_path.display()))?;
     }
     let count = count
@@ -42,7 +43,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 }
 
 fn write_optional_misc_dat(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data = read_misc_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -51,7 +52,7 @@ fn write_optional_misc_dat(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_convergence_scf(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -61,7 +62,7 @@ fn write_optional_convergence_scf(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_convergence_scf_fine(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data = read_convergence_scf_fine(path)
@@ -71,7 +72,7 @@ fn write_optional_convergence_scf_fine(path: &Path) -> Result<usize> {
 }
 
 fn write_optional_fort16(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data = read_fort16(path).with_context(|| format!("failed to read {}", path.display()))?;

@@ -129,3 +129,71 @@ fn reciprocal_fms_rejects_singular_kkr_matrix() -> Result<(), FmsReciprocalError
     ));
     Ok(())
 }
+
+#[test]
+fn selected_sites_preserve_the_full_lattice_solution() -> Result<(), FmsReciprocalError> {
+    // Include a spin-mixing term, a site away from the origin, and a
+    // repeated neutral representative as used by the POT calculation.
+    for (n, width) in [(16, 4), (72, 9), (128, 16), (224, 16)] {
+        let mut t = Array2::from_diag(&ndarray::Array1::from_shape_fn(n, |i| {
+            Complex32::new(0.25, 0.015 * i as f32)
+        }));
+        t[(1, 3)] = Complex32::new(-0.1, 0.15);
+        let g = Array2::from_shape_fn((n, n).f(), |(i, j)| {
+            let x = (i * n + j) as f32;
+            Complex32::new(x.cos(), x.sin()) / n as f32
+        });
+        let full = FmsReciprocalPlan::new(t.view())?.solve_k_point(g.view())?;
+        let last = n / width - 1;
+        for sites in [&[last][..], &[last, 0, 0][..]] {
+            let plan = FmsReciprocalPlan::for_sites(t.view(), width, sites)?;
+            assert_eq!(plan.order(), n);
+            assert_eq!(plan.output_order(), width * sites.len());
+            let local = plan.solve_k_point(g.view())?;
+            assert_eq!(local.dim(), (plan.output_order(), plan.output_order()));
+            let source = |i: usize| sites[i / width] * width + i % width;
+            for ((i, j), &value) in local.indexed_iter() {
+                assert_complex_close(value, full[(source(i), source(j))]);
+            }
+        }
+
+        // The core-hole term uses only the absorber's block of the
+        // integrated matrix, which is now at the start of local output.
+        let difference = Array2::from_shape_fn((width, width), |(i, j)| {
+            Complex32::new(0.1 * i as f32, 0.02 * j as f32)
+        });
+        let corrected = |green: &Array2<Complex32>, offset| {
+            fms_reciprocal_apply_core_hole(FmsReciprocalCoreHoleInput {
+                green: green.view(),
+                absorber_state_offset: offset,
+                site_block_order: width,
+                t_difference: difference.view(),
+            })
+        };
+        let local =
+            FmsReciprocalPlan::for_sites(t.view(), width, &[last])?.solve_k_point(g.view())?;
+        let all = corrected(&full, n - width)?;
+        let local = corrected(&local, 0)?;
+        for ((i, j), &value) in local.indexed_iter() {
+            assert_complex_close(value, all[(n - width + i, n - width + j)]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reciprocal_fms_rejects_invalid_site_selections() {
+    let t = Array2::<Complex32>::eye(8);
+    for (width, sites) in [(0, &[0][..]), (4, &[][..])] {
+        assert!(matches!(
+            FmsReciprocalPlan::for_sites(t.view(), width, sites),
+            Err(FmsReciprocalError::EmptySiteSelection)
+        ));
+    }
+    for site in [2, usize::MAX] {
+        assert!(matches!(
+            FmsReciprocalPlan::for_sites(t.view(), 4, &[0, site]),
+            Err(FmsReciprocalError::AbsorberBlockOutOfRange { .. })
+        ));
+    }
+}

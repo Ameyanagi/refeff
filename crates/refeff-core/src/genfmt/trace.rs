@@ -6,6 +6,7 @@ use crate::{
     phase::remove_phase_jump, quadrature::trap,
 };
 use ndarray::{Axis, Slice};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 /// Plan the ordinary FEFF GENFMT `fmtrxi` scattering-matrix calls for one path.
 ///
@@ -216,30 +217,52 @@ pub fn genfmt_path_matrix_product(
         }
     }
 
-    for intermediate_leg in 0..input.intermediate_scattering.shape()[0] {
-        let mut next =
-            Array2::<Complex>::zeros((input.full_lambda_count, input.initial_lambda_count).f());
-        for lambda in 0..input.full_lambda_count {
-            for initial_lambda in 0..input.initial_lambda_count {
-                let mut value = Complex::new(0.0, 0.0);
-                for inner_lambda in 0..input.full_lambda_count {
-                    value += tensor3_complex_entry(
-                        input.intermediate_scattering,
-                        "intermediate_scattering",
-                        intermediate_leg,
-                        lambda,
-                        inner_lambda,
-                    )? * product[(inner_lambda, initial_lambda)];
-                }
-                next[(lambda, initial_lambda)] = value;
+    for leg in 0..input.intermediate_scattering.shape()[0] {
+        for row in 0..input.full_lambda_count {
+            for col in 0..input.full_lambda_count {
+                tensor3_complex_entry(
+                    input.intermediate_scattering,
+                    "intermediate_scattering",
+                    leg,
+                    row,
+                    col,
+                )?;
             }
         }
-        product = next;
     }
+    Ok(scattering_product(
+        product,
+        input.intermediate_scattering.axis_iter(Axis(0)),
+    ))
+}
 
-    Ok(GenfmtPathMatrixProduct {
+// Each dot product visits inner lambdas in FEFF order. Keeping the left
+// matrix's first axis innermost makes the Fortran layout contiguous. The
+// final matrix may have only the initial-lambda rows. Its padding stays zero.
+fn scattering_product<'a>(
+    mut product: Array2<Complex>,
+    matrices: impl ExactSizeIterator<Item = ArrayView2<'a, Complex>>,
+) -> GenfmtPathMatrixProduct {
+    if matrices.len() != 0 {
+        let (full, initial) = product.dim();
+        let mut next = Array2::<Complex>::zeros((full, initial).f());
+        for mat in matrices {
+            next.fill(Complex::new(0.0, 0.0));
+            let rows = full.min(mat.nrows());
+            for col in 0..initial {
+                for inner in 0..full {
+                    let factor = product[(inner, col)];
+                    for row in 0..rows {
+                        next[(row, col)] += mat[(row, inner)] * factor;
+                    }
+                }
+            }
+            std::mem::swap(&mut product, &mut next);
+        }
+    }
+    GenfmtPathMatrixProduct {
         product_matrix: product,
-    })
+    }
 }
 
 /// Contract FEFF GENFMT path F matrices into the final path trace.
@@ -345,7 +368,7 @@ pub fn genfmt_scattering_path_product(
         full_lambda_count: input.full_lambda_count,
         initial_lambda_count: input.initial_lambda_count,
     })?;
-    let mut scattering_slots: Vec<Option<Array2<Complex>>> = vec![None; plan.scattering_count];
+    let mut scattering_matrices = Vec::with_capacity(plan.scattering_count);
 
     for task in plan.tasks {
         let previous_potential_index =
@@ -386,7 +409,7 @@ pub fn genfmt_scattering_path_product(
             n_indices: input.n_indices,
             left_lambda_count: task.left_lambda_count,
             right_lambda_count: task.right_lambda_count,
-            phase_shifts: phase_shifts.view(),
+            phase_shifts,
             angular_limit,
             first_leg_polynomials,
             second_leg_polynomials,
@@ -395,46 +418,27 @@ pub fn genfmt_scattering_path_product(
             xnlm: input.xnlm,
             eta,
         })?;
-        scattering_slots[task.matrix_slot_index] = Some(matrix);
-    }
-
-    let mut scattering_matrices = Vec::with_capacity(plan.scattering_count);
-    for (slot_index, matrix) in scattering_slots.into_iter().enumerate() {
-        let Some(matrix) = matrix else {
-            return Err(GenfmtError::TableAxisTooShort {
-                table: "scattering_matrices",
-                axis: "slot",
-                length: slot_index,
-                required: plan.scattering_count,
-            });
-        };
         scattering_matrices.push(matrix);
     }
 
-    let first_scattering = &scattering_matrices[0];
-    let mut intermediate_scattering = Array3::<Complex>::zeros(
-        (
-            plan.scattering_count.saturating_sub(1),
-            input.full_lambda_count,
-            input.full_lambda_count,
-        )
-            .f(),
-    );
-    for (slot_index, matrix) in scattering_matrices.iter().enumerate().skip(1) {
-        for row in 0..matrix.shape()[0] {
-            for column in 0..matrix.shape()[1] {
-                intermediate_scattering[(slot_index - 1, row, column)] =
-                    table_complex_entry(matrix.view(), "scattering_matrix", row, column)?;
-            }
+    // FEFF evaluates first, last, then interior. Move the last back to its
+    // product position without constructing a padded copy of the whole stack.
+    if plan.scattering_count > 2 {
+        scattering_matrices[1..].rotate_left(1);
+    }
+    for matrix in &scattering_matrices[1..] {
+        for ((row, column), _) in matrix.indexed_iter() {
+            table_complex_entry(matrix.view(), "scattering_matrix", row, column)?;
         }
     }
-
-    let matrix_product = genfmt_path_matrix_product(GenfmtPathMatrixProductInput {
-        first_scattering: first_scattering.view(),
-        intermediate_scattering: intermediate_scattering.view(),
-        full_lambda_count: input.full_lambda_count,
-        initial_lambda_count: input.initial_lambda_count,
-    })?;
+    let first = &scattering_matrices[0];
+    for ((row, column), _) in first.indexed_iter() {
+        table_complex_entry(first.view(), "first_scattering", row, column)?;
+    }
+    let matrix_product = scattering_product(
+        first.clone(),
+        scattering_matrices[1..].iter().map(|m| m.view()),
+    );
 
     Ok(GenfmtScatteringPathProduct {
         scattering_matrices,
@@ -2627,8 +2631,8 @@ pub fn genfmt_curved_wave_leg_limits(
 ///
 /// The GENFMT drivers zero the full `clmi` common block and then call `sclmz`
 /// once per path leg with that leg's `lxp1`/`mnp1` limits. This helper keeps
-/// the same behavior by returning a zero-filled Fortran-order 3D table and
-/// copying each active `sclmz` prefix into the matching leg plane.
+/// the same behavior by filling each leg plane of a zero-initialized
+/// Fortran-order table directly.
 pub fn genfmt_curved_wave_polynomial_tables(
     input: GenfmtCurvedWavePolynomialTablesInput<'_>,
 ) -> Result<GenfmtCurvedWavePolynomialTables, GenfmtError> {
@@ -2687,17 +2691,17 @@ pub fn genfmt_curved_wave_polynomial_tables(
             });
         }
         let rho = complex_vector_entry(input.leg_rhos, "leg_rhos", leg_index)?;
-        let leg_table = curved_wave_polynomials(CurvedWavePolynomialInput {
-            lmaxp1: limit.angular_count,
-            mmaxp1: limit.mixed_order_count,
-            rho,
-        })?;
-
-        for angular in 0..leg_table.shape()[0] {
-            for mixed_order in 0..leg_table.shape()[1] {
-                tables[(angular, mixed_order, leg_index)] = leg_table[(angular, mixed_order)];
-            }
+        if rho == Complex::new(0.0, 0.0) {
+            return Err(GenfmtError::ZeroComplex { field: "rho" });
         }
+        super::polynomial::fill_curved_wave_polynomials(
+            CurvedWavePolynomialInput {
+                lmaxp1: limit.angular_count,
+                mmaxp1: limit.mixed_order_count,
+                rho,
+            },
+            tables.index_axis_mut(Axis(2), leg_index),
+        )?;
     }
 
     Ok(GenfmtCurvedWavePolynomialTables { tables })
@@ -3025,6 +3029,52 @@ pub fn genfmt_ordinary_path_evaluation_from_setup(
 pub fn genfmt_ordinary_path_evaluation_from_driver_setup(
     input: GenfmtOrdinaryPathEvaluationFromDriverSetupInput<'_>,
 ) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
+    genfmt_ordinary_path_evaluation(ordinary_path_input_from_driver_setup(input)?)
+}
+
+/// Evaluate rows `0..prefix_len` of an ordinary path after full driver setup.
+///
+/// Supply the original FEFF `ne1` as `active_energy_count`. The driver setup
+/// does not store it. The prefix must cover this entire importance window and
+/// fit within the full energy grid. Starting at row zero preserves the phase
+/// unwrapping history even when the edge lies later in the grid.
+///
+/// The full table dimensions are checked, but omitted rows are not evaluated
+/// and numerical errors confined to those rows may go undetected. Use
+/// [`genfmt_ordinary_path_evaluation_from_driver_setup`] for full `feff.bin` output.
+pub fn genfmt_ordinary_path_evaluation_prefix_from_driver_setup(
+    input: GenfmtOrdinaryPathEvaluationFromDriverSetupInput<'_>,
+    prefix_len: usize,
+) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
+    let mut path = ordinary_path_input_from_driver_setup(input)?;
+    let grid = &mut path.energy_grid;
+    ensure_axis_len(
+        "energy_prefix",
+        "energy",
+        prefix_len,
+        path.active_energy_count,
+    )?;
+    ensure_axis_len(
+        "complex_momenta",
+        "energy",
+        grid.complex_momenta.nrows(),
+        prefix_len,
+    )?;
+
+    // Spin selection sizes its temporary tables from the phase and radial
+    // inputs independently of the loop bound supplied by complex_momenta.
+    let rows = Slice::from(..prefix_len);
+    grid.complex_momenta.slice_axis_inplace(Axis(0), rows);
+    grid.wave_numbers.slice_axis_inplace(Axis(0), rows);
+    grid.angular_limits.slice_axis_inplace(Axis(0), rows);
+    grid.spin_phase_shifts.slice_axis_inplace(Axis(0), rows);
+    grid.spin_radial_factors.slice_axis_inplace(Axis(0), rows);
+    genfmt_ordinary_path_evaluation(path)
+}
+
+fn ordinary_path_input_from_driver_setup<'a>(
+    input: GenfmtOrdinaryPathEvaluationFromDriverSetupInput<'a>,
+) -> Result<GenfmtOrdinaryPathEvaluationInput<'a>, GenfmtError> {
     let path_setup = input.energy_grid.path_setup;
     let leg_count = path_setup.angles.leg_lengths.len();
     validate_positive_limit("leg_lengths", leg_count)?;
@@ -3036,7 +3086,7 @@ pub fn genfmt_ordinary_path_evaluation_from_driver_setup(
     }
 
     let energy_grid = genfmt_ordinary_path_energy_grid_from_driver_setup(input.energy_grid)?;
-    genfmt_ordinary_path_evaluation(GenfmtOrdinaryPathEvaluationInput {
+    Ok(GenfmtOrdinaryPathEvaluationInput {
         energy_grid,
         path_index: input.path_index,
         print_level: input.print_level,
@@ -3066,32 +3116,14 @@ pub fn genfmt_ordinary_path_evaluation_from_driver_setup(
 pub fn genfmt_ordinary_path_sequence(
     input: GenfmtOrdinaryPathSequenceInput<'_>,
 ) -> Result<GenfmtOrdinaryPathSequence, GenfmtError> {
-    validate_finite_scalar("initial_normalization", input.initial_normalization)?;
-
-    let mut current_normalization = input.initial_normalization;
-    let mut evaluations = Vec::with_capacity(input.path_inputs.len());
-    for path_input in input.path_inputs {
-        let mut path_input = *path_input;
-        path_input.current_normalization = current_normalization;
-        let evaluation = genfmt_ordinary_path_evaluation(path_input)?;
-        current_normalization = evaluation
-            .finalization
-            .output_decision
-            .importance
-            .normalization;
-        evaluations.push(evaluation);
-    }
-
-    let path_finalizations = evaluations
-        .iter()
-        .map(|path| &path.finalization)
-        .collect::<Vec<_>>();
-    let outputs = ordinary_path_outputs_from_refs(&path_finalizations);
-
-    Ok(GenfmtOrdinaryPathSequence {
-        evaluations,
-        outputs,
-    })
+    evaluate_ordinary_paths(
+        input.path_inputs,
+        input.initial_normalization,
+        |mut path, normalization| {
+            path.current_normalization = normalization;
+            genfmt_ordinary_path_evaluation(path)
+        },
+    )
 }
 
 /// Evaluate setup-based ordinary FEFF GENFMT paths in driver order.
@@ -3102,32 +3134,14 @@ pub fn genfmt_ordinary_path_sequence(
 pub fn genfmt_ordinary_path_sequence_from_setup(
     input: GenfmtOrdinaryPathSequenceFromSetupInput<'_>,
 ) -> Result<GenfmtOrdinaryPathSequence, GenfmtError> {
-    validate_finite_scalar("initial_normalization", input.initial_normalization)?;
-
-    let mut current_normalization = input.initial_normalization;
-    let mut evaluations = Vec::with_capacity(input.path_inputs.len());
-    for path_input in input.path_inputs {
-        let mut path_input = *path_input;
-        path_input.current_normalization = current_normalization;
-        let evaluation = genfmt_ordinary_path_evaluation_from_setup(path_input)?;
-        current_normalization = evaluation
-            .finalization
-            .output_decision
-            .importance
-            .normalization;
-        evaluations.push(evaluation);
-    }
-
-    let path_finalizations = evaluations
-        .iter()
-        .map(|path| &path.finalization)
-        .collect::<Vec<_>>();
-    let outputs = ordinary_path_outputs_from_refs(&path_finalizations);
-
-    Ok(GenfmtOrdinaryPathSequence {
-        evaluations,
-        outputs,
-    })
+    evaluate_ordinary_paths(
+        input.path_inputs,
+        input.initial_normalization,
+        |mut path, normalization| {
+            path.current_normalization = normalization;
+            genfmt_ordinary_path_evaluation_from_setup(path)
+        },
+    )
 }
 
 /// Evaluate driver-backed ordinary FEFF GENFMT paths in driver order.
@@ -3139,28 +3153,86 @@ pub fn genfmt_ordinary_path_sequence_from_setup(
 pub fn genfmt_ordinary_path_sequence_from_driver_setup(
     input: GenfmtOrdinaryPathSequenceFromDriverSetupInput<'_>,
 ) -> Result<GenfmtOrdinaryPathSequence, GenfmtError> {
-    validate_finite_scalar("initial_normalization", input.initial_normalization)?;
+    evaluate_ordinary_paths(
+        input.path_inputs,
+        input.initial_normalization,
+        |mut path, normalization| {
+            path.current_normalization = normalization;
+            genfmt_ordinary_path_evaluation_from_driver_setup(path)
+        },
+    )
+}
 
-    let mut current_normalization = input.initial_normalization;
-    let mut evaluations = Vec::with_capacity(input.path_inputs.len());
-    for path_input in input.path_inputs {
-        let mut path_input = *path_input;
-        path_input.current_normalization = current_normalization;
-        let evaluation = genfmt_ordinary_path_evaluation_from_driver_setup(path_input)?;
-        current_normalization = evaluation
+/// Evaluate a common energy prefix for ordinary paths in FEFF traversal order.
+///
+/// Each path must satisfy [`genfmt_ordinary_path_evaluation_prefix_from_driver_setup`].
+/// The first path still sets an uninitialized normalization even if it is
+/// discarded. Retained amplitudes and phases contain exactly `prefix_len` rows.
+pub fn genfmt_ordinary_path_sequence_prefix_from_driver_setup(
+    input: GenfmtOrdinaryPathSequenceFromDriverSetupInput<'_>,
+    prefix_len: usize,
+) -> Result<GenfmtOrdinaryPathSequence, GenfmtError> {
+    evaluate_ordinary_paths(
+        input.path_inputs,
+        input.initial_normalization,
+        |mut path, normalization| {
+            path.current_normalization = normalization;
+            genfmt_ordinary_path_evaluation_prefix_from_driver_setup(path, prefix_len)
+        },
+    )
+}
+
+fn evaluate_ordinary_paths<T: Copy + Sync>(
+    mut paths: &[T],
+    mut normalization: Real,
+    evaluate: impl Fn(T, Real) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> + Sync,
+) -> Result<GenfmtOrdinaryPathSequence, GenfmtError> {
+    validate_finite_scalar("initial_normalization", normalization)?;
+    let mut evaluations = Vec::with_capacity(paths.len());
+
+    // genfmt_path_importance preserves a positive xportx. Otherwise the first
+    // path sets it to its absolute importance (even if discarded) or fails
+    // on zero, so all later paths share the same positive normalization.
+    if normalization <= 0.0
+        && let Some((&first, rest)) = paths.split_first()
+    {
+        let evaluation = evaluate(first, normalization)?;
+        normalization = evaluation
             .finalization
             .output_decision
             .importance
             .normalization;
         evaluations.push(evaluation);
+        paths = rest;
     }
 
-    let path_finalizations = evaluations
-        .iter()
-        .map(|path| &path.finalization)
-        .collect::<Vec<_>>();
-    let outputs = ordinary_path_outputs_from_refs(&path_finalizations);
+    let workers = if cfg!(target_arch = "wasm32") || paths.len() < 2 {
+        1
+    } else {
+        rayon::current_num_threads()
+    };
+    if workers == 1 {
+        for &path in paths {
+            evaluations.push(evaluate(path, normalization)?);
+        }
+    } else {
+        // Allow work stealing across paths of unequal cost while bounding
+        // temporary storage and speculative work after a failed path.
+        let mut results = Vec::new();
+        for batch in paths.chunks(8 * workers) {
+            batch
+                .into_par_iter()
+                .map(|&path| evaluate(path, normalization))
+                .collect_into_vec(&mut results);
+            // Indexed collection preserves FEFF order, including which error wins.
+            for result in results.drain(..) {
+                evaluations.push(result?);
+            }
+        }
+    }
 
+    let outputs =
+        ordinary_path_outputs_from_refs(evaluations.iter().map(|path| &path.finalization));
     Ok(GenfmtOrdinaryPathSequence {
         evaluations,
         outputs,
@@ -3203,26 +3275,27 @@ pub fn genfmt_ordinary_driver_output(
 pub fn genfmt_ordinary_path_outputs(
     input: GenfmtOrdinaryPathOutputsInput<'_>,
 ) -> GenfmtOrdinaryPathOutputs {
-    ordinary_path_outputs_from_refs(&input.path_finalizations.iter().collect::<Vec<_>>())
+    ordinary_path_outputs_from_refs(input.path_finalizations.iter())
 }
-fn ordinary_path_outputs_from_refs(
-    paths: &[&GenfmtOrdinaryPathFinalization],
+
+fn ordinary_path_outputs_from_refs<'a>(
+    paths: impl ExactSizeIterator<Item = &'a GenfmtOrdinaryPathFinalization>,
 ) -> GenfmtOrdinaryPathOutputs {
-    let input = paths;
-    let path_summaries = input
-        .iter()
-        .map(|path| path.output_decision.summary)
-        .collect::<Vec<_>>();
-    let retained_paths = input
-        .iter()
-        .filter_map(|path| path.output_decision.retained_output.clone())
-        .collect::<Vec<_>>();
-    let final_normalization = input
-        .last()
-        .map(|path| path.output_decision.importance.normalization);
+    let examined_path_count = paths.len();
+    let mut path_summaries = Vec::with_capacity(examined_path_count);
+    let mut retained_paths = Vec::new();
+    let mut final_normalization = None;
+    for path in paths {
+        let decision = &path.output_decision;
+        path_summaries.push(decision.summary);
+        if let Some(output) = &decision.retained_output {
+            retained_paths.push(output.clone());
+        }
+        final_normalization = Some(decision.importance.normalization);
+    }
 
     GenfmtOrdinaryPathOutputs {
-        examined_path_count: input.len(),
+        examined_path_count,
         retained_path_count: retained_paths.len(),
         final_normalization,
         path_summaries,
@@ -4640,12 +4713,12 @@ fn genfmt_path_potential_index(
     Ok(path_potential_indices[leg_index])
 }
 
-fn genfmt_phase_shifts_for_potential(
-    phase_shifts: ArrayView2<'_, Complex>,
+fn genfmt_phase_shifts_for_potential<'a>(
+    phase_shifts: ArrayView2<'a, Complex>,
     signed_angular_offset: usize,
     potential_index: usize,
     angular_limit: usize,
-) -> Result<Array1<Complex>, GenfmtError> {
+) -> Result<ArrayView1<'a, Complex>, GenfmtError> {
     if signed_angular_offset < angular_limit {
         return Err(GenfmtError::TableAxisTooShort {
             table: "phase_shifts",
@@ -4673,13 +4746,14 @@ fn genfmt_phase_shifts_for_potential(
         potential_index + 1,
     )?;
 
-    let output_len = checked_double_plus_one("angular_limit", angular_limit)?;
-    let mut centered = Array1::<Complex>::zeros(output_len);
-    for output_index in 0..output_len {
-        let source_row = signed_angular_offset + output_index - angular_limit;
-        centered[output_index] =
-            table_complex_entry(phase_shifts, "phase_shifts", source_row, potential_index)?;
+    let start = signed_angular_offset - angular_limit;
+    // Keep the original finite-value checks and source coordinates. The
+    // scattering kernel accepts the centered column with its original stride.
+    for row in start..=max_row {
+        table_complex_entry(phase_shifts, "phase_shifts", row, potential_index)?;
     }
+    let mut centered = phase_shifts.index_axis_move(Axis(1), potential_index);
+    centered.slice_axis_inplace(Axis(0), Slice::from(start..=max_row));
     Ok(centered)
 }
 

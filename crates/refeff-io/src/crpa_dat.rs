@@ -562,13 +562,13 @@ pub fn crpa_dat_lossless_string(data: &CrpaDatLosslessData) -> Result<String> {
 /// Write FEFF `crpa.dat` text to a file.
 pub fn write_crpa_dat(path: impl AsRef<Path>, data: &CrpaDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, crpa_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, crpa_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `crpa.dat` text from a file.
 pub fn read_crpa_dat(path: impl AsRef<Path>) -> Result<CrpaDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_crpa_dat(&text)
 }
 
@@ -679,14 +679,11 @@ fn validate_crpa_dat(data: &CrpaDatData) -> Result<()> {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::CrpaDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::CrpaDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite(field: &'static str, value: f64) -> Result<()> {
@@ -705,7 +702,7 @@ fn invalid_crpa_dat(field: &'static str, message: impl Into<String>) -> IoError 
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

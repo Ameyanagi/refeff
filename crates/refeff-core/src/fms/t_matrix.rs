@@ -1,4 +1,23 @@
 use super::*;
+use std::collections::HashMap;
+
+// Compact and Hubbard scattering conserve atom, l and m + spin. Index
+// actual rows so partial, reordered and repeated state lists still work.
+fn spin_block(state: StateKet) -> (usize, usize, isize) {
+    (
+        state.atom,
+        state.angular_momentum,
+        state.magnetic + state.spin as isize,
+    )
+}
+
+fn spin_blocks(states: &[StateKet]) -> HashMap<(usize, usize, isize), Vec<usize>> {
+    let mut blocks = HashMap::<_, Vec<usize>>::with_capacity(states.len());
+    for (row, &state) in states.iter().enumerate() {
+        blocks.entry(spin_block(state)).or_default().push(row);
+    }
+    blocks
+}
 
 /// Port of the FEFF FMS single-site T-matrix branch.
 ///
@@ -149,6 +168,12 @@ pub fn fms_t_matrix_element(input: FmsTMatrixInput<'_>) -> Result<Complex32, Fms
 pub fn fms_t_matrix_table(input: FmsTMatrixTableInput<'_>) -> Result<Array2<Complex32>, FmsError> {
     ensure_spin_channels(input.spin_channels)?;
     let mut table = Array2::zeros((input.spin_channels, input.states.len()).f());
+    let blocks = (input.spin_channels == 2).then(|| spin_blocks(input.states));
+    // Scalar phases depend only on the potential and angular shell. Cache
+    // just the occupied entries so unused phase slots need not be valid.
+    let (_, signed_l, potentials) = input.phase_shifts.dim();
+    let mut scalar = (input.spin_channels == 1 && input.spin_selector == 0)
+        .then(|| Array2::from_elem((potentials, signed_l / 2 + 1), None));
 
     for (column, &first) in input.states.iter().enumerate() {
         ensure_state_spin(first.spin, input.spin_channels)?;
@@ -156,7 +181,14 @@ pub fn fms_t_matrix_table(input: FmsTMatrixTableInput<'_>) -> Result<Array2<Comp
         ensure_atom_table_index(atom, input.atoms.len())?;
         let potential = checked_phase_potential(input.atoms[atom].potential, input.phase_shifts)?;
 
-        table[(0, column)] = fms_t_matrix_element(FmsTMatrixInput {
+        let slot = scalar
+            .as_mut()
+            .and_then(|values| values.get_mut((potential, first.angular_momentum)));
+        if let Some(&mut Some(value)) = slot {
+            table[(0, column)] = value;
+            continue;
+        }
+        let diagonal = fms_t_matrix_element(FmsTMatrixInput {
             first,
             second: first,
             spin_channels: input.spin_channels,
@@ -165,9 +197,14 @@ pub fn fms_t_matrix_table(input: FmsTMatrixTableInput<'_>) -> Result<Array2<Comp
             phase_shifts: input.phase_shifts,
             spin_orbit: input.spin_orbit,
         })?;
+        table[(0, column)] = diagonal;
+        if let Some(slot) = slot {
+            *slot = Some(diagonal);
+        }
 
-        if input.spin_channels == 2 {
-            for &second in input.states {
+        if let Some(blocks) = &blocks {
+            for &row in &blocks[&spin_block(first)] {
+                let second = input.states[row];
                 if second == first {
                     continue;
                 }
@@ -344,6 +381,7 @@ pub fn fms_hubbard_t_matrix_table(
 ) -> Result<Array2<Complex32>, FmsError> {
     ensure_spin_channels(input.spin_channels)?;
     let mut table = Array2::zeros((input.states.len(), input.states.len()).f());
+    let blocks = spin_blocks(input.states);
 
     for (column, &second) in input.states.iter().enumerate() {
         ensure_state_spin(second.spin, input.spin_channels)?;
@@ -359,7 +397,8 @@ pub fn fms_hubbard_t_matrix_table(
         }
         let potential = checked_potential(input.atoms[atom].potential, potential_count - 1)?;
 
-        for (row, &first) in input.states.iter().enumerate() {
+        for &row in &blocks[&spin_block(second)] {
+            let first = input.states[row];
             table[(row, column)] = fms_hubbard_t_matrix_element(FmsHubbardTMatrixInput {
                 first,
                 second,

@@ -30,7 +30,7 @@ fn write_type2_a2f_info_sidecar(
     coupling: &refeff_core::DmdwPhononCoupling,
 ) -> Result<()> {
     let dym_path = work_dir.join(&calculation.dym_file);
-    if !dym_path.is_file() {
+    if !dym_path.is_artifact() {
         return Ok(());
     }
 
@@ -75,7 +75,7 @@ fn write_type2_a2f_info_sidecar(
 
 fn write_type2_self_energy_sidecars(work_dir: &Path, calculation: &DmdwCalculation) -> Result<()> {
     let a2f_info_path = work_dir.join("dmdw_a2f.info");
-    if !a2f_info_path.is_file() {
+    if !a2f_info_path.is_artifact() {
         return Ok(());
     }
 

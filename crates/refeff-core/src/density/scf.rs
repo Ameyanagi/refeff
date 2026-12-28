@@ -56,8 +56,14 @@ pub fn update_scf_density_potential(
 pub fn run_pot_scf_iteration(
     input: PotScfIterationInput<'_>,
 ) -> Result<PotScfIteration, DensityError> {
+    finish_scf_iteration(input, run_pot_scf_contour(input.contour)?)
+}
+
+fn finish_scf_iteration(
+    input: PotScfIterationInput<'_>,
+    mut contour: PotScfContourRun,
+) -> Result<PotScfIteration, DensityError> {
     let contour_input = input.contour;
-    let mut contour = run_pot_scf_contour(contour_input)?;
     if contour.status == PotScfContourRunStatus::NeedsMoreSourcePoints {
         return Ok(PotScfIteration {
             status: PotScfIterationStatus::NeedsMoreSourcePoints,
@@ -280,24 +286,51 @@ pub fn finish_pot_scf_outer_iteration(
 pub fn advance_pot_scf_state(
     input: PotScfStateAdvanceInput<'_>,
 ) -> Result<PotScfStateAdvance, DensityError> {
-    let iteration = run_pot_scf_iteration(PotScfIterationInput {
-        contour: input.contour,
-        iteration: input.iteration,
-        accelerator: input.accelerator,
-        coulomb_mode: input.coulomb_mode,
-        repeat_on_bad_counts: input.repeat_on_bad_counts,
-        expected_valence_occupancy: input.expected_valence_occupancy,
-        norman_radii: input.norman_radii,
-        norman_charges: input.state.norman_charges.view(),
-        overlapped_valence_density: input.state.overlapped_valence_density.view(),
-        workspace: &input.state.workspace,
-        overlapped_density: input.state.overlapped_density.view(),
-        atom_positions: input.atom_positions,
-        representative_atoms: input.representative_atoms,
-        atom_potentials: input.atom_potentials,
-        atomic_numbers: input.atomic_numbers,
-        coulomb_potential: input.state.coulomb_potential.view(),
-    })?;
+    finish_scf_state(input, run_pot_scf_contour(input.contour)?)
+}
+
+impl PotScfStateAdvance {
+    /// Continue an unfinished adaptive SCMT contour on the same iteration and
+    /// radial grid. Supply only the new source rows, starting at the previously
+    /// requested energy. Density mixing still occurs once, after bracketing.
+    pub fn extend_contour(
+        mut self,
+        input: PotScfStateAdvanceInput<'_>,
+    ) -> Result<Self, DensityError> {
+        let contour = valence::integrate_contour_rows(input.contour, Some(self.iteration.contour))?;
+        if contour.status == PotScfContourRunStatus::NeedsMoreSourcePoints {
+            self.iteration.contour = contour;
+            return Ok(self);
+        }
+        finish_scf_state(input, contour)
+    }
+}
+
+fn finish_scf_state(
+    input: PotScfStateAdvanceInput<'_>,
+    contour: PotScfContourRun,
+) -> Result<PotScfStateAdvance, DensityError> {
+    let iteration = finish_scf_iteration(
+        PotScfIterationInput {
+            contour: input.contour,
+            iteration: input.iteration,
+            accelerator: input.accelerator,
+            coulomb_mode: input.coulomb_mode,
+            repeat_on_bad_counts: input.repeat_on_bad_counts,
+            expected_valence_occupancy: input.expected_valence_occupancy,
+            norman_radii: input.norman_radii,
+            norman_charges: input.state.norman_charges.view(),
+            overlapped_valence_density: input.state.overlapped_valence_density.view(),
+            workspace: &input.state.workspace,
+            overlapped_density: input.state.overlapped_density.view(),
+            atom_positions: input.atom_positions,
+            representative_atoms: input.representative_atoms,
+            atom_potentials: input.atom_potentials,
+            atomic_numbers: input.atomic_numbers,
+            coulomb_potential: input.state.coulomb_potential.view(),
+        },
+        contour,
+    )?;
 
     let outer = finish_pot_scf_outer_iteration(PotScfOuterIterationInput {
         iteration_result: &iteration,

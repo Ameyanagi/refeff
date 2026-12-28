@@ -11,8 +11,10 @@ It is derived from FEFF10 by translating and adapting its implementation to
 safe Rust; it is not an independent or clean-room reimplementation. It reads
 the same `feff.inp` input FEFF10 does and reproduces FEFF10's module pipeline
 and file formats (`pot.bin`, `phase.bin`, `xmu.dat`, `chi.dat`, ...), using
-`ndarray` for numerical arrays and `faer` for linear algebra, with no `unsafe`
-code and no dependency on a Fortran toolchain at runtime.
+`ndarray` for numerical arrays and `faer` for linear algebra. The Rust
+implementation forbids unsafe code and runs without a Fortran toolchain.
+Apple Silicon builds use the system Accelerate framework for large matrix
+products. Native builds can also enable GPU scattering with `--features gpu`.
 
 The port tracks the FEFF10 source repository and revision recorded in
 [`compatibility/feff10.json`](compatibility/feff10.json). The local `feff10/`
@@ -71,6 +73,112 @@ See `crates/refeff-engine/examples/full_run.rs` for a scripted end-to-end exampl
 and `crates/refeff-io/examples/` for reading `feff.inp` and `xmu.dat`
 programmatically.
 
+## Fresh XANES and LDOS runs
+
+Use a new output directory and the default `auto` solver for a fresh run.
+The GPU feature enables both automatic selection and explicit GPU mode.
+
+```sh
+cargo build --release --locked -p refeff-cli --bin refeff --features gpu
+target/release/refeff run -i feff.inp -o run/fresh --existing error \
+  --threads 8 --in-memory --fms-backend auto --verbose
+```
+
+`--in-memory` stages the FEFF handoffs in RAM and writes the complete file
+set after the calculation succeeds. The input and external files it refers
+to must remain accessible. Existing nonempty trees under `--existing reuse`
+and runs with `REFEFF_CACHE=provenance` use disk-backed execution. Use a
+fresh directory for each solver comparison to exclude prior stage outputs.
+
+All modes keep FEFF10's energy grid, angular cutoffs and SCF criteria.
+FEFF10's real-space `gglu` uses single-precision complex numbers. The
+accelerated solvers use the same precision. Double-precision stages retain
+their precision. Factorization order can change low digits.
+
+| `--fms-backend` | Real-space LU policy |
+| --- | --- |
+| `auto` | Use symmetry, angular elimination and blocked LU where applicable. GPU builds can also verify large reduced systems on the device. |
+| `dense` | Use the original full CPU LU factorization to isolate the effect of the solver. |
+| `gpu` | Also batch eligible compact single-spin solves with 288–2,048 states on the GPU. Other solves follow `auto`. |
+
+All three modes reuse identical directions and radial shells within the
+calculation. The radial table keeps up to four distinct shells per atom
+on average. If pair-specific damping exceeds this limit, uniform angular
+shells can still share the magnetic sums. Each pair keeps its original
+Debye–Waller factor. Disordered clusters with complete s, p and d shells
+can share up to 128 MiB of packed rotations across energies. The solver
+deducts that storage once from the sweep's memory budget. A general pair
+calculation covers the other cases.
+
+When a few sites break crystal symmetry, `auto` can solve a symmetric
+reference system and restore the actual potentials and couplings with a
+matrix correction. At a clipped boundary it can either solve for the
+exterior sites separately or complete a nearly full orbit with auxiliary
+states. These states have zero final scattering. The residual check uses
+only the original cluster, including every physical row.
+
+For asymmetric systems with at least 720 states, at most 16 requested
+columns and weak scattering in the outer d or f shell, `auto` can factor
+the lower angular channels once per energy. It solves the remaining
+equations using up to 12 generalized conjugate residual steps on the
+Schur complement. The solution includes all channels. A failed check
+triggers full-size LU for that energy.
+
+For large clusters the solver can assemble only the rows needed for the
+reduced systems and verify the solution in panels. With `--features gpu`,
+both `auto` and `gpu` can offload verification products for eligible
+uniform systems with at least 3,072 states. With nine angular states per
+site and nine requested columns, the GPU checks every third energy while
+the CPU checks the others. With 16 states per site and 16 columns,
+memory-limited sweeps can use the GPU for every energy. Omit the build
+feature for CPU-only use. The SCF step for DANES, FPRIME and COMPTON
+always uses full CPU LU because these spectra are sensitive to SCF rounding.
+
+On Apple Silicon, CPU LU can use Accelerate to update the trailing matrix
+after each pivoted panel. Eligible reduced blocks start at order 192.
+Full-size compact systems without a symmetry reduction use this approach
+at order 384 and above. Both paths retain single-complex arithmetic.
+
+Symmetry, angular, blocked LU and GPU solves check **every requested column** against
+the original scattering equations. For each column the residual norm must
+be at most 32 single-precision epsilons times the combined norm of the
+right-hand side and solution. A second limit of 128 epsilons times the
+right-hand side norm guards against large solutions near resonances.
+A failed GPU product check is repeated on the CPU. For symmetry solves
+with at least 384 states, a residual within twice both limits can trigger
+up to two minimum-residual corrections. Full-size blocked LU can reuse
+its factors for one refinement when a residual is within eight times
+both limits. After either correction, a fresh product must pass both
+original limits for every column. If verification fails, the original CPU
+LU solver recomputes that energy.
+
+The GPU path requires a native Metal or Vulkan adapter with subgroup and
+mappable primary buffer support. An explicit GPU request reports missing
+features or hardware at startup. A device error during a sweep redirects the
+remaining work to the CPU. Use `--verbose` or `--json` to see accepted
+systems and retries for symmetry reduction (`fms_symmetry`), angular
+elimination (`fms_schur`), full-size blocked LU (`fms_blocked_lu`) and GPU
+solves (`fms_gpu`). GPU diagnostics
+include the device name and separate counts for verification products.
+
+```sh
+target/release/refeff run -i feff.inp -o run/gpu --existing error \
+  --threads 8 --in-memory --fms-backend gpu --verbose
+```
+
+For symmetric clusters, factoring smaller CPU systems can be faster than
+sending the full systems to a GPU. Measure both on the intended input.
+
+For reciprocal-space calculations, the KKR solver keeps all sites in the
+lattice operator. It solves only the columns of the Green function needed
+by POT or the absorber and accumulates them in the original k-point order.
+A sweep over three or more energies can reuse the direct phases and
+reciprocal harmonics at each k-point. The geometry cache has a 128 MiB
+budget per mesh. Each energy keeps its own cutoff and Ewald factors.
+The direct sum skips a tail only when every remaining addition would
+round to the current double-precision value. The real-space backend
+setting does not affect this calculation.
+
 ## Embedding architecture
 
 The workspace separates computation from command-line concerns:
@@ -89,13 +197,13 @@ CI checks this dependency boundary with `cargo tree`.
 Embedded EXAFS consumers can also exclude the full/XANES scheduler:
 
 ```toml
-refeff = { version = "0.4.0", default-features = false, features = ["exafs"] }
+refeff = { version = "0.5.0", default-features = false, features = ["exafs"] }
 ```
 
 The `full` feature remains the default for compatibility. `sfconv` is additive
 and optional in a reduced build. Known modules outside the selected feature
-set return a typed feature-disabled error. The next typed-output,
-cancellation, and memory-native phases are tracked in
+set return a typed feature-disabled error. For the current typed outputs,
+cancellation support and remaining embedding work, see
 [`docs/EMBEDDING_ROADMAP.md`](docs/EMBEDDING_ROADMAP.md).
 
 ## WebAssembly
@@ -153,13 +261,19 @@ file directly rather than a pipeline handoff.
 generation) sits ahead of this table and is always available; it is the
 foundation every module above builds on.
 
-The current compatibility inventory closes all 98 tracked rows. The canonical
-fresh `XANES/BN` workflow now completes from `feff.inp` with approximately
-`1–2e-5` relative L2 parity against FEFF. The decisive final corrections were
-POT's independent-center FMS slot-zero layout and saved SCMT retry state,
-FEFF's frozen `sqrt(rhoint)` plasmon value, raw-Hartree `emu` plus the
-`ixc0`-versus-`ixc` XSPH selector split, and FMS reversed-axis rotations built
-from the original vectors.
+The current compatibility inventory closes all 98 tracked rows. On the
+standard `XANES/BN` example, a fresh eight-worker `auto` run on an Apple M4
+had a worst column relative L2 error of **1.58 × 10⁻⁵ for XANES** and
+**2.66 × 10⁻⁶ for LDOS** against FEFF10. The LDOS check covers all 101
+energies at all three centers. Some individual values still differ by more
+than one part per million. See the [per-file results and precision
+criteria](docs/FRESH_PERFORMANCE.md#bn-accuracy-against-feff10).
+
+The calculation preserves independent-center FMS indexing, the SCMT retry
+state, the frozen `sqrt(rhoint)` plasmon value, the XSPH exchange selectors
+and the original vectors for reversed-axis rotations. POT follows FEFF10's
+contour rounding and retains its normalized radial solution through the
+Norman sphere. LDOS applies its own continuation beyond the matching index.
 
 Other closure work includes bundled OPCONS `epsdb` generation for Z=1 through
 Z=99, external `bphl.dat` support for broadened Hedin-Lundqvist exchange, XSPH
@@ -279,6 +393,103 @@ when it has been built. The `refeff-io` benchmark uses
 `feff10/examples/EXAFS/Cu/feff.inp` when the reference tree is present and
 falls back to a small embedded Cu input otherwise.
 
+### Comparing individual modules
+
+Build the timing driver on both revisions. Save the first executable before
+building the second. The benchmark reads native handoffs in
+`reference-work/golden` and runs every module in a fresh temporary directory.
+If the older tree predates the driver, copy
+[`time_module.rs`](crates/refeff-engine/examples/time_module.rs) into its
+`crates/refeff-engine/examples` directory. For a tree with only the original
+CPU solver, remove the `FmsBackend` import and replace the backend selection
+and options construction with `let options = ExecutionOptions::default();`.
+That driver will ignore the second command-line argument.
+
+```sh
+cargo build --release --locked -p refeff-engine --example time_module
+cp target/release/examples/time_module target/time_module_before
+# Switch to the updated sources and rebuild the example.
+cargo build --release --locked -p refeff-engine --example time_module
+python3 scripts/benchmark-modules.py --before target/time_module_before \
+  --after target/release/examples/time_module --threads 4 --samples 3 \
+  --backend dense --output target/module-comparison.json
+```
+
+Use `--modules pot fms ldos` to profile a subset. The driver alternates build
+order, records module wall time and process CPU time, and fails on changed
+output bytes or item counts. The report separates changes between builds
+(`after_changes_sha256`) from variation within a build (`non_repeatable`).
+The default `auto` can change low digits in a reduced solve. Even `dense`
+includes the POT integration fixes, so comparing against an older release
+can report changes in the potential. Check those against FEFF10.
+On macOS, add `--instructions` to collect retired
+CPU instructions with `/usr/bin/time -l`, including process startup. This
+also adds the timing utility's overhead to process CPU time.
+The benchmark covers the 24 registered engine modules,
+including MKGTR and SELF. The standalone converter has its own CLI tests.
+BAND and COMPTON use reduced grids. FULLSPECTRUM starts from a synthetic
+2,000-point dielectric table. RIXS exercises map recovery and EELS-MDFF
+uses the Cu polarization spectra. These comparisons detect changes from the
+baseline build. Run the native parity checks separately to quantify agreement
+with FEFF10.
+
+### Comparing fresh calculations with FEFF10
+
+See the [fresh calculation measurements and reproduction instructions](docs/FRESH_PERFORMANCE.md)
+for per-input timings, numerical error and GPU usage. The report distinguishes
+speedup over the previous Rust CLI from speedup over serial FEFF10.
+To generate the modified BN and Cu examples, run
+`python3 scripts/prepare-fresh-examples.py --output target/fresh-inputs`.
+
+With the original sequential executables in `feff10/bin/Seq` and the GPU
+build above, run the following command from the repository root.
+
+```sh
+python3 scripts/benchmark-fresh.py --binary target/release/refeff \
+  --case BN=feff10/examples/XANES/BN/feff.inp \
+  --case Cu=feff10/examples/XANES/Cu/feff.inp \
+  --fortran-bin feff10/bin --backend auto dense gpu --threads 4 --rounds 3 \
+  --output target/fresh.json
+```
+
+Omit `gpu` for a CPU-only build. Include `--baseline PATH` to time an earlier
+Rust executable. For inputs that refer to a CIF or dynamical matrix, add
+`--companion CASE=path/to/file` for each additional input. Use the case name
+from `--case` and the filename referenced by the input. Each variant starts
+with the same files in a new directory. Timing includes startup and publication.
+The script rotates the order, records individual runs and stage timings,
+and compares every numeric column of `xmu.dat`, `chi.dat`, `ldos??.dat` and
+`eels.dat` against FEFF10. Data must be finite, have the same shape and meet
+either relative L2 error ≤ 5 × 10⁻⁵ or absolute RMS error ≤ 5 × 10⁻⁸ per
+column. EELS follows the repository's separate criteria. Energy loss must
+agree to 0.011 eV. Intensities use the larger column norm for relative L2
+and an absolute RMS floor of 10⁻²⁰. Off-diagonal entries also allow for
+single-precision roundoff at the scale of the corresponding diagonal entries.
+The benchmark checks `.feff.error` after each native executable. Some FEFF10
+builds can write a newline into a `gg.bin` header, causing MKGTR to stop with
+status zero. Use `--gg-retries 3` to allow up to three fresh restarts for
+that specific read error. The report lists discarded attempts separately.
+Numerical mismatches always stop the comparison.
+
+### Repeating an unchanged calculation
+
+Enable provenance validation on the first run and use the same command for
+subsequent runs. Keep the build, input, output directory and thread count fixed.
+
+```sh
+REFEFF_CACHE=provenance refeff run -i feff.inp -o out --existing reuse --threads 4
+```
+
+A matching fingerprint lets the engine reuse completed stages after RDINP.
+The default remains semantic validation. Measure cache hits separately from
+fresh calculations. The POT SCF cache uses version 2 because the contour
+constant and radial matching now follow FEFF10. The engine rechecks older
+potentials against the current sources before reusing them. The record
+includes the SCF solver policy, `reciprocal.inp` and the presence of a
+`klist.in` override. If a managed potential cannot be refreshed, execution
+stops before downstream stages can use the old potential. Imported FEFF
+handoffs without a ReFEFF cache record can still be used on their own.
+
 ## License
 
 Copyright interests held by ReFEFF contributors in the Rust port and other
@@ -312,13 +523,46 @@ Without `-C` or module `--output`, handoffs live beside the input.
 For applications, start with `refeff::prelude` and
 [`examples/spectrum.rs`](crates/refeff/examples/spectrum.rs). `Runner` accepts a
 progress sink, cancellation token and monotonic deadline. Cancellation is
-cooperative. Owned Rayon pools honor successive thread settings; ReFEFF faer
-scopes are serialized and restore the prior global policy.
+cooperative. Each active native run has its own Rayon pool and passes the
+worker count directly to faer. A runner keeps one idle pool for later calls
+and clears the per-run state between calculations. Independent runs can overlap.
+Choose thread counts that fit the available cores and give concurrent file
+runs separate output directories.
 
-Memory runs can select returned files with `ArtifactSelection`, and expose
-`MemoryRunResult::spectra` as typed chi/xmu tables and `paths` as a typed path table. Ordinary EXAFS with
-`ArtifactSelection::None` can return typed final spectra without formatting
-chi/xmu text. Other stage handoffs still use a private temporary workspace.
+`Runner::run_in_memory` keeps FEFF-format files and comparison scratch in a
+private RAM workspace. Supply the root input and relative includes through
+`MemoryRunRequest`. Select returned files with `ArtifactSelection`.
+`MemoryRunResult::spectra` and `paths` expose typed results. Ordinary EXAFS
+with `ArtifactSelection::None` can return typed final spectra without
+formatting chi/xmu text. File callers can opt into RAM staging with
+`Runner::with_memory_staging`. Both APIs support `Runner::with_fms_backend`.
+
+To time five independent RAM workspaces on one eight-thread runner, use
+the example below. Pass `typed` in place of `memory` to omit returned files.
+The output argument is unused in both modes.
+
+```sh
+cargo run --release --locked -p refeff --example benchmark -- \
+  feff10/examples/XANES/BN/feff.inp unused memory 8 5
+```
+
+For ordinary EXAFS fitting with fixed electronic and polarization inputs,
+build a `refeff_io::GenfmtOrdinaryPathPlan` once. Call `path_setup` and
+`transition_matrices` for each new geometry. The
+[ordinary paths example](crates/refeff-io/examples/ordinary_paths.rs) runs
+the path loop against the supplied Cu reference data.
+
+```sh
+cargo run --release --locked -p refeff-io --example ordinary_paths -- \
+  reference-work/golden/EXAFS/Cu main 40
+```
+
+Use `main` for the main energy grid or `full` for every row in `phase.bin`.
+The single-path and sequence prefix functions require full-size input arrays
+and a prefix covering at least the active rows used to rank paths. They keep
+FEFF's path order and normalization. They skip numerical evaluation of the
+omitted rows, so errors confined to those rows may go undetected. The CLI
+continues to evaluate the full grid when writing ordinary EXAFS files.
 
 See [the improvement record](docs/IMPROVEMENTS_2026-09.md) for cache policy,
 compatibility evidence, measurement commands and validation scope.

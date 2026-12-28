@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -54,7 +55,7 @@ pub(crate) fn has_cached_eels_output(work_dir: &Path) -> Result<bool> {
 /// from source spectra.
 pub(crate) fn has_completed_eels_output(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("eels.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -64,7 +65,7 @@ pub(crate) fn has_completed_eels_output(work_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let output_path = work_dir.join("eels.dat");
-    if output_path.is_file() && read_eels_dat(&output_path).is_ok() {
+    if output_path.is_artifact() && read_eels_dat(&output_path).is_ok() {
         if validate_declared_eels_source_handoffs(work_dir, &input).is_err() {
             return Ok(false);
         }
@@ -76,7 +77,7 @@ pub(crate) fn has_completed_eels_output(work_dir: &Path) -> Result<bool> {
 /// Whether FEFF EELS can generate `eels.dat` from source-backed spectra.
 pub(crate) fn has_supported_eels_source_handoff(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("eels.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -104,7 +105,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     }
 
     let output_path = work_dir.join("eels.dat");
-    if output_path.is_file() {
+    if output_path.is_artifact() {
         match read_eels_dat(&output_path)
             .with_context(|| format!("failed to read {}", output_path.display()))
         {
@@ -231,7 +232,9 @@ fn has_supported_eels_source_handoff_for_input(work_dir: &Path, input: &EelsInpu
         return false;
     };
     indices.into_iter().all(|index| {
-        work_dir.join(eels_source_filename(prefix, index)).is_file()
+        work_dir
+            .join(eels_source_filename(prefix, index))
+            .is_artifact()
             && read_eels_source(work_dir, input, index).is_ok()
     })
 }
@@ -250,7 +253,7 @@ pub(crate) fn validate_declared_eels_source_handoffs(
     };
     for index in indices {
         let path = work_dir.join(eels_source_filename(prefix, index));
-        if path.is_file() {
+        if path.is_artifact() {
             read_eels_source(work_dir, input, index)
                 .with_context(|| format!("failed to validate {}", path.display()))?;
         }
@@ -672,7 +675,7 @@ fn eels_column_header(input: &EelsInput) -> &'static str {
 
 fn read_input(work_dir: &Path) -> Result<EelsInput> {
     let input_path = work_dir.join("eels.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     EelsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -683,7 +686,7 @@ fn write_cached_output(path: &Path, data: &EelsDatData) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -692,7 +695,7 @@ fn write_optional_module_log(path: &Path) -> Result<()> {
 }
 
 fn write_optional_magic_dat(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -706,14 +709,14 @@ fn write_magic_output(path: &Path, data: &EelsMagicDatData) -> Result<()> {
 
 fn write_optional_gos_dat(work_dir: &Path) -> Result<()> {
     let gos1_path = work_dir.join("gos1.txt");
-    if gos1_path.is_file() {
+    if gos1_path.is_artifact() {
         let data = read_eels_gos1_dat(&gos1_path)
             .with_context(|| format!("failed to read {}", gos1_path.display()))?;
         write_eels_gos1_dat(&gos1_path, &data)
             .with_context(|| format!("failed to write {}", gos1_path.display()))?;
     }
     let gos2_path = work_dir.join("gos2.txt");
-    if gos2_path.is_file() {
+    if gos2_path.is_artifact() {
         let data = read_eels_gos2_dat(&gos2_path)
             .with_context(|| format!("failed to read {}", gos2_path.display()))?;
         write_eels_gos2_dat(&gos2_path, &data)
@@ -743,7 +746,7 @@ fn write_generated_module_log(
     gos: Option<&(EelsGos1DatData, EelsGos2DatData)>,
 ) -> Result<()> {
     let path = work_dir.join("logeels.dat");
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(&path);
     }
     let mut lines = vec![

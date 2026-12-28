@@ -275,13 +275,13 @@ pub fn parse_spring_inp(text: &str) -> Result<SpringInput> {
 /// Write FEFF `spring.inp` text to a file.
 pub fn write_spring_inp(path: impl AsRef<Path>, input: &SpringInput) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, spring_inp_string(input)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, spring_inp_string(input)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `spring.inp` text from a file.
 pub fn read_spring_inp(path: impl AsRef<Path>) -> Result<SpringInput> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_spring_inp(&text)
 }
 

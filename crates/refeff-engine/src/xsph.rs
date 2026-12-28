@@ -1,9 +1,11 @@
 #![allow(clippy::too_many_arguments)]
 
+use refeff_io::fs::WorkspacePath as _;
 use std::{
     fmt::Write as _,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +13,7 @@ use ndarray::{
     Array1, Array2, Array3, Array4, Array5, ArrayView1, ArrayView2, ArrayView3, Axis, Slice,
 };
 use num_complex::Complex64;
+use rayon::prelude::*;
 use refeff_core::xsph::{
     XsphPhaseRadialHeaderInput, XsphPhaseRadialIndicesInput, XsphPhaseRadialOutputInput,
     XsphRhorrpPhaseEnergyMeshInput, XsphTdldaChannelBasis, XsphTdldaChannelBasisInput,
@@ -23,27 +26,28 @@ use refeff_core::{
     FovrgDiracSolverInput, FovrgInitialPhotoelectronInput, FovrgOrbitalSetupInput, LOUCKS_DELTA,
     ManyPoleSelfEnergyInput, MuffinTinInterstitialParametersInput, MuffinTinOverlapNeighbor,
     PotentialGridInput, XCPOT_MPSE_GRID_POINTS, XcpotFermiCache, XcpotInput,
-    XcpotManyPoleDensityGridInput, XcpotManyPoleSelfEnergyInput, XcpotResult, XsphAxafsInput,
-    XsphEmptyCellPhaseInput, XsphError, XsphHubbardPhaseAssignmentInput,
-    XsphHubbardPhasePotentialInput, XsphJasOrthogonalityCorrectionInput,
-    XsphJasPhaseEnergyMeshInput, XsphJasRadialCrossIntegralInput, XsphJasRadialIntegralInput,
-    XsphNrixsTransitionIndicesInput, XsphPhaseAngularLimitInput, XsphPhaseChannelPlanInput,
-    XsphPhaseCutoffInput, XsphPhaseEnergyDecision, XsphPhaseEnergyMesh84Input,
-    XsphPhaseEnergySetupInput, XsphPhaseGridPreparation, XsphPhaseGridPreparationInput,
-    XsphPhasePlasmonPoleSetup, XsphPhasePlasmonPoleSetupInput, XsphPhaseUserGridInput,
-    XsphPhaseUserGridKind, XsphPhaseUserGridMinimum, XsphPhaseUserGridRecord,
-    XsphPhaseUserRegularGrid, XsphRadialIntegralInput, XsphRadialIntegralMode,
-    XsphTdldaAngularKernel, XsphTdldaAngularKernelInput, XsphTdldaBroadenedChannelSpectra,
-    XsphTdldaChannelBroadeningInput, XsphTdldaChannelMultipliers, XsphTdldaChannelMultipliersInput,
-    XsphTdldaChannelSpectraInput, XsphTdldaCoulombFields, XsphTdldaCoulombFieldsInput,
-    XsphTdldaDirectKernel, XsphTdldaDirectKernelInput, XsphTdldaEnergyRows,
-    XsphTdldaEnergyRowsInput, XsphTdldaNonlocalExchangeInput,
-    XsphTdldaProjectorOrthogonalizationInput, XsphTdldaProjectorSelector, XsphTdldaRadialKernel,
-    XsphTdldaRadialKernelInput, XsphTdldaRawResponse, XsphTdldaRawResponseInput,
-    XsphTdldaResponseConditioningInput, XsphTdldaRowWaveNumbers, XsphTdldaRowWaveNumbersInput,
-    XsphTdldaScreenedDipoleInput, XsphTdldaWeightedResponse, XsphTdldaWeightedResponseInput,
-    XsphTdldaXmuChannelInput, XsphTdldaXsedgeRowsInput, XsphThermalPhaseEnergyMeshInput,
-    XsphTransitionMultipole, XsphXrayBesselTableInput, XsphXsectBcoefNonstandardEnergyRowInput,
+    XcpotManyPoleDensityGridInput, XcpotManyPoleSelfEnergyInput, XcpotReferenceShift,
+    XsphAxafsInput, XsphEmptyCellPhaseInput, XsphError, XsphHubbardPhaseAssignment,
+    XsphHubbardPhaseAssignmentInput, XsphHubbardPhasePotentialInput,
+    XsphJasOrthogonalityCorrectionInput, XsphJasPhaseEnergyMeshInput,
+    XsphJasRadialCrossIntegralInput, XsphJasRadialIntegralInput, XsphNrixsTransitionIndicesInput,
+    XsphPhaseAngularLimitInput, XsphPhaseChannelPlanInput, XsphPhaseCutoffInput,
+    XsphPhaseEnergyDecision, XsphPhaseEnergyMesh84Input, XsphPhaseEnergySetupInput,
+    XsphPhaseGridPreparation, XsphPhaseGridPreparationInput, XsphPhasePlasmonPoleSetup,
+    XsphPhasePlasmonPoleSetupInput, XsphPhaseUserGridInput, XsphPhaseUserGridKind,
+    XsphPhaseUserGridMinimum, XsphPhaseUserGridRecord, XsphPhaseUserRegularGrid,
+    XsphRadialIntegralInput, XsphRadialIntegralMode, XsphTdldaAngularKernel,
+    XsphTdldaAngularKernelInput, XsphTdldaBroadenedChannelSpectra, XsphTdldaChannelBroadeningInput,
+    XsphTdldaChannelMultipliers, XsphTdldaChannelMultipliersInput, XsphTdldaChannelSpectraInput,
+    XsphTdldaCoulombFields, XsphTdldaCoulombFieldsInput, XsphTdldaDirectKernel,
+    XsphTdldaDirectKernelInput, XsphTdldaEnergyRows, XsphTdldaEnergyRowsInput,
+    XsphTdldaNonlocalExchangeInput, XsphTdldaProjectorOrthogonalizationInput,
+    XsphTdldaProjectorSelector, XsphTdldaRadialKernel, XsphTdldaRadialKernelInput,
+    XsphTdldaRawResponse, XsphTdldaRawResponseInput, XsphTdldaResponseConditioningInput,
+    XsphTdldaRowWaveNumbers, XsphTdldaRowWaveNumbersInput, XsphTdldaScreenedDipoleInput,
+    XsphTdldaWeightedResponse, XsphTdldaWeightedResponseInput, XsphTdldaXmuChannelInput,
+    XsphTdldaXsedgeRowsInput, XsphThermalPhaseEnergyMeshInput, XsphTransitionMultipole,
+    XsphXrayBesselTableInput, XsphXsectBcoefNonstandardEnergyRowInput,
     XsphXsectBcoefStandardEnergyRowFieldsInput, XsphXsectBcoefStandardTransitionField,
     XsphXsectBcoefWeightsInput, XsphXsectEnergyDecision, XsphXsectEnergySetupInput,
     XsphXsectHoleNormalizationInput, XsphXsectIrregularChannel, XsphXsectIrregularChannelInput,
@@ -86,6 +90,7 @@ use refeff_core::{
 use refeff_core::{
     XsphTdldaProjectedKernel, XsphTdldaProjectedKernelInput, xsph_tdlda_projected_kernel,
 };
+use refeff_io::handoffs::read_pot_bin;
 use refeff_io::{
     AxafsDatData, EelsInput, EmeshBinData, EmeshDatData, GeomDat, GlobalInput, GridInput, GridKind,
     GridMinimum, GridRecord, HubbardAphaseBinData, HubbardInput, HubbardVnlmBinData, ModuleLogData,
@@ -101,7 +106,7 @@ use refeff_io::{
     phase_bin::{PHASE_BIN_DEFAULT_PAD_WIDTH, PHASE_BIN_DEFAULT_TRANSITION_COUNT},
     read_aphase_hubbard_bin_inferred, read_axafs_dat, read_bphl_dat, read_config_dat,
     read_emesh_bin, read_emesh_dat, read_exc_dat, read_grid_inp, read_loss_dat,
-    read_module_log_dat, read_mpse_dat, read_phase_bin, read_pot_bin, read_v_hubbard_bin_inferred,
+    read_module_log_dat, read_mpse_dat, read_phase_bin, read_v_hubbard_bin_inferred,
     read_wscrn_dat, read_xmu_dat, read_xsecl_bin, read_xsecl_dat, read_xsecl2_dat, read_xsect_dat,
     read_xsedge_dat, read_xsph_rl_dat, rhorrp_orbital_tables_from_config_dat,
     write_aphase_hubbard_bin, write_axafs_dat, write_emesh_bin, write_emesh_dat, write_exc_dat,
@@ -171,40 +176,106 @@ fn load_xsph_broadened_table(
         .map(Some)
 }
 
-fn evaluate_xsph_xcpot(
-    input: XcpotInput<'_>,
-    broadened_table: Option<&BroadenedHedinLundqvistTable>,
-) -> std::result::Result<XcpotResult, ExchangeError> {
-    if let Some(table) = broadened_table {
-        xcpot_with_broadened_table(input, table)
-    } else {
-        xcpot(input)
+/// One potential and signed spin. Only dynamic, non-MPSE rows produce a
+/// Fermi cache. Its values depend on the radial inputs, never on the energy.
+struct XsphXcpot<'a> {
+    exchange_selector: i32,
+    lreal: i32,
+    fermi_level: f64,
+    total_potential: ArrayView1<'a, f64>,
+    valence_potential: ArrayView1<'a, f64>,
+    density: ArrayView1<'a, f64>,
+    magnetization: ArrayView1<'a, f64>,
+    valence_density: ArrayView1<'a, f64>,
+    active_len: usize,
+    plasmon_selector: i32,
+    many_pole_self_energy: Option<&'a XsphManyPoleSelfEnergy>,
+    broadened_table: Option<&'a BroadenedHedinLundqvistTable>,
+    fermi_cache: OnceLock<Array1<XcpotFermiCache>>,
+}
+
+impl XsphXcpot<'_> {
+    fn evaluate(
+        &self,
+        energy: Complex64,
+    ) -> std::result::Result<XcpotReferenceShift, ExchangeError> {
+        let input = XcpotInput {
+            exchange_selector: self.exchange_selector,
+            lreal: self.lreal,
+            energy,
+            fermi_level: self.fermi_level,
+            total_potential: self.total_potential.view(),
+            valence_potential: self.valence_potential.view(),
+            density: self.density.view(),
+            magnetization: self.magnetization.view(),
+            valence_density: self.valence_density.view(),
+            active_len: self.active_len,
+            plasmon_selector: self.plasmon_selector,
+            many_pole_delta_table: None,
+            many_pole_self_energy: self
+                .many_pole_self_energy
+                .map(XsphManyPoleSelfEnergy::as_xcpot_input),
+            fermi_cache: self.fermi_cache.get().map(|cache| cache.view()),
+        };
+        let result = if let Some(table) = self.broadened_table {
+            xcpot_with_broadened_table(input, table)?
+        } else {
+            xcpot(input)?
+        };
+        if !result.fermi_cache.is_empty() {
+            self.fermi_cache.get_or_init(|| result.fermi_cache);
+        }
+        Ok(XcpotReferenceShift {
+            reference_energy: result.reference_energy,
+            total_potential: result.total_potential,
+            valence_potential: result.valence_potential,
+        })
     }
+}
+
+/// Collect indexed results before propagating errors, so the earliest mesh
+/// row always wins even when a later row finishes first.
+fn energy_rows<T: Send>(
+    count: usize,
+    compute: impl Fn(usize) -> Result<T> + Sync + Send,
+) -> Result<Vec<T>> {
+    if rayon::current_num_threads() == 1 {
+        return (0..count).map(compute).collect();
+    }
+    (0..count)
+        .into_par_iter()
+        .map(compute)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Mutable XSPH preparation retained for one scheduler run.
 ///
 /// Compatibility discovery must prove that source handoffs can generate a
-/// complete phase before PATH consumes it.  Retaining that generated phase
-/// here lets the immediately following XSPH execution reuse the proof instead
-/// of solving every radial channel a second time.
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
+/// complete phase and spectrum before PATH consumes them. Retain the
+/// generated pair for the immediately following XSPH execution.
 #[derive(Debug, Default)]
 pub(crate) struct XsphRunContext {
+    /// True when execution generated or repaired the scientific handoff.
+    pub(super) generated: bool,
+    /// An SCF replacement invalidates even a phase within cache tolerance.
+    pub(super) refresh_phase: bool,
     work_dir: Option<PathBuf>,
     source_phase_prepared: bool,
     source_phase: Option<GeneratedPhase>,
+    source_xsect: Option<GeneratedNormalXsect>,
     #[cfg(test)]
     source_phase_preparation_count: usize,
 }
 
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
 impl XsphRunContext {
     fn prepare_source_phase(&mut self, caches: &XsphCachePaths, input: &XsphInput) -> Result<()> {
         if self.work_dir.as_deref() != Some(caches.work_dir.as_path()) {
             self.work_dir = Some(caches.work_dir.clone());
             self.source_phase_prepared = false;
             self.source_phase = None;
+            self.source_xsect = None;
         }
         if self.source_phase_prepared {
             return Ok(());
@@ -223,10 +294,6 @@ impl XsphRunContext {
         self.source_phase.as_ref()
     }
 
-    fn take_prepared_source_phase(&mut self) -> Option<GeneratedPhase> {
-        self.source_phase.take()
-    }
-
     #[cfg(test)]
     fn source_phase_preparation_count(&self) -> usize {
         self.source_phase_preparation_count
@@ -236,8 +303,11 @@ impl XsphRunContext {
 /// Run the supported FEFF XSPH cached-output path beside the requested input.
 pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
     let work_dir = work_dir_for_input(input);
-    if has_supported_xsph_output(work_dir)? || has_supported_tdlda_xsedge_output(work_dir)? {
-        return run_in_dir(work_dir);
+    let mut context = XsphRunContext::default();
+    if has_supported_xsph_output_with_context(work_dir, &mut context)?
+        || has_supported_tdlda_xsedge_output(work_dir)?
+    {
+        return run_in_dir_with_context(work_dir, &mut context);
     }
     if has_supported_phase_handoff(work_dir)? {
         return run_supported_phase_handoff_in_dir(work_dir);
@@ -288,39 +358,24 @@ pub(crate) fn has_cached_xsph_output(work_dir: &Path) -> Result<bool> {
     if tdlda_xsectd_branch_requested(&input) {
         return Ok(false);
     }
-    Ok(can_use_cached_xsph_output(&caches, &input))
+    let prepared = generate_source_phase_handoff(&caches, &input)
+        .ok()
+        .flatten();
+    Ok(prepare_cached_xsph_output(&caches, &input, prepared.as_ref()).is_ok())
 }
 
 /// Whether a FEFF XSPH run can be satisfied by cached files or supported Rust
 /// source handoffs that generate the complete base `phase.bin`/`xsect.dat` pair.
 pub(crate) fn has_supported_xsph_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
-        return Ok(false);
-    }
-
-    let Ok(input) = read_input(work_dir) else {
-        return Ok(false);
-    };
-    if !xsph_enabled(&input) {
-        return Ok(false);
-    }
-    if tdlda_xsectd_branch_requested(&input) {
-        return Ok(false);
-    }
-
-    let caches = XsphCachePaths::new(work_dir);
-    Ok(can_use_or_generate_base_outputs(&caches, &input)?
-        && has_supported_print_rl_output(&caches, &input)?)
+    has_supported_xsph_output_with_context(work_dir, &mut XsphRunContext::default())
 }
 
-/// Context-retaining form of [`has_supported_xsph_output`] used by the
-/// EXAFS-only scheduler.
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
+/// Retain the source phase when execution follows discovery immediately.
 pub(crate) fn has_supported_xsph_output_with_context(
     work_dir: &Path,
     context: &mut XsphRunContext,
 ) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -332,18 +387,14 @@ pub(crate) fn has_supported_xsph_output_with_context(
     }
 
     let caches = XsphCachePaths::new(work_dir);
-    context.prepare_source_phase(&caches, &input)?;
-    Ok(can_use_or_generate_base_outputs_with_prepared(
-        &caches,
-        &input,
-        context.prepared_source_phase(),
-    )? && has_supported_print_rl_output(&caches, &input)?)
+    Ok(can_use_or_generate_base_outputs(&caches, &input, context)?
+        && has_supported_print_rl_output(&caches, &input)?)
 }
 
 /// Whether a TDLDA/PMBSE XSPH run can be satisfied by cached files or supported
 /// Rust source handoffs that generate the FEFF `phase.bin`/`xsedge.dat` pair.
 pub(crate) fn has_supported_tdlda_xsedge_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -362,7 +413,7 @@ pub(crate) fn has_supported_tdlda_xsedge_output(work_dir: &Path) -> Result<bool>
 /// Whether partial XSPH source state can generate `phase.bin` and phase-derived
 /// sidecars without completing the base `xsect.dat` output.
 pub(crate) fn has_supported_phase_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(false);
     }
     if has_supported_xsph_output(work_dir)? || has_supported_tdlda_xsedge_output(work_dir)? {
@@ -410,7 +461,7 @@ pub(crate) fn run_supported_phase_handoff_in_dir(work_dir: &Path) -> Result<usiz
 /// Whether partial XSPH source state can generate FEFF phase text sidecars
 /// from an existing `phase.bin` without completing the base `xsect.dat` output.
 pub(crate) fn has_supported_phase_text_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -460,7 +511,7 @@ pub(crate) fn run_supported_phase_text_handoff_in_dir(work_dir: &Path) -> Result
 /// Whether partial XSPH source state can generate the Rust-backed
 /// `emesh.dat`/`emesh.bin` handoff without completing the XSPH base stage.
 pub(crate) fn has_supported_phase_mesh_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("xsph.inp").is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -503,7 +554,7 @@ pub(crate) fn run_supported_phase_mesh_handoff_in_dir(work_dir: &Path) -> Result
         return match read_phase_bin(&caches.phase_bin)
             .with_context(|| format!("failed to read {}", caches.phase_bin.display()))
         {
-            Ok(phase) => write_or_generate_emesh_sidecars(&caches, &input, &phase),
+            Ok(phase) => write_or_generate_emesh_sidecars(&caches, &input, &phase, false),
             Err(error) => {
                 let written = write_initial_phase_mesh_sidecars(&caches, &input)?;
                 if written > 0 { Ok(written) } else { Err(error) }
@@ -524,30 +575,27 @@ pub(crate) fn run_supported_phase_mesh_handoff_in_dir(work_dir: &Path) -> Result
 /// diagnostic handoffs. Missing phase-mesh sidecars are regenerated directly
 /// from `phase.bin`.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
-    run_in_dir_impl(work_dir, None)
+    run_in_dir_with_context(work_dir, &mut XsphRunContext::default())
 }
 
 /// Run XSPH while reusing source-phase preparation retained by scheduler
 /// discovery.
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
 pub(crate) fn run_in_dir_with_context(
     work_dir: &Path,
     context: &mut XsphRunContext,
 ) -> Result<usize> {
-    run_in_dir_impl(work_dir, context.take_prepared_source_phase())
-}
-
-fn run_in_dir_impl(
-    work_dir: &Path,
-    mut prepared_source_phase: Option<GeneratedPhase>,
-) -> Result<usize> {
+    let mut prepared_source_phase = context.source_phase.take();
+    let prepared_xsect = context.source_xsect.take();
+    context.source_phase_prepared = false;
     let input = read_input(work_dir)?;
     if !xsph_enabled(&input) {
         return Ok(0);
     }
 
     let caches = XsphCachePaths::new(work_dir);
-    let generated_phase = if !caches.has_phase_cache() {
+    let generated_phase = if context.refresh_phase && prepared_source_phase.is_some() {
+        prepared_source_phase.take()
+    } else if !caches.has_phase_cache() {
         if let Some(phase) = generate_empty_cell_phase_bin(&caches, &input)? {
             Some(GeneratedPhase {
                 phase,
@@ -590,10 +638,9 @@ fn run_in_dir_impl(
             {
                 Ok(phase) => {
                     let generated = if prepared_source_phase.is_some() {
-                        generate_phase_if_stale_against_prepared(
-                            &phase,
-                            prepared_source_phase.as_ref(),
-                        )
+                        prepared_source_phase.take().filter(|generated| {
+                            !phase_matches_source_phase(&phase, &generated.phase)
+                        })
                     } else {
                         generate_phase_if_stale_against_source(&caches, &input, &phase)?
                     };
@@ -646,54 +693,42 @@ fn run_in_dir_impl(
 
     let (mut xsect, xsect_was_generated) = if tdlda_xsectd_branch_requested(&input) {
         (None, false)
-    } else if caches.xsect_dat.is_file() {
-        if phase_was_generated {
-            if let Some(generated) = generate_normal_potential_xsect_dat(&caches, &input, &phase)? {
-                phase.transition_moments = generated.transition_moments;
-                write_phase_cache(&caches.phase_bin, &phase)?;
-                write_xsect_cache(&caches.xsect_dat, &generated.xsect)?;
-                (Some(generated.xsect), true)
-            } else {
-                let data = read_matching_xsect_cache(&caches.xsect_dat, &phase)?;
-                write_xsect_cache(&caches.xsect_dat, &data)?;
-                (Some(data), false)
-            }
-        } else {
-            match read_matching_xsect_cache(&caches.xsect_dat, &phase) {
-                Ok(data) => {
-                    if let Some(generated) =
-                        generate_xsect_if_stale_against_source(&caches, &input, &phase, &data)?
-                    {
-                        phase.transition_moments = generated.transition_moments;
-                        write_phase_cache(&caches.phase_bin, &phase)?;
-                        write_xsect_cache(&caches.xsect_dat, &generated.xsect)?;
-                        (Some(generated.xsect), true)
-                    } else {
-                        write_xsect_cache(&caches.xsect_dat, &data)?;
-                        (Some(data), false)
-                    }
-                }
-                Err(error) => {
-                    if let Some(generated) =
-                        generate_normal_potential_xsect_dat(&caches, &input, &phase)?
-                    {
-                        phase.transition_moments = generated.transition_moments;
-                        write_phase_cache(&caches.phase_bin, &phase)?;
-                        write_xsect_cache(&caches.xsect_dat, &generated.xsect)?;
-                        (Some(generated.xsect), true)
-                    } else {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-    } else if let Some(generated) = generate_normal_potential_xsect_dat(&caches, &input, &phase)? {
-        phase.transition_moments = generated.transition_moments;
-        write_phase_cache(&caches.phase_bin, &phase)?;
-        write_xsect_cache(&caches.xsect_dat, &generated.xsect)?;
-        (Some(generated.xsect), true)
     } else {
-        (None, false)
+        // A prepared cross section belongs to the exact generated phase.
+        // A retained on-disk phase still needs the normal cache comparison.
+        let has_xsect = caches.xsect_dat.is_artifact();
+        let mut cached = None;
+        let generated = if phase_was_generated {
+            match prepared_xsect {
+                Some(xsect) => Some(xsect),
+                None => generate_normal_potential_xsect_dat(&caches, &input, &phase)?,
+            }
+        } else if has_xsect {
+            let data = read_matching_xsect_cache(&caches.xsect_dat, &phase);
+            let generated = match &data {
+                Ok(data) => generate_xsect_if_stale_against_source(&caches, &input, &phase, data)?,
+                Err(_) => generate_normal_potential_xsect_dat(&caches, &input, &phase)?,
+            };
+            cached = Some(data);
+            generated
+        } else {
+            generate_normal_potential_xsect_dat(&caches, &input, &phase)?
+        };
+        if let Some(generated) = generated {
+            phase.transition_moments = generated.transition_moments;
+            write_phase_cache(&caches.phase_bin, &phase)?;
+            write_xsect_cache(&caches.xsect_dat, &generated.xsect)?;
+            (Some(generated.xsect), true)
+        } else if has_xsect {
+            let data = match cached {
+                Some(data) => data?,
+                None => read_matching_xsect_cache(&caches.xsect_dat, &phase)?,
+            };
+            write_xsect_cache(&caches.xsect_dat, &data)?;
+            (Some(data), false)
+        } else {
+            (None, false)
+        }
     };
     let (nrixs_count, nrixs_was_generated, nrixs_xsect, nrixs_transition_moments) =
         write_or_generate_nrixs_spectrum_sidecars(&caches, &input, &phase)?;
@@ -740,9 +775,9 @@ fn run_in_dir_impl(
     if mpse_was_generated {
         source_handoff_written = true;
     }
-    written += write_or_generate_emesh_sidecars(&caches, &input, &phase)?;
+    written += write_or_generate_emesh_sidecars(&caches, &input, &phase, phase_was_generated)?;
     written += write_or_recover_module_log(&caches.log2_dat, &phase, source_handoff_written)?;
-
+    context.generated = source_handoff_written;
     Ok(written)
 }
 
@@ -810,7 +845,7 @@ fn should_generate_mpse(input: &XsphInput, phase: &PhaseBinData) -> bool {
 }
 
 fn has_readable_phase_cache(caches: &XsphCachePaths) -> bool {
-    caches.phase_bin.is_file() && read_phase_bin(&caches.phase_bin).is_ok()
+    caches.phase_bin.is_artifact() && read_phase_bin(&caches.phase_bin).is_ok()
 }
 
 fn xsph_phase_radial_grid_count(pot: &PotBinData) -> usize {
@@ -928,65 +963,23 @@ fn xsph_xsect_norman_index_1based(
     Ok(target_index as usize)
 }
 
-fn can_use_cached_xsph_output(caches: &XsphCachePaths, input: &XsphInput) -> bool {
-    prepare_cached_xsph_output(caches, input).is_ok()
-}
-
-fn can_use_or_generate_base_outputs(caches: &XsphCachePaths, input: &XsphInput) -> Result<bool> {
-    if tdlda_xsectd_branch_requested(input) {
-        return Ok(false);
-    }
-
-    if caches.has_complete_base_outputs() && can_use_cached_xsph_output(caches, input) {
-        return Ok(true);
-    }
-
-    if caches.has_complete_base_outputs() && can_use_or_repair_cached_base_outputs(caches, input)? {
-        return Ok(true);
-    }
-
-    if caches.has_phase_cache()
-        && let Ok(phase) = read_phase_bin(&caches.phase_bin)
-        && (can_generate_normal_potential_xsect_from_phase_cache(caches, input)?
-            || generate_nrixs_xsectjas_sidecars(caches, input, &phase)?.is_some())
-    {
-        return Ok(true);
-    }
-
-    if can_generate_normal_potential_base_outputs(caches, input)? {
-        return Ok(true);
-    }
-
-    if caches.xsect_dat.is_file() {
-        let Ok(xsect) = read_xsect_dat(&caches.xsect_dat) else {
-            return Ok(false);
-        };
-        return can_generate_phase_matching_xsect_cache(caches, input, &xsect);
-    }
-
-    Ok(false)
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
-fn can_use_or_generate_base_outputs_with_prepared(
+fn can_use_or_generate_base_outputs(
     caches: &XsphCachePaths,
     input: &XsphInput,
-    prepared: Option<&GeneratedPhase>,
+    context: &mut XsphRunContext,
 ) -> Result<bool> {
-    if tdlda_xsectd_branch_requested(input) {
-        return Ok(false);
-    }
-
-    if caches.has_complete_base_outputs()
-        && can_use_cached_xsph_output_with_prepared(caches, input, prepared)
-    {
-        return Ok(true);
-    }
-
-    if caches.has_complete_base_outputs()
-        && can_use_or_repair_cached_base_outputs_with_prepared(caches, input, prepared)?
-    {
-        return Ok(true);
+    if caches.has_complete_base_outputs() {
+        // A complete cache can still be used when its source cannot be
+        // regenerated. Only require a successful solve for the fallback below.
+        let prepared = context
+            .prepare_source_phase(caches, input)
+            .ok()
+            .and_then(|()| context.prepared_source_phase());
+        if prepare_cached_xsph_output(caches, input, prepared).is_ok()
+            || can_use_or_repair_cached_base_outputs(caches, input, prepared)?
+        {
+            return Ok(true);
+        }
     }
 
     if caches.has_phase_cache()
@@ -997,15 +990,16 @@ fn can_use_or_generate_base_outputs_with_prepared(
         return Ok(true);
     }
 
-    if can_generate_normal_potential_base_outputs_with_prepared(caches, input, prepared)? {
+    if can_generate_normal_potential_base_outputs(caches, input, context)? {
         return Ok(true);
     }
 
-    if caches.xsect_dat.is_file() {
+    if caches.xsect_dat.is_artifact() {
         let Ok(xsect) = read_xsect_dat(&caches.xsect_dat) else {
             return Ok(false);
         };
-        return Ok(prepared.is_some_and(|generated| {
+        context.prepare_source_phase(caches, input)?;
+        return Ok(context.prepared_source_phase().is_some_and(|generated| {
             ensure_xsect_matches_phase(&generated.phase, &xsect).is_ok()
         }));
     }
@@ -1014,43 +1008,6 @@ fn can_use_or_generate_base_outputs_with_prepared(
 }
 
 fn can_use_or_repair_cached_base_outputs(
-    caches: &XsphCachePaths,
-    input: &XsphInput,
-) -> Result<bool> {
-    let phase = match read_phase_bin(&caches.phase_bin) {
-        Ok(phase) => phase,
-        Err(_) => return Ok(false),
-    };
-    let xsect = match read_xsect_dat(&caches.xsect_dat) {
-        Ok(xsect) => xsect,
-        Err(_) => return Ok(false),
-    };
-    if ensure_phase_matches_source_if_available(caches, input, &phase).is_err()
-        || ensure_xsect_matches_phase(&phase, &xsect).is_err()
-        || ensure_xsect_matches_source_if_available(caches, input, &phase, &xsect).is_err()
-    {
-        return Ok(false);
-    }
-
-    let rl_source_handoff = can_repair_print_rl_cache_from_normal_potential_handoff(caches, input)?;
-    if !rl_source_handoff && prepare_print_rl_cache(caches, input).is_err() {
-        return Ok(false);
-    }
-    if prepare_phase_text_sidecars(input, &phase).is_err()
-        || !can_use_or_repair_axafs_cache(caches, input, &phase, &xsect)?
-        || !can_use_or_repair_optional_spectrum_sidecars(caches, input, &phase)?
-        || prepare_emesh_sidecars(caches, input, &phase).is_err()
-    {
-        return Ok(false);
-    }
-    if !rl_source_handoff && prepare_module_log_cache(caches).is_err() {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
-fn can_use_or_repair_cached_base_outputs_with_prepared(
     caches: &XsphCachePaths,
     input: &XsphInput,
     prepared: Option<&GeneratedPhase>,
@@ -1087,41 +1044,7 @@ fn can_use_or_repair_cached_base_outputs_with_prepared(
     Ok(true)
 }
 
-fn prepare_cached_xsph_output(caches: &XsphCachePaths, input: &XsphInput) -> Result<()> {
-    let phase = read_phase_bin(&caches.phase_bin)
-        .with_context(|| format!("failed to read {}", caches.phase_bin.display()))?;
-    let xsect = read_xsect_dat(&caches.xsect_dat)
-        .with_context(|| format!("failed to read {}", caches.xsect_dat.display()))?;
-    ensure_phase_matches_source_if_available(caches, input, &phase)?;
-    ensure_xsect_matches_phase(&phase, &xsect)?;
-    ensure_xsect_matches_source_if_available(caches, input, &phase, &xsect)?;
-    let rl_source_handoff =
-        can_generate_missing_rl_dat_from_normal_potential_handoff(caches, input)?;
-
-    if !rl_source_handoff {
-        prepare_print_rl_cache(caches, input)?;
-    }
-    prepare_phase_text_sidecars(input, &phase)?;
-    prepare_axafs_cache(caches, input, &phase, &xsect)?;
-    prepare_optional_spectrum_sidecars(caches, input, &phase)?;
-    prepare_emesh_sidecars(caches, input, &phase)?;
-    if !rl_source_handoff {
-        prepare_module_log_cache(caches)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
-fn can_use_cached_xsph_output_with_prepared(
-    caches: &XsphCachePaths,
-    input: &XsphInput,
-    prepared: Option<&GeneratedPhase>,
-) -> bool {
-    prepare_cached_xsph_output_with_prepared(caches, input, prepared).is_ok()
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
-fn prepare_cached_xsph_output_with_prepared(
+fn prepare_cached_xsph_output(
     caches: &XsphCachePaths,
     input: &XsphInput,
     prepared: Option<&GeneratedPhase>,
@@ -1150,7 +1073,7 @@ fn prepare_cached_xsph_output_with_prepared(
 }
 
 fn prepare_print_rl_cache(caches: &XsphCachePaths, input: &XsphInput) -> Result<()> {
-    if input.print_rl && caches.rl_dat.is_file() {
+    if input.print_rl && caches.rl_dat.is_artifact() {
         let data = read_xsph_rl_dat(&caches.rl_dat)
             .with_context(|| format!("failed to read {}", caches.rl_dat.display()))?;
         ensure_rl_matches_source_if_available(caches, input, &data)?;
@@ -1175,7 +1098,7 @@ fn prepare_axafs_cache(
     phase: &PhaseBinData,
     xsect: &XsectDatData,
 ) -> Result<()> {
-    if caches.axafs_dat.is_file() {
+    if caches.axafs_dat.is_artifact() {
         match read_axafs_dat(&caches.axafs_dat) {
             Ok(data) => {
                 if should_generate_axafs(input) {
@@ -1263,34 +1186,12 @@ fn generate_phase_if_stale_against_source(
     }
 }
 
-fn generate_phase_if_stale_against_prepared(
-    phase: &PhaseBinData,
-    prepared: Option<&GeneratedPhase>,
-) -> Option<GeneratedPhase> {
-    prepared
-        .filter(|generated| !phase_matches_source_phase(phase, &generated.phase))
-        .cloned()
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
 fn ensure_phase_matches_prepared_if_available(
     phase: &PhaseBinData,
     prepared: Option<&GeneratedPhase>,
 ) -> Result<()> {
     ensure!(
-        generate_phase_if_stale_against_prepared(phase, prepared).is_none(),
-        "cached phase.bin is stale against XSPH source handoffs"
-    );
-    Ok(())
-}
-
-fn ensure_phase_matches_source_if_available(
-    caches: &XsphCachePaths,
-    input: &XsphInput,
-    phase: &PhaseBinData,
-) -> Result<()> {
-    ensure!(
-        generate_phase_if_stale_against_source(caches, input, phase)?.is_none(),
+        prepared.is_none_or(|generated| phase_matches_source_phase(phase, &generated.phase)),
         "cached phase.bin is stale against XSPH source handoffs"
     );
     Ok(())
@@ -1795,12 +1696,12 @@ fn write_or_generate_nrixs_spectrum_sidecars(
         ));
     }
 
-    let xsecl_data = if caches.xsecl_dat.is_file() {
+    let xsecl_data = if caches.xsecl_dat.is_artifact() {
         Some(read_matching_xsecl_cache(&caches.xsecl_dat, phase)?)
     } else {
         None
     };
-    let xsecl2_data = if caches.xsecl2_dat.is_file() {
+    let xsecl2_data = if caches.xsecl2_dat.is_artifact() {
         Some(read_matching_xsecl2_cache(&caches.xsecl2_dat, phase)?)
     } else {
         None
@@ -1818,7 +1719,7 @@ fn write_or_generate_nrixs_spectrum_sidecars(
         write_xsecl2_cache(&caches.xsecl2_dat, &data)?;
         written += 1;
     }
-    if caches.xsecl_bin.is_file() {
+    if caches.xsecl_bin.is_artifact() {
         let data = read_matching_xsecl_bin_cache(&caches.xsecl_bin, phase)?;
         write_xsecl_bin_cache(&caches.xsecl_bin, &data)?;
         written += 1;
@@ -1833,7 +1734,7 @@ fn write_or_generate_axafs_cache(
     phase: &PhaseBinData,
     xsect: Option<&XsectDatData>,
 ) -> Result<(usize, bool)> {
-    if caches.axafs_dat.is_file() {
+    if caches.axafs_dat.is_artifact() {
         match read_axafs_dat(&caches.axafs_dat) {
             Ok(data) => {
                 if should_generate_axafs(input)
@@ -1880,7 +1781,7 @@ fn can_use_or_repair_axafs_cache(
     phase: &PhaseBinData,
     xsect: &XsectDatData,
 ) -> Result<bool> {
-    if caches.axafs_dat.is_file() {
+    if caches.axafs_dat.is_artifact() {
         return match read_axafs_dat(&caches.axafs_dat) {
             Ok(data) => {
                 if should_generate_axafs(input) {
@@ -2000,7 +1901,7 @@ fn write_or_generate_mpse_cache(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<(usize, bool)> {
-    if caches.mpse_dat.is_file() {
+    if caches.mpse_dat.is_artifact() {
         match read_mpse_dat(&caches.mpse_dat) {
             Ok(data) => {
                 if should_generate_mpse(input, phase)
@@ -2071,7 +1972,7 @@ fn write_or_generate_tdlda_xsedge_cache(
         return Ok((1, true));
     }
 
-    if caches.xsedge_dat.is_file() {
+    if caches.xsedge_dat.is_artifact() {
         let data = read_xsedge_dat(&caches.xsedge_dat)
             .with_context(|| format!("failed to read {}", caches.xsedge_dat.display()))?;
         write_xsedge_dat(&caches.xsedge_dat, &data)
@@ -2102,7 +2003,7 @@ fn prepare_mpse_cache(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<()> {
-    if !caches.mpse_dat.is_file() {
+    if !caches.mpse_dat.is_artifact() {
         return Ok(());
     }
 
@@ -2127,7 +2028,7 @@ fn can_use_or_repair_mpse_cache(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<bool> {
-    if !caches.mpse_dat.is_file() {
+    if !caches.mpse_dat.is_artifact() {
         return Ok(true);
     }
 
@@ -2257,15 +2158,15 @@ fn prepare_required_nrixs_spectrum_sidecars(
         return Ok(());
     }
     ensure!(
-        caches.xsecl_dat.is_file(),
+        caches.xsecl_dat.is_artifact(),
         "NRIXS XSPH xsectjas output requires xsecl.dat cache"
     );
     ensure!(
-        caches.xsecl2_dat.is_file(),
+        caches.xsecl2_dat.is_artifact(),
         "NRIXS XSPH xsectjas output requires xsecl2.dat cache"
     );
     ensure!(
-        caches.xsecl_bin.is_file(),
+        caches.xsecl_bin.is_artifact(),
         "NRIXS XSPH xsectjas output requires xsecl.bin cache"
     );
     prepare_available_nrixs_spectrum_sidecars(caches, phase)
@@ -2275,12 +2176,12 @@ fn prepare_available_nrixs_spectrum_sidecars(
     caches: &XsphCachePaths,
     phase: &PhaseBinData,
 ) -> Result<()> {
-    let xsecl = if caches.xsecl_dat.is_file() {
+    let xsecl = if caches.xsecl_dat.is_artifact() {
         Some(read_matching_xsecl_cache(&caches.xsecl_dat, phase)?)
     } else {
         None
     };
-    let xsecl2 = if caches.xsecl2_dat.is_file() {
+    let xsecl2 = if caches.xsecl2_dat.is_artifact() {
         Some(read_matching_xsecl2_cache(&caches.xsecl2_dat, phase)?)
     } else {
         None
@@ -2288,7 +2189,7 @@ fn prepare_available_nrixs_spectrum_sidecars(
     if let (Some(xsecl), Some(xsecl2)) = (&xsecl, &xsecl2) {
         ensure_xsecl_text_sidecars_match(xsecl, xsecl2)?;
     }
-    if caches.xsecl_bin.is_file() {
+    if caches.xsecl_bin.is_artifact() {
         read_matching_xsecl_bin_cache(&caches.xsecl_bin, phase)?;
     }
     Ok(())
@@ -2316,7 +2217,7 @@ fn prepare_emesh_sidecars(
 }
 
 fn prepare_module_log_cache(caches: &XsphCachePaths) -> Result<()> {
-    if caches.log2_dat.is_file() {
+    if caches.log2_dat.is_artifact() {
         read_module_log_dat(&caches.log2_dat)
             .with_context(|| format!("failed to read {}", caches.log2_dat.display()))?;
     }
@@ -2329,7 +2230,7 @@ fn prepare_aphase_hubbard_cache(
     phase: &PhaseBinData,
 ) -> Result<()> {
     let active_hubbard = active_hubbard_phase_requested(caches)?;
-    if caches.aphase_hubbard_bin.is_file() {
+    if caches.aphase_hubbard_bin.is_artifact() {
         match read_aphase_hubbard_bin_inferred(
             &caches.aphase_hubbard_bin,
             phase.energy_count,
@@ -2362,7 +2263,7 @@ fn can_use_or_repair_aphase_hubbard_cache(
     phase: &PhaseBinData,
 ) -> Result<bool> {
     let active_hubbard = active_hubbard_phase_requested(caches)?;
-    if caches.aphase_hubbard_bin.is_file() {
+    if caches.aphase_hubbard_bin.is_artifact() {
         return match read_aphase_hubbard_bin_inferred(
             &caches.aphase_hubbard_bin,
             phase.energy_count,
@@ -2399,7 +2300,7 @@ fn write_or_generate_aphase_hubbard_cache(
         return Ok((1, true));
     }
 
-    if caches.aphase_hubbard_bin.is_file() {
+    if caches.aphase_hubbard_bin.is_artifact() {
         match read_aphase_hubbard_bin_inferred(
             &caches.aphase_hubbard_bin,
             phase.energy_count,
@@ -2494,11 +2395,11 @@ fn aphase_hubbard_matches_source(
 }
 
 fn active_hubbard_control_requested(caches: &XsphCachePaths) -> Result<bool> {
-    if !caches.hubbard_inp.is_file() {
+    if !caches.hubbard_inp.is_artifact() {
         return Ok(false);
     }
 
-    let text = std::fs::read_to_string(&caches.hubbard_inp)
+    let text = refeff_io::fs::read_to_string(&caches.hubbard_inp)
         .with_context(|| format!("failed to read {}", caches.hubbard_inp.display()))?;
     let input = HubbardInput::parse_str(&caches.hubbard_inp, &text)
         .with_context(|| format!("failed to parse {}", caches.hubbard_inp.display()))?;
@@ -2514,7 +2415,7 @@ fn active_hubbard_control_requested(caches: &XsphCachePaths) -> Result<bool> {
 /// is malformed, the active branch owns the phase and must fail closed rather
 /// than falling back to the ordinary calculation.
 fn active_hubbard_phase_requested(caches: &XsphCachePaths) -> Result<bool> {
-    Ok(active_hubbard_control_requested(caches)? && caches.v_hubbard_bin.is_file())
+    Ok(active_hubbard_control_requested(caches)? && caches.v_hubbard_bin.is_artifact())
 }
 
 fn generate_active_hubbard_aphase_cache(
@@ -2542,22 +2443,12 @@ fn generate_active_hubbard_aphase_cache(
     Ok(Some(aphase))
 }
 
-fn can_generate_phase_matching_xsect_cache(
-    caches: &XsphCachePaths,
-    input: &XsphInput,
-    xsect: &XsectDatData,
-) -> Result<bool> {
-    let Some(generated) = generate_source_phase_handoff_for_discovery(caches, input)? else {
-        return Ok(false);
-    };
-    Ok(ensure_xsect_matches_phase(&generated.phase, xsect).is_ok())
-}
-
 fn can_generate_normal_potential_base_outputs(
     caches: &XsphCachePaths,
     input: &XsphInput,
+    context: &mut XsphRunContext,
 ) -> Result<bool> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(false);
     }
 
@@ -2569,41 +2460,14 @@ fn can_generate_normal_potential_base_outputs(
     let can_generate_normal_xsect =
         can_generate_normal_potential_xsect_from_pot(caches, input, &pot, None)?;
 
-    let Some(generated) = generate_source_phase_handoff_for_discovery(caches, input)? else {
+    context.prepare_source_phase(caches, input)?;
+    let Some(generated) = context.prepared_source_phase() else {
         return Ok(false);
     };
     if can_generate_normal_xsect
-        && generate_normal_potential_xsect_dat(caches, input, &generated.phase)?.is_some()
+        && let Some(xsect) = generate_normal_potential_xsect_dat(caches, input, &generated.phase)?
     {
-        return Ok(true);
-    }
-    Ok(generate_nrixs_xsectjas_sidecars(caches, input, &generated.phase)?.is_some())
-}
-
-#[cfg(any(test, all(feature = "exafs", not(feature = "full"))))]
-fn can_generate_normal_potential_base_outputs_with_prepared(
-    caches: &XsphCachePaths,
-    input: &XsphInput,
-    prepared: Option<&GeneratedPhase>,
-) -> Result<bool> {
-    if !caches.pot_bin.is_file() {
-        return Ok(false);
-    }
-
-    let pot = read_pot_bin(&caches.pot_bin)
-        .with_context(|| format!("failed to read {}", caches.pot_bin.display()))?;
-    if !can_generate_normal_potential_phase_from_pot(caches, input, &pot)? {
-        return Ok(false);
-    }
-    let can_generate_normal_xsect =
-        can_generate_normal_potential_xsect_from_pot(caches, input, &pot, None)?;
-
-    let Some(generated) = prepared else {
-        return Ok(false);
-    };
-    if can_generate_normal_xsect
-        && generate_normal_potential_xsect_dat(caches, input, &generated.phase)?.is_some()
-    {
+        context.source_xsect = Some(xsect);
         return Ok(true);
     }
     Ok(generate_nrixs_xsectjas_sidecars(caches, input, &generated.phase)?.is_some())
@@ -2649,7 +2513,8 @@ fn can_use_tdlda_cached_xsedge_output(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<bool> {
-    if !caches.xsedge_dat.is_file() || !matches!(phase.spin_count, 1 | 2) || phase.q_count != 1 {
+    if !caches.xsedge_dat.is_artifact() || !matches!(phase.spin_count, 1 | 2) || phase.q_count != 1
+    {
         return Ok(false);
     }
     let Ok(xsedge) = read_xsedge_dat(&caches.xsedge_dat) else {
@@ -2693,8 +2558,8 @@ fn tdlda_xsedge_shape_from_source_handoff(
         || !tdlda_nonlocal_source_is_supported(caches, advanced.nonlocal)
         || !matches!(phase.spin_count, 1 | 2)
         || phase.q_count != 1
-        || !caches.pot_bin.is_file()
-        || !caches.config_dat.is_file()
+        || !caches.pot_bin.is_artifact()
+        || !caches.config_dat.is_artifact()
     {
         return Ok(TdldaXsedgeSourceContractState::Absent);
     }
@@ -2726,7 +2591,7 @@ fn tdlda_xsedge_shape_from_source_handoff(
     let plan = match tdlda_xsectd_source_plan_from_caches(caches, input, &pot, &orbital_tables) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Ok(TdldaXsedgeSourceContractState::Absent),
-        Err(_) if caches.listedges_pmbse.is_file() => {
+        Err(_) if caches.listedges_pmbse.is_artifact() => {
             return Ok(TdldaXsedgeSourceContractState::Incompatible);
         }
         Err(_) => return Ok(TdldaXsedgeSourceContractState::Absent),
@@ -2764,7 +2629,7 @@ fn can_generate_normal_potential_xsect_from_phase_cache(
     caches: &XsphCachePaths,
     input: &XsphInput,
 ) -> Result<bool> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(false);
     }
 
@@ -2886,7 +2751,7 @@ fn normal_potential_orbital_tables(
     caches: &XsphCachePaths,
     pot: &PotBinData,
 ) -> Result<Option<RhorrpConfigOrbitalTables>> {
-    if !caches.config_dat.is_file() {
+    if !caches.config_dat.is_artifact() {
         return pot_derived_orbital_tables(pot);
     }
     let config = read_config_dat(&caches.config_dat)
@@ -3004,7 +2869,7 @@ fn normal_potential_hubbard_phase_branch_is_supported(
     if !active_hubbard_control_requested(caches)? {
         return Ok(true);
     }
-    if !caches.v_hubbard_bin.is_file() {
+    if !caches.v_hubbard_bin.is_artifact() {
         // FEFF's first Hubbard pass is the ordinary phase calculation. LDOS
         // consumes it to produce v_hubbard.bin and the transformation table.
         return Ok(true);
@@ -3021,7 +2886,7 @@ fn read_active_hubbard_phase_handoff(
     if !active_hubbard_control_requested(caches)? {
         return Ok(None);
     }
-    if !caches.v_hubbard_bin.is_file() {
+    if !caches.v_hubbard_bin.is_artifact() {
         return Ok(None);
     }
     read_v_hubbard_bin_inferred(&caches.v_hubbard_bin, potential_count)
@@ -3401,15 +3266,15 @@ fn xsph_spin_ground_state_from_istprm(
 ) -> Result<Option<XsphSpinGroundState>> {
     let pot_path = caches.work_dir.join("pot.inp");
     let geom_path = caches.work_dir.join("geom.dat");
-    if !pot_path.is_file() || !geom_path.is_file() {
+    if !pot_path.is_artifact() || !geom_path.is_artifact() {
         return Ok(None);
     }
 
-    let pot_text = std::fs::read_to_string(&pot_path)
+    let pot_text = refeff_io::fs::read_to_string(&pot_path)
         .with_context(|| format!("failed to read {}", pot_path.display()))?;
     let pot_input = PotInput::parse_str(&pot_path, &pot_text)
         .with_context(|| format!("failed to parse {}", pot_path.display()))?;
-    let geom_text = std::fs::read_to_string(&geom_path)
+    let geom_text = refeff_io::fs::read_to_string(&geom_path)
         .with_context(|| format!("failed to read {}", geom_path.display()))?;
     let geom = GeomDat::parse_str(&geom_path, &geom_text)
         .with_context(|| format!("failed to parse {}", geom_path.display()))?;
@@ -3564,10 +3429,10 @@ fn has_supported_print_rl_output(caches: &XsphCachePaths, input: &XsphInput) -> 
     if !input.print_rl {
         return Ok(true);
     }
-    if caches.rl_dat.is_file() && read_xsph_rl_dat(&caches.rl_dat).is_ok() {
+    if caches.rl_dat.is_artifact() && read_xsph_rl_dat(&caches.rl_dat).is_ok() {
         return Ok(true);
     }
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(false);
     }
 
@@ -3661,10 +3526,10 @@ fn xsph_eels_orientation_average_requested(
     caches: &XsphCachePaths,
     input: &XsphInput,
 ) -> Result<bool> {
-    if input.control.mphase != 1 || !caches.eels_inp.is_file() {
+    if input.control.mphase != 1 || !caches.eels_inp.is_artifact() {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&caches.eels_inp)
+    let text = refeff_io::fs::read_to_string(&caches.eels_inp)
         .with_context(|| format!("failed to read {}", caches.eels_inp.display()))?;
     let eels = EelsInput::parse_str(&caches.eels_inp, &text)
         .with_context(|| format!("failed to parse {}", caches.eels_inp.display()))?;
@@ -4269,7 +4134,21 @@ fn tdlda_generated_projector_candidates_from_source(
         Array3::<f64>::zeros((input.active_len, input.generated_basis_count, 2));
     let mut ready = Array2::<bool>::from_elem((input.generated_basis_count, 2), false);
     let mut final_kappas = Array2::<i32>::zeros((input.generated_basis_count, 2));
-    let mut fermi_cache: Option<Array1<XcpotFermiCache>> = None;
+    let xc = XsphXcpot {
+        exchange_selector: input.input.control.ixc,
+        lreal: input.input.control.lreal,
+        fermi_level: input.fermi_level,
+        total_potential: input.total_potential,
+        valence_potential: input.valence_potential,
+        density: input.electron_density,
+        magnetization: input.magnetization,
+        valence_density: input.valence_density,
+        active_len: input.xcpot_active_len,
+        plasmon_selector: input.input.control.i_plsmn,
+        many_pole_self_energy: input.many_pole_self_energy,
+        broadened_table: input.broadened_table,
+        fermi_cache: OnceLock::new(),
+    };
 
     for row in &input.plan.basis.rows {
         let XsphTdldaProjectorSelector::GeneratedBasis {
@@ -4297,36 +4176,14 @@ fn tdlda_generated_projector_candidates_from_source(
         }
 
         let energy_hartree = XSPH_TDLDA_GENERATED_BASIS_ENERGIES_EV[basis_index] / FEFF_HARTREE_EV;
-        let xcpot_result = evaluate_xsph_xcpot(
-            XcpotInput {
-                exchange_selector: input.input.control.ixc,
-                lreal: input.input.control.lreal,
-                energy: Complex64::new(energy_hartree, 0.0),
-                fermi_level: input.fermi_level,
-                total_potential: input.total_potential,
-                valence_potential: input.valence_potential,
-                density: input.electron_density,
-                magnetization: input.magnetization,
-                valence_density: input.valence_density,
-                active_len: input.xcpot_active_len,
-                plasmon_selector: input.input.control.i_plsmn,
-                many_pole_delta_table: None,
-                many_pole_self_energy: input
-                    .many_pole_self_energy
-                    .map(|poles| poles.as_xcpot_input()),
-                fermi_cache: fermi_cache.as_ref().map(|cache| cache.view()),
-            },
-            input.broadened_table,
-        )
-        .with_context(|| {
-            format!(
-                "failed to evaluate XSPH TDLDA generated projector xcpot for basis {}",
-                basis_index + 1
-            )
-        })?;
-        if !xcpot_result.fermi_cache.is_empty() {
-            fermi_cache = Some(xcpot_result.fermi_cache.clone());
-        }
+        let xcpot_result = xc
+            .evaluate(Complex64::new(energy_hartree, 0.0))
+            .with_context(|| {
+                format!(
+                    "failed to evaluate XSPH TDLDA generated projector xcpot for basis {}",
+                    basis_index + 1
+                )
+            })?;
 
         let momentum_squared = Complex64::new(energy_hartree, 0.0) - xcpot_result.reference_energy;
         let alpha_scaled = momentum_squared * XSPH_FINE_STRUCTURE_ALPHA;
@@ -4335,17 +4192,9 @@ fn tdlda_generated_projector_candidates_from_source(
             wave_number.re.is_finite() && wave_number.im.is_finite(),
             "XSPH TDLDA generated projector wave number must be finite, got {wave_number}"
         );
-        let solver_total_potential =
-            extend_xcpot_potential(&xcpot_result.total_potential, input.radii.len(), "total")?;
-        let solver_valence_potential = if xcpot_result.valence_potential.is_empty() {
-            solver_total_potential.clone()
-        } else {
-            extend_xcpot_potential(
-                &xcpot_result.valence_potential,
-                input.radii.len(),
-                "valence",
-            )?
-        };
+        let (solver_total_potential, valence) =
+            solver_potentials(&xcpot_result, input.radii.len())?;
+        let solver_valence_potential = valence.as_ref().unwrap_or(&solver_total_potential);
         let solver = FovrgDiracSolverInput {
             exchange_cycle_count: 0,
             target_kappa: row.final_kappa,
@@ -4450,7 +4299,7 @@ fn tdlda_file_projector_candidates_from_source(
     let mut orbital_tables = Vec::with_capacity(input.generated_basis_count);
     for basis_index in 0..input.generated_basis_count {
         let path = tdlda_file_projector_orbital_path(input.work_dir, basis_index);
-        if !path.is_file() {
+        if !path.is_artifact() {
             return Ok(None);
         }
         orbital_tables.push(read_tdlda_file_projector_orbital(&path)?);
@@ -4547,7 +4396,7 @@ fn tdlda_file_projector_orbital_path(work_dir: &Path, basis_index: usize) -> Pat
 }
 
 fn read_tdlda_file_projector_orbital(path: &Path) -> Result<(Vec<f64>, Vec<f64>)> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let mut radii_bohr = Vec::<f64>::new();
     let mut psi_times_radius = Vec::<f64>::new();
@@ -5480,7 +5329,7 @@ fn tdlda_pmbse_channel_multipliers_from_caches(
     initial_kappa: i32,
     energy_capacity: usize,
 ) -> Result<Option<XsphTdldaChannelMultipliers>> {
-    if !caches.listedges_pmbse.is_file() {
+    if !caches.listedges_pmbse.is_artifact() {
         return Ok(None);
     }
 
@@ -5553,7 +5402,7 @@ fn tdlda_xsedge_dat_from_source_components(
 }
 
 fn tdlda_pmbse_channel_entries(path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     Ok(text
         .lines()
@@ -5816,7 +5665,7 @@ fn write_generated_phase_handoff_outputs(
     written += write_or_generate_aphase_hubbard_cache(caches, input, &phase, aphase_hubbard)?.0;
     written += write_or_generate_xsph_excitation_poles_cache(caches, input)?.0;
     written += write_or_generate_mpse_cache(caches, input, &phase)?.0;
-    written += write_or_generate_emesh_sidecars(caches, input, &phase)?;
+    written += write_or_generate_emesh_sidecars(caches, input, &phase, true)?;
     written += write_or_recover_module_log(&caches.log2_dat, &phase, true)?;
     Ok(written)
 }
@@ -5828,7 +5677,7 @@ fn generate_empty_cell_phase_bin(
     if tdlda_xsectd_branch_requested(input) {
         return Ok(None);
     }
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(None);
     }
 
@@ -5993,7 +5842,7 @@ fn generate_normal_potential_phase_bin_with_mesh_and_spin_selectors(
     mesh_override: Option<InitialPhaseMesh>,
     spin_selectors_override: Option<Vec<i32>>,
 ) -> Result<Option<GeneratedPhase>> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(None);
     }
 
@@ -6095,6 +5944,14 @@ fn generate_normal_potential_phase_bin_with_mesh_and_spin_selectors(
         broadened_table.as_ref(),
     )
     .map(Some)
+}
+
+#[derive(Default)]
+struct PhaseEnergyRow {
+    reference_energy: Complex64,
+    shifts: Vec<Complex64>,
+    radial: Vec<XsphRlDatRecord>,
+    hubbard: Vec<XsphHubbardPhaseAssignment>,
 }
 
 fn generate_normal_potential_phase_bin_from_pot(
@@ -6266,36 +6123,32 @@ fn generate_normal_potential_phase_bin_from_pot(
                 .valence_potential
                 .index_axis(Axis(1), potential_index);
             let valence_potential = valence_potential_column.slice_axis(Axis(0), radial_prefix);
-            let mut fermi_cache: Option<Array1<XcpotFermiCache>> = None;
-            for energy_index in 0..phase_energy_count {
-                let xcpot_result = evaluate_xsph_xcpot(XcpotInput {
-                    exchange_selector: input.control.ixc,
-                    lreal: input.control.lreal,
-                    energy: mesh.energies[energy_index],
-                    fermi_level: pot.scalars.fermi_level,
-                    total_potential,
-                    valence_potential,
-                    density: electron_density,
-                    magnetization,
-                    valence_density,
-                    active_len: xcpot_active_len,
-                    plasmon_selector: input.control.i_plsmn,
-                    many_pole_delta_table: None,
-                    many_pole_self_energy: many_pole_self_energy
-                        .as_ref()
-                        .map(|poles| poles.as_xcpot_input()),
-                    fermi_cache: fermi_cache.as_ref().map(|cache| cache.view()),
-                }, broadened_table)
-                .with_context(|| {
+            let xc = XsphXcpot {
+                exchange_selector: input.control.ixc,
+                lreal: input.control.lreal,
+                fermi_level: pot.scalars.fermi_level,
+                total_potential,
+                valence_potential,
+                density: electron_density,
+                magnetization,
+                valence_density,
+                active_len: xcpot_active_len,
+                plasmon_selector: input.control.i_plsmn,
+                many_pole_self_energy: many_pole_self_energy.as_ref(),
+                broadened_table,
+                fermi_cache: OnceLock::new(),
+            };
+            let compute_row = |energy_index: usize| -> Result<PhaseEnergyRow> {
+                let xcpot_result = xc.evaluate(mesh.energies[energy_index]).with_context(|| {
                     format!(
                         "failed to evaluate XSPH xcpot for potential {potential_index}, energy row {}",
                         energy_index + 1
                     )
                 })?;
-                reference_energy[(energy_index, spin)] = xcpot_result.reference_energy;
-                if !xcpot_result.fermi_cache.is_empty() {
-                    fermi_cache = Some(xcpot_result.fermi_cache.clone());
-                }
+                let mut row = PhaseEnergyRow {
+                    reference_energy: xcpot_result.reference_energy,
+                    ..Default::default()
+                };
 
                 let setup = xsph_phase_energy_setup(XsphPhaseEnergySetupInput {
                     energy: mesh.energies[energy_index],
@@ -6309,7 +6162,7 @@ fn generate_normal_potential_phase_bin_from_pot(
                 })
                 .context("failed to set up XSPH normal-potential phase energy")?;
                 if setup.decision != XsphPhaseEnergyDecision::Active {
-                    continue;
+                    return Ok(row);
                 }
                 let dynamics = setup
                     .dynamics
@@ -6325,51 +6178,38 @@ fn generate_normal_potential_phase_bin_from_pot(
                     spin: spin_selector,
                 })
                 .context("failed to plan XSPH normal-potential phase channels")?;
-                let solver_total_potential = extend_xcpot_potential(
-                    &xcpot_result.total_potential,
-                    prepared.radii.len(),
-                    "total",
-                )?;
-                let solver_valence_potential = if xcpot_result.valence_potential.is_empty() {
-                    solver_total_potential.clone()
-                } else {
-                    extend_xcpot_potential(
-                        &xcpot_result.valence_potential,
-                        prepared.radii.len(),
-                        "valence",
-                    )?
-                };
+                let (solver_total_potential, valence) =
+                    solver_potentials(&xcpot_result, prepared.radii.len())?;
+                let solver_valence_potential = valence.as_ref().unwrap_or(&solver_total_potential);
 
+                row.shifts.reserve(plan.channels.len());
                 for (slot, channel) in plan.channels.iter().enumerate() {
-                    let regular = xsph_regular_phase_channel(
-                        FovrgDiracSolverInput {
-                            exchange_cycle_count: channel.cycle_count,
-                            target_kappa: channel.kappa,
-                            muffin_tin_radius,
-                            target_last_index: radial_match_index,
-                            energy: dynamics.momentum_squared,
-                            step: prepared.radial_dx,
-                            radii: prepared.radii.view(),
-                            exchange_correlation_potential: solver_total_potential.view(),
-                            valence_exchange_correlation_potential: solver_valence_potential
-                                .view(),
-                            bound_large_components: bound_large,
-                            bound_small_components: bound_small,
-                            bound_large_coefficients,
-                            bound_small_coefficients,
-                            electron_counts,
-                            valence_counts,
-                            kappa,
-                            muffin_tin_large_component: Complex64::new(0.0, 0.0),
-                            muffin_tin_small_component: Complex64::new(0.0, 0.0),
-                            atomic_number: pot.atomic_numbers[potential_index] as f64,
-                            irregular: false,
-                            c3_scale: channel.c3_derivative,
-                            radial_match_index,
-                            bound_orbital_count,
-                        },
-                        dynamics.wave_number,
-                    )
+                    let solver = FovrgDiracSolverInput {
+                        exchange_cycle_count: channel.cycle_count,
+                        target_kappa: channel.kappa,
+                        muffin_tin_radius,
+                        target_last_index: radial_match_index,
+                        energy: dynamics.momentum_squared,
+                        step: prepared.radial_dx,
+                        radii: prepared.radii.view(),
+                        exchange_correlation_potential: solver_total_potential.view(),
+                        valence_exchange_correlation_potential: solver_valence_potential.view(),
+                        bound_large_components: bound_large,
+                        bound_small_components: bound_small,
+                        bound_large_coefficients,
+                        bound_small_coefficients,
+                        electron_counts,
+                        valence_counts,
+                        kappa,
+                        muffin_tin_large_component: Complex64::new(0.0, 0.0),
+                        muffin_tin_small_component: Complex64::new(0.0, 0.0),
+                        atomic_number: pot.atomic_numbers[potential_index] as f64,
+                        irregular: false,
+                        c3_scale: channel.c3_derivative,
+                        radial_match_index,
+                        bound_orbital_count,
+                    };
+                    let regular = xsph_regular_phase_channel(solver, dynamics.wave_number)
                     .with_context(|| {
                         format!(
                             "failed to solve XSPH FOVRG channel for potential {potential_index}, energy row {}, slot {}",
@@ -6398,10 +6238,7 @@ fn generate_normal_potential_phase_bin_from_pot(
                             )
                         })?
                     {
-                        let Some(radial) = radial.as_mut() else {
-                            bail!("XSPH rl.dat row was generated before its header");
-                        };
-                        radial.records.push(XsphRlDatRecord {
+                        row.radial.push(XsphRlDatRecord {
                             energy: output.energy,
                             angular_momentum: output.output_angular_momentum,
                             phase_shift: output.phase_shift,
@@ -6414,8 +6251,8 @@ fn generate_normal_potential_phase_bin_from_pot(
                         phase_shift: regular.phase.phase_shift,
                     })
                     .context("failed to apply XSPH normal-potential phase cutoff")?;
-                    phase_shifts[(energy_index, slot, spin)] = cutoff.phase_shift;
-                    if let (Some(hubbard), Some(aphase)) = (hubbard, hubbard_aphase.as_mut())
+                    row.shifts.push(cutoff.phase_shift);
+                    if let Some(hubbard) = hubbard
                         && let Ok(hubbard_angular_channel) =
                             usize::try_from(channel.angular_channel)
                         && hubbard_angular_channel <= hubbard.angular_limit
@@ -6461,30 +6298,9 @@ fn generate_normal_potential_phase_bin_from_pot(
                             )?;
                             let perturbed = xsph_regular_phase_channel(
                                 FovrgDiracSolverInput {
-                                    exchange_cycle_count: channel.cycle_count,
-                                    target_kappa: channel.kappa,
-                                    muffin_tin_radius,
-                                    target_last_index: radial_match_index,
-                                    energy: dynamics.momentum_squared,
-                                    step: prepared.radial_dx,
-                                    radii: prepared.radii.view(),
                                     exchange_correlation_potential: shifted_total_potential.view(),
-                                    valence_exchange_correlation_potential:
-                                        shifted_valence_potential.view(),
-                                    bound_large_components: bound_large,
-                                    bound_small_components: bound_small,
-                                    bound_large_coefficients,
-                                    bound_small_coefficients,
-                                    electron_counts,
-                                    valence_counts,
-                                    kappa,
-                                    muffin_tin_large_component: Complex64::new(0.0, 0.0),
-                                    muffin_tin_small_component: Complex64::new(0.0, 0.0),
-                                    atomic_number: pot.atomic_numbers[potential_index] as f64,
-                                    irregular: false,
-                                    c3_scale: channel.c3_derivative,
-                                    radial_match_index,
-                                    bound_orbital_count,
+                                    valence_exchange_correlation_potential: shifted_valence_potential.view(),
+                                    ..solver
                                 },
                                 dynamics.wave_number,
                             )
@@ -6512,18 +6328,38 @@ fn generate_normal_potential_phase_bin_from_pot(
                                     slot + 1
                                 )
                             })?;
-                        for assignment in assignments {
-                            aphase.values[(
-                                potential_index,
-                                spin,
-                                assignment.energy_index,
-                                assignment.angular_channel,
-                                assignment.magnetic_channel,
-                            )] = assignment.phase_shift;
-                        }
+                        row.hubbard.extend(assignments);
                     }
                     if cutoff.terminate_energy {
                         break;
+                    }
+                }
+                Ok(row)
+            };
+            for (energy_index, row) in energy_rows(phase_energy_count, compute_row)?
+                .into_iter()
+                .enumerate()
+            {
+                reference_energy[(energy_index, spin)] = row.reference_energy;
+                for (slot, shift) in row.shifts.into_iter().enumerate() {
+                    phase_shifts[(energy_index, slot, spin)] = shift;
+                }
+                if !row.radial.is_empty() {
+                    radial
+                        .as_mut()
+                        .context("XSPH rl.dat row was generated before its header")?
+                        .records
+                        .extend(row.radial);
+                }
+                if let Some(aphase) = hubbard_aphase.as_mut() {
+                    for assignment in row.hubbard {
+                        aphase.values[(
+                            potential_index,
+                            spin,
+                            assignment.energy_index,
+                            assignment.angular_channel,
+                            assignment.magnetic_channel,
+                        )] = assignment.phase_shift;
                     }
                 }
             }
@@ -6616,7 +6452,8 @@ fn can_generate_missing_rl_dat_from_normal_potential_handoff(
     caches: &XsphCachePaths,
     input: &XsphInput,
 ) -> Result<bool> {
-    if !input.print_rl || !rl_dat_needs_generation(&caches.rl_dat) || !caches.pot_bin.is_file() {
+    if !input.print_rl || !rl_dat_needs_generation(&caches.rl_dat) || !caches.pot_bin.is_artifact()
+    {
         return Ok(false);
     }
     can_generate_rl_dat_from_normal_potential_handoff(caches, input)
@@ -6636,7 +6473,7 @@ fn can_generate_rl_dat_from_normal_potential_handoff(
     caches: &XsphCachePaths,
     input: &XsphInput,
 ) -> Result<bool> {
-    if !input.print_rl || !caches.pot_bin.is_file() {
+    if !input.print_rl || !caches.pot_bin.is_artifact() {
         return Ok(false);
     }
     let pot = read_pot_bin(&caches.pot_bin)
@@ -6652,7 +6489,7 @@ fn can_generate_rl_dat_from_normal_potential_handoff(
 }
 
 fn rl_dat_needs_generation(path: &Path) -> bool {
-    !path.is_file() || read_xsph_rl_dat(path).is_err()
+    !path.is_artifact() || read_xsph_rl_dat(path).is_err()
 }
 
 fn can_generate_mpse_cache(
@@ -6675,7 +6512,7 @@ pub(crate) fn generate_mpse_dat_from_source_handoff(
     work_dir: &Path,
 ) -> Result<Option<MpseDatData>> {
     let caches = XsphCachePaths::new(work_dir);
-    if !work_dir.join("xsph.inp").is_file() || !caches.phase_bin.is_file() {
+    if !work_dir.join("xsph.inp").is_artifact() || !caches.phase_bin.is_artifact() {
         return Ok(None);
     }
 
@@ -7602,7 +7439,7 @@ fn generate_nrixs_xsectjas_sidecars(
     if global.control.do_nrixs != 1 {
         return Ok(None);
     }
-    if !caches.pot_bin.is_file() || !caches.config_dat.is_file() {
+    if !caches.pot_bin.is_artifact() || !caches.config_dat.is_artifact() {
         return Ok(None);
     }
 
@@ -7829,41 +7666,33 @@ fn generate_nrixs_xsectjas_sidecars_from_pot(
     ));
     let mut spectrum_norms = Array2::<f64>::zeros((phase.energy_count, phase.spin_count));
     let mut cross_sections = Array2::<Complex64>::zeros((phase.energy_count, phase.spin_count));
-    let mut fermi_cache: Option<Array1<XcpotFermiCache>> = None;
+    let xc = XsphXcpot {
+        exchange_selector: input.control.ixc0,
+        lreal: input.control.lreal,
+        fermi_level: pot.scalars.fermi_level,
+        total_potential,
+        valence_potential,
+        density: electron_density,
+        magnetization,
+        valence_density,
+        active_len: xcpot_active_len,
+        plasmon_selector: input.control.i_plsmn,
+        many_pole_self_energy: many_pole_self_energy.as_ref(),
+        broadened_table,
+        fermi_cache: OnceLock::new(),
+    };
     let mut active_rows = 0_usize;
     let photon_energy_offset_hartree = xsph_chemical_potential_hartree(input, pot);
 
     for energy_index in 0..phase.energy_count {
-        let xcpot_result = evaluate_xsph_xcpot(
-            XcpotInput {
-                exchange_selector: input.control.ixc0,
-                lreal: input.control.lreal,
-                energy: phase.energy_grid[energy_index],
-                fermi_level: pot.scalars.fermi_level,
-                total_potential,
-                valence_potential,
-                density: electron_density,
-                magnetization,
-                valence_density,
-                active_len: xcpot_active_len,
-                plasmon_selector: input.control.i_plsmn,
-                many_pole_delta_table: None,
-                many_pole_self_energy: many_pole_self_energy
-                    .as_ref()
-                    .map(|poles| poles.as_xcpot_input()),
-                fermi_cache: fermi_cache.as_ref().map(|cache| cache.view()),
-            },
-            broadened_table,
-        )
-        .with_context(|| {
-            format!(
-                "failed to evaluate XSPH xcpot for NRIXS/JAS xsectjas row {}",
-                energy_index + 1
-            )
-        })?;
-        if !xcpot_result.fermi_cache.is_empty() {
-            fermi_cache = Some(xcpot_result.fermi_cache.clone());
-        }
+        let xcpot_result = xc
+            .evaluate(phase.energy_grid[energy_index])
+            .with_context(|| {
+                format!(
+                    "failed to evaluate XSPH xcpot for NRIXS/JAS xsectjas row {}",
+                    energy_index + 1
+                )
+            })?;
 
         let setup = xsph_xsect_energy_setup(XsphXsectEnergySetupInput {
             energy: phase.energy_grid[energy_index],
@@ -7891,17 +7720,9 @@ fn generate_nrixs_xsectjas_sidecars_from_pot(
             initial_spinor.small.len(),
             electron_density_column.len()
         );
-        let solver_total_potential =
-            extend_xcpot_potential(&xcpot_result.total_potential, prepared.radii.len(), "total")?;
-        let solver_valence_potential = if xcpot_result.valence_potential.is_empty() {
-            solver_total_potential.clone()
-        } else {
-            extend_xcpot_potential(
-                &xcpot_result.valence_potential,
-                prepared.radii.len(),
-                "valence",
-            )?
-        };
+        let (solver_total_potential, valence) =
+            solver_potentials(&xcpot_result, prepared.radii.len())?;
+        let solver_valence_potential = valence.as_ref().unwrap_or(&solver_total_potential);
         let target_last_index = setup
             .active_radial_len
             .checked_sub(1)
@@ -8379,7 +8200,7 @@ fn xsph_excitation_poles_from_loss(
     if input.control.i_plsmn <= 0 {
         return Ok(None);
     }
-    if exchange_selector != 0 || !caches.loss_dat.is_file() {
+    if exchange_selector != 0 || !caches.loss_dat.is_artifact() {
         return Ok(None);
     }
     let requested_poles = usize::try_from(input.control.n_poles)
@@ -8409,7 +8230,7 @@ fn write_or_generate_xsph_excitation_poles_cache(
         .context("failed to assemble XSPH MPSE exc.dat handoff")?;
     let generated_text =
         exc_dat_string(&generated).context("failed to render XSPH MPSE exc.dat handoff")?;
-    let changed = if caches.exc_dat.is_file() {
+    let changed = if caches.exc_dat.is_artifact() {
         match read_exc_dat(&caches.exc_dat) {
             Ok(cached) => {
                 exc_dat_string(&cached)
@@ -8424,8 +8245,8 @@ fn write_or_generate_xsph_excitation_poles_cache(
 
     write_exc_dat(&caches.exc_dat, &generated)
         .with_context(|| format!("failed to write {}", caches.exc_dat.display()))?;
-    if changed && caches.specfunct_dat.is_file() {
-        std::fs::remove_file(&caches.specfunct_dat).with_context(|| {
+    if changed && caches.specfunct_dat.is_artifact() {
+        refeff_io::fs::remove_file(&caches.specfunct_dat).with_context(|| {
             format!(
                 "failed to invalidate stale {} after XSPH excitation-pole refresh",
                 caches.specfunct_dat.display()
@@ -8467,7 +8288,7 @@ fn generate_normal_potential_xsect_dat(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<Option<GeneratedNormalXsect>> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(None);
     }
     if phase.q_count != 1
@@ -8657,7 +8478,7 @@ fn generate_tdlda_pmbse_xsedge_dat_for_spin(
     const ABSORBER_INDEX: usize = 0;
 
     let advanced = normal_xsect_effective_advanced(input);
-    if !caches.pot_bin.is_file() || !caches.config_dat.is_file() {
+    if !caches.pot_bin.is_artifact() || !caches.config_dat.is_artifact() {
         return Ok(None);
     }
 
@@ -8867,7 +8688,7 @@ fn generate_tdlda_pmbse_xsedge_dat_for_spin(
         energy_count,
     )
     .context("failed to prepare XSPH TDLDA PMBSE separation function")?;
-    let mut fermi_cache: Option<Array1<XcpotFermiCache>> = None;
+
     let mut active_rows = 0_usize;
     let chemical_potential = xsph_chemical_potential_hartree(input, &pot);
     let broadened_table = load_xsph_broadened_table(&caches.work_dir, input.control.ixc0)?;
@@ -8922,37 +8743,30 @@ fn generate_tdlda_pmbse_xsedge_dat_for_spin(
         None
     };
 
+    let xc = XsphXcpot {
+        exchange_selector: input.control.ixc0,
+        lreal: input.control.lreal,
+        fermi_level: pot.scalars.fermi_level,
+        total_potential,
+        valence_potential,
+        density: electron_density,
+        magnetization,
+        valence_density,
+        active_len: xcpot_active_len,
+        plasmon_selector: input.control.i_plsmn,
+        many_pole_self_energy: many_pole_self_energy.as_ref(),
+        broadened_table: broadened_table.as_ref(),
+        fermi_cache: OnceLock::new(),
+    };
     for (energy_index, &energy_hartree) in plan.multipliers.energy_hartree.iter().enumerate() {
-        let xcpot_result = evaluate_xsph_xcpot(
-            XcpotInput {
-                exchange_selector: input.control.ixc0,
-                lreal: input.control.lreal,
-                energy: Complex64::new(energy_hartree, 0.0),
-                fermi_level: pot.scalars.fermi_level,
-                total_potential,
-                valence_potential,
-                density: electron_density,
-                magnetization,
-                valence_density,
-                active_len: xcpot_active_len,
-                plasmon_selector: input.control.i_plsmn,
-                many_pole_delta_table: None,
-                many_pole_self_energy: many_pole_self_energy
-                    .as_ref()
-                    .map(|poles| poles.as_xcpot_input()),
-                fermi_cache: fermi_cache.as_ref().map(|cache| cache.view()),
-            },
-            broadened_table.as_ref(),
-        )
-        .with_context(|| {
-            format!(
-                "failed to evaluate XSPH TDLDA xcpot for xsedge.dat row {}",
-                energy_index + 1
-            )
-        })?;
-        if !xcpot_result.fermi_cache.is_empty() {
-            fermi_cache = Some(xcpot_result.fermi_cache.clone());
-        }
+        let xcpot_result = xc
+            .evaluate(Complex64::new(energy_hartree, 0.0))
+            .with_context(|| {
+                format!(
+                    "failed to evaluate XSPH TDLDA xcpot for xsedge.dat row {}",
+                    energy_index + 1
+                )
+            })?;
         reference_energy[energy_index] = xcpot_result.reference_energy;
 
         let setup = xsph_xsect_energy_setup(XsphXsectEnergySetupInput {
@@ -8978,17 +8792,9 @@ fn generate_tdlda_pmbse_xsedge_dat_for_spin(
             initial_large.len(),
             initial_small.len()
         );
-        let solver_total_potential =
-            extend_xcpot_potential(&xcpot_result.total_potential, prepared.radii.len(), "total")?;
-        let solver_valence_potential = if xcpot_result.valence_potential.is_empty() {
-            solver_total_potential.clone()
-        } else {
-            extend_xcpot_potential(
-                &xcpot_result.valence_potential,
-                prepared.radii.len(),
-                "valence",
-            )?
-        };
+        let (solver_total_potential, valence) =
+            solver_potentials(&xcpot_result, prepared.radii.len())?;
+        let solver_valence_potential = valence.as_ref().unwrap_or(&solver_total_potential);
         let target_last_index = setup
             .active_radial_len
             .checked_sub(1)
@@ -9336,8 +9142,8 @@ fn generate_tdlda_pmbse_xsedge_dat_for_spin(
 fn tdlda_nonlocal_source_is_supported(caches: &XsphCachePaths, nonlocal: i32) -> bool {
     match nonlocal {
         0 => true,
-        1 => caches.pot_ch.is_file(),
-        2 => caches.yoshi_dat.is_file() || caches.wscrn_dat.is_file(),
+        1 => caches.pot_ch.is_artifact(),
+        2 => caches.yoshi_dat.is_artifact() || caches.wscrn_dat.is_artifact(),
         _ => false,
     }
 }
@@ -9356,7 +9162,7 @@ fn tdlda_core_hole_potential_from_source(
 
     let source_values = match nonlocal {
         1 => {
-            if !caches.pot_ch.is_file() {
+            if !caches.pot_ch.is_artifact() {
                 return Ok(None);
             }
             let screened = read_pot_bin(&caches.pot_ch)
@@ -9368,9 +9174,9 @@ fn tdlda_core_hole_potential_from_source(
             screened.total_potential.column(ABSORBER_INDEX).to_owned()
         }
         2 => {
-            let screened = if caches.yoshi_dat.is_file() {
+            let screened = if caches.yoshi_dat.is_artifact() {
                 read_tdlda_yoshi_potential(&caches.yoshi_dat)?
-            } else if caches.wscrn_dat.is_file() {
+            } else if caches.wscrn_dat.is_artifact() {
                 read_wscrn_dat(&caches.wscrn_dat)
                     .with_context(|| format!("failed to read {}", caches.wscrn_dat.display()))?
                     .screened_potential
@@ -9423,7 +9229,7 @@ fn tdlda_core_hole_potential_from_source(
 }
 
 fn read_tdlda_yoshi_potential(path: &Path) -> Result<Array1<f64>> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let mut values = Vec::new();
     for (line_index, raw) in text.lines().enumerate() {
@@ -9867,39 +9673,31 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
         // FEFF's xcpot cache belongs to one XSECT invocation, hence one
         // signed spin selector. Sharing it across spins reuses the first
         // spin's reference potential in the second channel.
-        let mut fermi_cache: Option<Array1<XcpotFermiCache>> = None;
+        let xc = XsphXcpot {
+            exchange_selector: input.control.ixc0,
+            lreal: input.control.lreal,
+            fermi_level: pot.scalars.fermi_level,
+            total_potential,
+            valence_potential,
+            density: electron_density,
+            magnetization,
+            valence_density,
+            active_len: xcpot_active_len,
+            plasmon_selector: input.control.i_plsmn,
+            many_pole_self_energy: many_pole_self_energy.as_ref(),
+            broadened_table,
+            fermi_cache: OnceLock::new(),
+        };
 
-        for energy_index in 0..energy_count {
-            let xcpot_result = evaluate_xsph_xcpot(
-                XcpotInput {
-                    exchange_selector: input.control.ixc0,
-                    lreal: input.control.lreal,
-                    energy: phase.energy_grid[energy_index],
-                    fermi_level: pot.scalars.fermi_level,
-                    total_potential,
-                    valence_potential,
-                    density: electron_density,
-                    magnetization,
-                    valence_density,
-                    active_len: xcpot_active_len,
-                    plasmon_selector: input.control.i_plsmn,
-                    many_pole_delta_table: None,
-                    many_pole_self_energy: many_pole_self_energy
-                        .as_ref()
-                        .map(|poles| poles.as_xcpot_input()),
-                    fermi_cache: fermi_cache.as_ref().map(|cache| cache.view()),
-                },
-                broadened_table,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to evaluate XSPH xcpot for xsect.dat energy row {}",
-                    energy_index + 1
-                )
-            })?;
-            if !xcpot_result.fermi_cache.is_empty() {
-                fermi_cache = Some(xcpot_result.fermi_cache.clone());
-            }
+        let compute_row = |energy_index: usize| -> Result<_> {
+            let xcpot_result = xc
+                .evaluate(phase.energy_grid[energy_index])
+                .with_context(|| {
+                    format!(
+                        "failed to evaluate XSPH xcpot for xsect.dat energy row {}",
+                        energy_index + 1
+                    )
+                })?;
 
             let setup = xsph_xsect_energy_setup(XsphXsectEnergySetupInput {
                 energy: phase.energy_grid[energy_index],
@@ -9914,7 +9712,7 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
             })
             .context("failed to set up XSPH xsect energy row")?;
             if setup.decision != XsphXsectEnergyDecision::Active {
-                continue;
+                return Ok(None);
             }
             ensure!(
                 setup.active_radial_len <= initial_large.len()
@@ -9949,27 +9747,16 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
             })
             .context("failed to plan XSPH xsect transitions")?;
             if plan.transitions.is_empty() {
-                continue;
+                return Ok(None);
             }
             ensure!(
                 normal_xsect_positive_izstd_transitions_supported(advanced, &plan.transitions),
                 "XSPH positive-izstd xsect generation rejects nonrelativistic M1 because FEFF radint stops for mult=1 with ifl < 0"
             );
 
-            let solver_total_potential = extend_xcpot_potential(
-                &xcpot_result.total_potential,
-                prepared.radii.len(),
-                "total",
-            )?;
-            let solver_valence_potential = if xcpot_result.valence_potential.is_empty() {
-                solver_total_potential.clone()
-            } else {
-                extend_xcpot_potential(
-                    &xcpot_result.valence_potential,
-                    prepared.radii.len(),
-                    "valence",
-                )?
-            };
+            let (solver_total_potential, valence) =
+                solver_potentials(&xcpot_result, prepared.radii.len())?;
+            let solver_valence_potential = valence.as_ref().unwrap_or(&solver_total_potential);
             let standard_screened_fields = if advanced.izstd > 0 {
                 let unity_fscf = Array1::<Complex64>::from_elem(
                     setup.active_radial_len,
@@ -10118,29 +9905,28 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
                     radial_match_index,
                     bound_orbital_count,
                 };
-                let regular = xsph_xsect_regular_channel(XsphXsectRegularChannelInput {
-                solver,
-                wave_number: setup.wave_number,
-            })
-            .with_context(|| {
-                format!(
-                    "failed to solve XSPH xsect regular channel for energy row {}, transition {}",
-                    energy_index + 1,
-                    transition.transition_index_1based
-                )
-            })?;
-                let irregular = xsph_xsect_irregular_channel(XsphXsectIrregularChannelInput {
-                solver,
-                wave_number: setup.wave_number,
-                regular_channel: &regular,
-            })
-            .with_context(|| {
-                format!(
-                    "failed to solve XSPH xsect irregular channel for energy row {}, transition {}",
-                    energy_index + 1,
-                    transition.transition_index_1based
-                )
-            })?;
+                let solve_pair = |solver, label: &str| -> Result<_> {
+                    let failure = |kind: &str| {
+                        format!(
+                            "failed to solve XSPH xsect {label}{kind} channel for energy row {}, transition {}",
+                            energy_index + 1,
+                            transition.transition_index_1based
+                        )
+                    };
+                    let regular = xsph_xsect_regular_channel(XsphXsectRegularChannelInput {
+                        solver,
+                        wave_number: setup.wave_number,
+                    })
+                    .with_context(|| failure("regular"))?;
+                    let irregular = xsph_xsect_irregular_channel(XsphXsectIrregularChannelInput {
+                        solver,
+                        wave_number: setup.wave_number,
+                        regular_channel: &regular,
+                    })
+                    .with_context(|| failure("irregular"))?;
+                    Ok((regular, irregular))
+                };
+                let (regular, irregular) = solve_pair(solver, "")?;
                 regular_channels.push(regular);
                 irregular_channels.push(irregular);
 
@@ -10152,31 +9938,8 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
                         c3_scale: 1,
                         ..solver
                     };
-                    let retry_regular =
-                    xsph_xsect_regular_channel(XsphXsectRegularChannelInput {
-                        solver: retry_solver,
-                        wave_number: setup.wave_number,
-                    })
-                    .with_context(|| {
-                        format!(
-                            "failed to solve XSPH xsect spin-orbit-removed regular channel for energy row {}, transition {}",
-                            energy_index + 1,
-                            transition.transition_index_1based
-                        )
-                    })?;
-                    let retry_irregular =
-                    xsph_xsect_irregular_channel(XsphXsectIrregularChannelInput {
-                        solver: retry_solver,
-                        wave_number: setup.wave_number,
-                        regular_channel: &retry_regular,
-                    })
-                    .with_context(|| {
-                        format!(
-                            "failed to solve XSPH xsect spin-orbit-removed irregular channel for energy row {}, transition {}",
-                            energy_index + 1,
-                            transition.transition_index_1based
-                        )
-                    })?;
+                    let (retry_regular, retry_irregular) =
+                        solve_pair(retry_solver, "spin-orbit-removed ")?;
                     retry_regular_channels.push(retry_regular);
                     retry_irregular_channels.push(retry_irregular);
                 }
@@ -10251,6 +10014,15 @@ fn generate_normal_potential_xsect_dat_from_pot_single_multipole(
                     )
                 })?
                 .output_normalization
+            };
+            Ok(Some(output_normalization))
+        };
+        for (energy_index, row) in energy_rows(energy_count, compute_row)?
+            .into_iter()
+            .enumerate()
+        {
+            let Some(output_normalization) = row else {
+                continue;
             };
             spectrum_norms[(energy_index, spin_index)] = output_normalization.spectrum_norm;
             cross_sections[(energy_index, spin_index)] = output_normalization.cross_section;
@@ -10919,6 +10691,17 @@ fn normal_xsect_phiscf_wfirdc_assembly(
     })
 }
 
+fn solver_potentials(
+    result: &XcpotReferenceShift,
+    radial_count: usize,
+) -> Result<(Array1<Complex64>, Option<Array1<Complex64>>)> {
+    let total = extend_xcpot_potential(&result.total_potential, radial_count, "total")?;
+    let valence = (!result.valence_potential.is_empty())
+        .then(|| extend_xcpot_potential(&result.valence_potential, radial_count, "valence"))
+        .transpose()?;
+    Ok((total, valence))
+}
+
 fn extend_xcpot_potential(
     source: &Array1<Complex64>,
     radial_count: usize,
@@ -11035,31 +10818,35 @@ fn write_or_generate_emesh_sidecars(
     caches: &XsphCachePaths,
     input: &XsphInput,
     phase: &PhaseBinData,
+    phase_changed: bool,
 ) -> Result<usize> {
-    let mut written = 0_usize;
-    if emesh_dat_needs_generation(&caches.emesh_dat) {
-        let data = emesh_dat_from_phase_bin(phase, input.control.ispec)
-            .context("failed to generate emesh.dat from phase.bin")?;
-        write_emesh_cache(&caches.emesh_dat, &data)?;
-        written += 1;
+    let data = if !phase_changed && let Ok(data) = read_emesh_dat(&caches.emesh_dat) {
+        data
     } else {
-        let data = read_emesh_dat(&caches.emesh_dat)
-            .with_context(|| format!("failed to read {}", caches.emesh_dat.display()))?;
-        write_emesh_cache(&caches.emesh_dat, &data)?;
-        written += 1;
-    }
-    if emesh_bin_needs_generation(&caches.emesh_bin) {
-        let data = emesh_bin_from_phase_bin(phase)
-            .context("failed to generate emesh.bin from phase.bin")?;
-        write_emesh_bin_cache(&caches.emesh_bin, &data)?;
-        written += 1;
+        emesh_dat_from_phase_bin(phase, input.control.ispec)
+            .context("failed to generate emesh.dat from phase.bin")?
+    };
+    write_emesh_cache(&caches.emesh_dat, &data)?;
+    // Native XSPH writes the unrounded binary mesh before phase.bin.
+    // Retain that mesh when regenerating the same grid. A changed grid
+    // must follow the new phase even when the old file is readable.
+    let data = if let Ok(data) = read_emesh_bin(&caches.emesh_bin)
+        && (!phase_changed
+            || (data.horizontal_count == phase.main_energy_count
+                && data.danes_extension_count == phase.auxiliary_energy_count
+                && complex_slices_match(
+                    &data.energy_hartree,
+                    &phase.energy_grid,
+                    0.0,
+                    2.0 * f64::EPSILON,
+                )))
+    {
+        data
     } else {
-        let data = read_emesh_bin(&caches.emesh_bin)
-            .with_context(|| format!("failed to read {}", caches.emesh_bin.display()))?;
-        write_emesh_bin_cache(&caches.emesh_bin, &data)?;
-        written += 1;
-    }
-    Ok(written)
+        emesh_bin_from_phase_bin(phase).context("failed to generate emesh.bin from phase.bin")?
+    };
+    write_emesh_bin_cache(&caches.emesh_bin, &data)?;
+    Ok(2)
 }
 
 fn emesh_sidecars_need_generation(caches: &XsphCachePaths) -> bool {
@@ -11067,11 +10854,11 @@ fn emesh_sidecars_need_generation(caches: &XsphCachePaths) -> bool {
 }
 
 fn emesh_dat_needs_generation(path: &Path) -> bool {
-    !path.is_file() || read_emesh_dat(path).is_err()
+    !path.is_artifact() || read_emesh_dat(path).is_err()
 }
 
 fn emesh_bin_needs_generation(path: &Path) -> bool {
-    !path.is_file() || read_emesh_bin(path).is_err()
+    !path.is_artifact() || read_emesh_bin(path).is_err()
 }
 
 fn can_generate_initial_phase_mesh_handoff(
@@ -11099,7 +10886,7 @@ fn generate_initial_phase_mesh(
     caches: &XsphCachePaths,
     input: &XsphInput,
 ) -> Result<Option<InitialPhaseMesh>> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(None);
     }
 
@@ -11602,7 +11389,7 @@ fn generate_mpse_dat(
     input: &XsphInput,
     phase: &PhaseBinData,
 ) -> Result<Option<MpseDatData>> {
-    if !caches.pot_bin.is_file() {
+    if !caches.pot_bin.is_artifact() {
         return Ok(None);
     }
     let Ok(pot) = read_pot_bin(&caches.pot_bin) else {
@@ -11771,17 +11558,17 @@ fn mpse_header_line(wigner_seitz_radius: f64, plasma_frequency_ev: f64) -> Resul
 
 fn read_input(work_dir: &Path) -> Result<XsphInput> {
     let input_path = work_dir.join("xsph.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     XsphInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
 }
 
 fn read_optional_global_input(path: &Path) -> Result<Option<GlobalInput>> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     GlobalInput::parse_str(path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
@@ -11806,7 +11593,7 @@ fn write_or_preserve_rl_dat(
         return Ok(1);
     }
 
-    if caches.rl_dat.is_file() {
+    if caches.rl_dat.is_artifact() {
         let data = read_xsph_rl_dat(&caches.rl_dat)
             .with_context(|| format!("failed to read {}", caches.rl_dat.display()))?;
         write_xsph_rl_cache(&caches.rl_dat, &data)?;
@@ -11868,7 +11655,7 @@ fn phase_text_sidecar_rewrite_count(
 }
 
 fn phase_text_sidecar_needs_rewrite(path: &Path, expected: &str) -> bool {
-    match std::fs::read_to_string(path) {
+    match refeff_io::fs::read_to_string(path) {
         Ok(existing) => existing != expected,
         Err(error) if error.kind() == ErrorKind::NotFound => true,
         Err(_) => true,
@@ -11876,7 +11663,7 @@ fn phase_text_sidecar_needs_rewrite(path: &Path, expected: &str) -> bool {
 }
 
 fn write_phase_text_file(path: &Path, text: &str) -> Result<()> {
-    std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
+    refeff_io::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn phase_text_dat_string(phase: &PhaseBinData, potential_index: usize) -> Result<String> {
@@ -12020,7 +11807,7 @@ fn write_emesh_bin_cache(path: &Path, data: &EmeshBinData) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -12030,7 +11817,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn write_or_generate_module_log(path: &Path, phase: &PhaseBinData) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_xsph_module_log(path, phase)
@@ -12041,7 +11828,7 @@ fn write_or_recover_module_log(
     phase: &PhaseBinData,
     source_handoff_written: bool,
 ) -> Result<usize> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_xsph_module_log(path, phase);
     }
     write_or_generate_module_log(path, phase)
@@ -12140,11 +11927,11 @@ impl XsphCachePaths {
     }
 
     fn has_phase_cache(&self) -> bool {
-        self.phase_bin.is_file()
+        self.phase_bin.is_artifact()
     }
 
     fn has_complete_base_outputs(&self) -> bool {
-        self.phase_bin.is_file() && self.xsect_dat.is_file()
+        self.phase_bin.is_artifact() && self.xsect_dat.is_artifact()
     }
 
     fn phase_dat(&self, potential_index: usize) -> PathBuf {

@@ -184,7 +184,8 @@ pub fn sfconv_apl_dat_string(poles: &SfconvRdepsPoleTable) -> Result<String> {
 /// Write FEFF `SO2CONV` `apl.dat` pole diagnostics.
 pub fn write_sfconv_apl_dat(path: impl AsRef<Path>, poles: &SfconvRdepsPoleTable) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, sfconv_apl_dat_string(poles)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, sfconv_apl_dat_string(poles)?)
+        .map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `exc.dat` like `SFCONV/rdeps.f90`, creating the fallback if absent.
@@ -197,14 +198,14 @@ pub fn read_or_create_sfconv_rdeps(
     max_poles: usize,
 ) -> Result<SfconvRdepsPoleTable> {
     let path = path.as_ref();
-    match std::fs::read_to_string(path) {
+    match crate::fs::read_to_string(path) {
         Ok(text) => {
             let data = parse_exc_dat(&text)?;
             sfconv_rdeps_from_exc_dat(&data, max_poles)
         }
         Err(source) if source.kind() == ErrorKind::NotFound => {
             let text = sfconv_rdeps_fallback_exc_dat_string(plasma_frequency_hartree)?;
-            std::fs::write(path, text).map_err(|source| IoError::io(path, source))?;
+            crate::fs::write(path, text).map_err(|source| IoError::io(path, source))?;
             sfconv_rdeps_fallback_poles(plasma_frequency_hartree, max_poles)
         }
         Err(source) => Err(IoError::io(path, source)),
@@ -316,13 +317,13 @@ pub fn parse_exc_dat(text: &str) -> Result<ExcDatData> {
 /// Write FEFF `exc.dat` text to a file.
 pub fn write_exc_dat(path: impl AsRef<Path>, data: &ExcDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, exc_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, exc_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `exc.dat` text from a file.
 pub fn read_exc_dat(path: impl AsRef<Path>) -> Result<ExcDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_exc_dat(&text)
 }
 
@@ -416,9 +417,7 @@ fn validate_rdeps_plasma_frequency(plasma_frequency_hartree: f64) -> Result<()> 
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("invalid {field} value {token:?}")))
 }
 
@@ -451,7 +450,7 @@ fn parse_error_value(line: usize, message: impl Into<String>) -> IoError {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

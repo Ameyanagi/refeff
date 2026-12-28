@@ -172,14 +172,14 @@ pub fn edges_dat_string(data: &EdgesDatData) -> Result<String> {
 /// Read FEFF `edges.dat` text from a file.
 pub fn read_edges_dat(path: impl AsRef<Path>) -> Result<EdgesDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_edges_dat(&text)
 }
 
 /// Write FEFF `edges.dat` text to a file.
 pub fn write_edges_dat(path: impl AsRef<Path>, data: &EdgesDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, edges_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, edges_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Parse FEFF `chemical.dat` text.
@@ -235,14 +235,14 @@ pub fn chemical_dat_string(data: &ChemicalDatData) -> Result<String> {
 /// Read FEFF `chemical.dat` text from a file.
 pub fn read_chemical_dat(path: impl AsRef<Path>) -> Result<ChemicalDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_chemical_dat(&text)
 }
 
 /// Write FEFF `chemical.dat` text to a file.
 pub fn write_chemical_dat(path: impl AsRef<Path>, data: &ChemicalDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, chemical_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, chemical_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Parse FEFF `emesh.dat` text.
@@ -347,14 +347,14 @@ pub fn emesh_dat_string(data: &EmeshDatData) -> Result<String> {
 /// Read FEFF `emesh.dat` text from a file.
 pub fn read_emesh_dat(path: impl AsRef<Path>) -> Result<EmeshDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_emesh_dat(&text)
 }
 
 /// Write FEFF `emesh.dat` text to a file.
 pub fn write_emesh_dat(path: impl AsRef<Path>, data: &EmeshDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, emesh_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, emesh_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn validate_edges_dat(data: &EdgesDatData) -> Result<()> {
@@ -523,7 +523,7 @@ fn header_field(index: usize) -> &'static str {
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error_value(
             path,
             line,
@@ -573,7 +573,7 @@ fn parse_error_value(path: &'static str, line: usize, message: impl Into<String>
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

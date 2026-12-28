@@ -186,14 +186,14 @@ pub fn specfunct_dat_bytes(data: &SfconvSpecfunctData) -> Result<Vec<u8>> {
 /// Read FEFF `specfunct.dat` from a file.
 pub fn read_specfunct_dat(path: impl AsRef<Path>) -> Result<SfconvSpecfunctData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_specfunct_dat(&bytes)
 }
 
 /// Write FEFF `specfunct.dat` bytes to a file.
 pub fn write_specfunct_dat(path: impl AsRef<Path>, data: &SfconvSpecfunctData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, specfunct_dat_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, specfunct_dat_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Endian {

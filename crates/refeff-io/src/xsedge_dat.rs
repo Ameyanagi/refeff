@@ -215,13 +215,13 @@ pub fn parse_xsedge_dat(text: &str) -> Result<XsedgeDatData> {
 /// Write FEFF `xsedge.dat` text to a file.
 pub fn write_xsedge_dat(path: impl AsRef<Path>, data: &XsedgeDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, xsedge_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, xsedge_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `xsedge.dat` text from a file.
 pub fn read_xsedge_dat(path: impl AsRef<Path>) -> Result<XsedgeDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_xsedge_dat(&text)
 }
 
@@ -342,14 +342,11 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::XsedgeDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::XsedgeDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite(field: &'static str, value: f64, row: usize) -> Result<()> {
