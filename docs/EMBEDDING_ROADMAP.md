@@ -22,37 +22,21 @@ new public API or a dependency cycle.
 
 ### 1. Typed EXAFS outputs and early artifact selection
 
-Add an engine result that retains the owned FF2X output before it is written:
+The facade returns typed `MemoryRunResult::spectra` and optional `paths`.
+It retains generated FF2X results where possible and decodes validated
+files on cache hits or after SFCONV. `Runner::with_artifacts` selects
+the files returned to the caller. With `ArtifactSelection::None`, ordinary
+EXAFS can skip formatting the final spectra when no later stage needs them.
 
-```rust
-pub struct ExafsResult {
-    pub chi: ChiDatData,
-    pub xmu: XmuDatData,
-    pub paths: Vec<ExafsPath>,
-}
-```
-
-Each path must distinguish the raw `feffNNNN.dat` scattering table from the
-damped per-path chi contribution. It must also retain the numerical path
-identity, geometry, criterion, and whether the path was included in the sum.
+Future per-path results should distinguish the raw `feffNNNN.dat` scattering
+table from the damped per-path chi contribution. Retain the numerical path
+identity, geometry, criterion and whether the path was included in the sum.
 Filename parsing is not a safe identity mechanism because FEFF's four-digit
 suffix truncates larger indices.
 
-Build artifact selection into the same data flow:
-
-```rust
-pub enum ArtifactPolicy {
-    PathsOnly,
-    SpectrumOnly,
-    All,
-    Selected(ArtifactSelection),
-}
-```
-
-Selection must happen before serialization and before artifacts are loaded
-into the facade result. Cached runs need an explicit contract: either reparse
-requested typed outputs, return `None`, or require recomputation. The API
-must not silently claim a no-round-trip result after a cache-only run.
+Apply selection earlier to other products when no consumer needs the
+formatted bytes. Keep generated and validated outputs distinct from
+unrelated artifacts supplied in the request.
 
 ### 2. Extend feature gating beyond EXAFS
 
@@ -76,27 +60,27 @@ if interpreted as independently runnable stages.
 
 ### 3. Cancellation, deadlines, and scoped execution
 
-Introduce a clonable execution context carrying a cancellation token, absolute
-deadline, and runner-owned Rayon pool. Start with checkpoints before and after
-each pipeline stage, then add deeper checkpoints to POT SCF iterations, FMS
-energy/k-point loops, KSPACE retries, and outer RIXS rows.
+`Runner` accepts a cancellation token and an absolute deadline. The scheduler
+and numerical loops check for interruption, including at POT SCF iterations
+and FMS energies. Future checkpoints should cover long uninterrupted work
+such as outer RIXS rows.
 
 Cancellation must be a typed facade error and must never be converted into an
 "unsupported source" cache miss. Recompute mode must keep its current atomic
 publication property when cancelled.
 
-Faer's current high-level APIs read process-global parallelism. Until explicit
-per-call parallelism is threaded through `refeff-linalg`, protect the
-set/run/restore region with a mutex and document that concurrent calculations
-are serialized. A runner-owned Rayon pool alone does not make faer settings
-independent.
+Runner workers pass explicit parallelism to faer's matrix multiplication,
+LU and eigenvalue kernels. Concurrent calls can use different worker counts.
+The legacy process-wide settings still apply to unscoped library callers.
 
 ### 4. Memory-native execution
 
-Replace the private temporary directory transport stage by stage. Keep the
-file-backed engine as a compatibility adapter and parity oracle while typed
-handoffs become the primary path. Do not attempt this as one rewrite: POT,
-GENFMT/FF2X, and path outputs have different ownership and cache semantics.
+`Runner::run_in_memory` uses a private RAM workspace shared with the
+calculation's Rayon workers. Fresh file runs can opt into the same transport
+with `Runner::with_memory_staging`. APOT, POT, PHASE and GG readers reuse
+decoded models while their formatted bytes match. Keeping these bytes
+preserves FEFF round trips. The remaining work is to pass more typed data
+directly between stages while retaining the file-backed compatibility tests.
 
 ### 5. Prepared calculations and instrumentation
 

@@ -88,9 +88,9 @@ reporting the fastest run.
 
 Cancellation is cooperative. It is checked at scheduler, SCF and FMS energy
 boundaries; an active matrix factorization must return before it can stop.
-A calculation owns its Rayon pool. ReFEFF serializes its faer set/run/restore
-scope because faer's high-level APIs read a global policy; unrelated faer users
-must coordinate externally. Recompute replaces the entire output directory.
+The September implementation serialized changes to faer's global policy.
+Current runners use [per-call parallelism](EMBEDDING_ROADMAP.md) with
+independent Rayon pools. Recompute replaces the entire output directory.
 
 `REFEFF_CACHE=provenance` opts into fingerprint validation. Unset or `audit` uses
 legacy regeneration comparisons. Fast hits restore the cached stage’s generated-file
