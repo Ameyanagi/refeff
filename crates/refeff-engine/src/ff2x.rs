@@ -1,7 +1,6 @@
 mod scratch;
 use crate::dmdw_path::{DmdwPathInput, DmdwPathPlan};
 use refeff_io::fs::WorkspacePath as _;
-use scratch::Ff2xScratchWorkDir;
 
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -331,7 +330,9 @@ fn cached_non_exafs_outputs_are_stale_against_source(
         return Ok(false);
     }
 
-    let scratch = Ff2xScratchWorkDir::copy_source_files_from(work_dir)?;
+    let scratch = crate::execution::ScratchWorkspace::new(work_dir, "refeff-ff2x-source-")
+        .context("failed to create FF2X source scratch directory")?;
+    scratch.stage_inputs(work_dir, scratch::source_files(work_dir)?)?;
     let Some(_) = evaluate_optional_path_damping_handoffs(scratch.path(), input)? else {
         return Ok(false);
     };

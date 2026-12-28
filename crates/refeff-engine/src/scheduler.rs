@@ -150,18 +150,6 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    // Active Hubbard starts with an ordinary spectrum phase because LDOS
-    // has not created v_hubbard.bin yet.  Record that bootstrap boundary
-    // before the first XSPH/FMS pass.  After LDOS's two internal passes the
-    // normal spectrum must be refreshed from the newly active Hubbard
-    // source, matching FEFF's POT -> LDOS -> XSPH -> FMS final ordering.
-    let active_hubbard_spectrum_bootstrap_pending =
-        ldos::active_hubbard_spectrum_bootstrap_pending(work_dir)?;
-    let fresh_hubbard = active_hubbard_spectrum_bootstrap_pending
-        && ["phase.bin", "gg.bin", "gg.dat", "fms.bin"]
-            .iter()
-            .all(|name| !work_dir.join(name).is_artifact());
-
     // MPSE XSPH consumes the loss function as its excitation-pole source.
     // OPCONS may need the freshly generated POT Norman radii to determine
     // default number densities, so run it after POT but before SCREEN/XSPH.
@@ -269,6 +257,29 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
+    // An earlier audit may have committed the current POT and stopped
+    // before refreshing the magnetic sources. Never use those sources to
+    // bootstrap XSPH, even when this run found a valid POT.
+    let mut refreshed_hubbard = false;
+    if managed_scf && let Some(plan) = ldos::managed_hubbard(work_dir)? {
+        run_required_module(reports, "ldos", "file(s)", || {
+            ldos::refresh_managed_hubbard(work_dir, plan)
+        })?;
+        refreshed_hubbard = true;
+    }
+
+    // Active Hubbard starts with an ordinary spectrum phase because LDOS
+    // has not created v_hubbard.bin yet.  Record that bootstrap boundary
+    // before the first XSPH/FMS pass.  After LDOS's two internal passes the
+    // normal spectrum must be refreshed from the newly active Hubbard
+    // source, matching FEFF's POT -> LDOS -> XSPH -> FMS final ordering.
+    let active_hubbard_spectrum_bootstrap_pending =
+        ldos::active_hubbard_spectrum_bootstrap_pending(work_dir)?;
+    let fresh_hubbard = active_hubbard_spectrum_bootstrap_pending
+        && ["phase.bin", "gg.bin", "gg.dat", "fms.bin"]
+            .iter()
+            .all(|name| !work_dir.join(name).is_artifact());
+
     // Discovery can compute the phase and cross section for this run.
     // Include that work in the XSPH time, along with publication.
     let xsph_start = Instant::now();
@@ -354,7 +365,12 @@ pub(super) fn run_supported_cached_modules_into(
     }
 
     ldos::with_preserved_active_hubbard_ldos_magnetic_sources(work_dir, |trace| {
-        if fms::has_runnable_fms_solver(work_dir)? {
+        if refreshed_hubbard || fms::has_runnable_fms_solver(work_dir)? {
+            let trace = if refreshed_hubbard {
+                fms::HubbardTrace::RefreshAfterLdos
+            } else {
+                trace
+            };
             // The solver records whether a readable matrix was stale.
             run_required_module(reports, "fms", "file(s)", || {
                 fms::run_fms_with_hubbard_trace(work_dir, trace)
@@ -541,83 +557,38 @@ pub(super) fn run_supported_cached_modules_into(
     }
 
     let mut hubbard_spectrum = ldos::HubbardSpectrum::Standalone;
-    if ldos::has_cached_ldos_output(work_dir)? {
-        execution::start("ldos")?;
-        let stage_start = Instant::now();
-        let count = ldos::run_in_dir(work_dir).context("failed to run supported ldos stage")?;
-        if count > 0 {
-            reports.push(SupportedModuleReport {
-                name: "ldos",
-                count,
-                unit: "file(s)",
-                status: StageStatus::Cached,
-                duration_ms: elapsed_ms(stage_start),
-            });
-            let index = reports.len();
-            if let Some(report) = reports.last_mut() {
-                print_stage_line(index, report);
+    if !refreshed_hubbard {
+        let cached = ldos::has_cached_ldos_output(work_dir)?;
+        let repair = !cached && ldos::has_recoverable_ldos_output(work_dir)?;
+        if cached || repair || ldos::has_supported_source_output_handoff(work_dir)? {
+            execution::start("ldos")?;
+            let stage_start = Instant::now();
+            if !cached
+                && !repair
+                && fresh_hubbard
+                && fms::has_cached_fms_solver_output(work_dir)?
+                && !fms::read_input(work_dir)?.save_gg_slice
+                && ldos::read_input(work_dir)?.control.lfms2 == 0
+            {
+                hubbard_spectrum = ldos::HubbardSpectrum::RefreshAfterLdos;
             }
-        }
-    } else if ldos::has_recoverable_ldos_output(work_dir)? {
-        execution::start("ldos")?;
-        let stage_start = Instant::now();
-        let count =
-            ldos::run_in_dir(work_dir).context("failed to run supported recoverable ldos stage")?;
-        if count > 0 {
-            reports.push(SupportedModuleReport {
-                name: "ldos",
-                count,
-                unit: "file(s)",
-                status: StageStatus::Generated,
-                duration_ms: elapsed_ms(stage_start),
-            });
-            let index = reports.len();
-            if let Some(report) = reports.last_mut() {
-                print_stage_line(index, report);
+            let count = ldos::run_with_spectrum(work_dir, hubbard_spectrum)
+                .context("failed to run supported ldos stage")?;
+            if count > 0 {
+                let mut report = SupportedModuleReport {
+                    name: "ldos",
+                    count,
+                    unit: "file(s)",
+                    status: StageStatus::from_cached(cached),
+                    duration_ms: elapsed_ms(stage_start),
+                };
+                print_stage_line(reports.len() + 1, &mut report);
+                reports.push(report);
             }
-        }
-    } else if ldos::has_supported_source_output_handoff(work_dir)? {
-        execution::start("ldos")?;
-        let stage_start = Instant::now();
-        if fresh_hubbard
-            && fms::has_cached_fms_solver_output(work_dir)?
-            && !fms::read_input(work_dir)?.save_gg_slice
-            && ldos::read_input(work_dir)?.control.lfms2 == 0
-        {
-            hubbard_spectrum = ldos::HubbardSpectrum::RefreshAfterLdos;
-        }
-        let count = ldos::run_with_spectrum(work_dir, hubbard_spectrum)
-            .context("failed to run supported ldos source-output handoff")?;
-        if count > 0 {
-            reports.push(SupportedModuleReport {
-                name: "ldos",
-                count,
-                unit: "file(s)",
-                status: StageStatus::Generated,
-                duration_ms: elapsed_ms(stage_start),
-            });
-            let index = reports.len();
-            if let Some(report) = reports.last_mut() {
-                print_stage_line(index, report);
-            }
-        }
-    } else if ldos::has_supported_kmesh_handoff(work_dir)? {
-        execution::start("ldos-kmesh")?;
-        let stage_start = Instant::now();
-        let count = ldos::run_supported_kmesh_handoff_in_dir(work_dir)
-            .context("failed to run supported ldos kmesh handoff")?;
-        if count > 0 {
-            reports.push(SupportedModuleReport {
-                name: "ldos-kmesh",
-                count,
-                unit: "file(s)",
-                status: StageStatus::Generated,
-                duration_ms: elapsed_ms(stage_start),
-            });
-            let index = reports.len();
-            if let Some(report) = reports.last_mut() {
-                print_stage_line(index, report);
-            }
+        } else if ldos::has_supported_kmesh_handoff(work_dir)? {
+            run_required_module(reports, "ldos-kmesh", "file(s)", || {
+                ldos::run_supported_kmesh_handoff_in_dir(work_dir)
+            })?;
         }
     }
 

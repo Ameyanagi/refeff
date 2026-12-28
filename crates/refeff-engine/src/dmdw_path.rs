@@ -11,7 +11,7 @@ use refeff_core::{
 };
 use refeff_io::{DmdwInput, fs::WorkspacePath as _, read_dym};
 
-pub(super) fn read_optional_input(work_dir: &Path) -> Result<DmdwInput> {
+fn read_optional_input(work_dir: &Path) -> Result<DmdwInput> {
     let path = work_dir.join("dmdw.inp");
     if !path.is_artifact() {
         return Ok(DmdwInput::Disabled);
@@ -20,6 +20,25 @@ pub(super) fn read_optional_input(work_dir: &Path) -> Result<DmdwInput> {
         .with_context(|| format!("failed to read {}", path.display()))?;
     DmdwInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Absolute sources remain absolute in a staged dmdw.inp. Keep relative
+/// matrix files at the same path inside the calculation's private directory.
+pub(super) fn scratch_matrix(work_dir: &Path) -> Result<Option<PathBuf>> {
+    let DmdwInput::Enabled(calculation) = read_optional_input(work_dir)? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(calculation.dym_file);
+    if path.is_absolute() {
+        return Ok(None);
+    }
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "DMDW scratch dependency must not escape the workspace: {}",
+        path.display()
+    );
+    Ok(Some(path))
 }
 
 pub(super) struct DmdwPathInput {

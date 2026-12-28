@@ -1,8 +1,14 @@
 //! Run-scoped worker pools, progress, and cooperative interruption.
 use crate::{Result, RunReport, SupportedModuleReport};
+use anyhow::Context as _;
 pub use refeff_core::execution::{CancellationToken, Control, Interrupted};
 use refeff_core::fms::{FmsBackend, FmsSolver};
-use std::{cell::RefCell, sync::Arc};
+use refeff_io::fs::WorkspacePath as _;
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Create a calculation workspace, honoring WASI's explicitly mounted scratch root.
 /// Rust's `std::env::temp_dir` panics on WASI even when `TMPDIR` is set.
@@ -20,6 +26,46 @@ pub fn temporary_workspace(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     }
     #[cfg(not(target_os = "wasi"))]
     builder.tempdir()
+}
+
+/// Keep private calculation files in the same filesystem as their inputs.
+pub(crate) enum ScratchWorkspace {
+    Disk(tempfile::TempDir),
+    Memory(refeff_io::fs::Scratch),
+}
+
+impl ScratchWorkspace {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+        match refeff_io::fs::Scratch::new(parent)? {
+            Some(dir) => Ok(Self::Memory(dir)),
+            None => temporary_workspace(prefix).map(Self::Disk),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Disk(dir) => dir.path(),
+            Self::Memory(dir) => dir.path(),
+        }
+    }
+
+    pub(crate) fn stage_inputs(&self, work_dir: &Path, mut inputs: Vec<PathBuf>) -> Result<()> {
+        inputs.sort();
+        inputs.dedup();
+        for relative in inputs {
+            let source = work_dir.join(&relative);
+            if !source.is_artifact() {
+                continue;
+            }
+            let target = self.path().join(relative);
+            if let Some(parent) = target.parent() {
+                refeff_io::fs::create_dir_all(parent)?;
+            }
+            refeff_io::fs::copy(&source, &target)
+                .with_context(|| format!("failed to stage {}", source.display()))?;
+        }
+        Ok(())
+    }
 }
 
 /// An event emitted at an actual scheduler boundary.

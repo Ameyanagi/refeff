@@ -714,7 +714,7 @@ fn pot_enabled_for_discovery(work_dir: &Path) -> Result<bool> {
     Ok(input.control.mpot == 1)
 }
 
-fn read_input(work_dir: &Path) -> Result<PotInput> {
+pub(super) fn read_input(work_dir: &Path) -> Result<PotInput> {
     let input_path = work_dir.join("pot.inp");
     let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;

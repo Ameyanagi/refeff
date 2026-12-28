@@ -1053,11 +1053,12 @@ and origin coefficients before entering the FOVRG boundary, so incomplete
 handoffs stay behind the source requirement instead of failing mid-channel.
 The same gate parses optional `hubbard.inp` controls and now allows FEFF's
 `mldos_hubb = 2` Hubbard phase branch when a compatible `v_hubbard.bin` handoff
-is present; the source path applies the `Vnlm`-driven `phase_h` shifted
+is present. The source path applies the `Vnlm`-driven `phase_h` shifted
 potentials, fills the `aph` workspace, and writes `aphase_hubbard.bin`.
-Active Hubbard inputs without `v_hubbard.bin` stay behind the source
-requirement, and ordinary `mldos_hubb = 1` inputs continue through the existing
-normal-potential source path. The `refeff-io` layer now has typed
+When a full active Hubbard calculation starts without `v_hubbard.bin`,
+XSPH first produces ordinary phases. LDOS generates the potential and
+transformation, then XSPH and FMS run on the spectrum grid. Ordinary
+`mldos_hubb = 1` inputs use normal potentials. The `refeff-io` layer has typed
 Fortran-unformatted codecs for `v_hubbard.bin`, `aphase_hubbard.bin`, and
 `transformation_hubbard.bin`, including `lx` inference from record length, and
 the XSPH cached-output path validates and re-renders cached
@@ -1112,9 +1113,11 @@ module logs still fail validation. Requested AXAFS print sidecars now follow the
 same source-backed rule: malformed or readable-but-stale `axafs.dat` is
 regenerated from valid `phase.bin`/`xsect.dat` handoffs when `PRINT` asks for
 AXAFS output, and the supported-stage detector still accepts that repairable
-base stage; unrequested or ungeneratable AXAFS caches remain strict;
-active Hubbard inputs join that stage only when `v_hubbard.bin` is available,
-and FMS source generation now consumes complete active-Hubbard
+base stage. Unrequested or ungeneratable AXAFS caches remain strict.
+For managed independent-center Hubbard calculations the scheduler rebuilds
+the two LDOS passes in a private workspace before refreshing the spectrum.
+That keeps the LDOS energy grid separate from the final spectrum grid.
+FMS source generation consumes complete active-Hubbard
 `aphase_hubbard.bin` plus `transformation_hubbard.bin` handoffs through the
 ported `fms_h` magnetic T-matrix, selected T-matrix transform, full-potential
 LU, and back-transform path. GENFMT source generation now follows the ordinary

@@ -1023,6 +1023,46 @@ fn ldos_preserves_internal_hubbard_magnetic_traces_across_spectrum_operation() -
 }
 
 #[test]
+fn managed_hubbard_excludes_first_pass_and_imported_traces() -> Result<()> {
+    use refeff_io::fs;
+    fs::Workspace::run(|workspace| {
+        let dir = workspace.path();
+        let input = dir.join("feff.inp");
+        fs::write(
+            &input,
+            "EDGE K
+CONTROL 1 1 1 1 1 1
+SCF 3 0 3
+XANES 4
+FMS 3.3 0
+LDOS -18 12 0.1
+HUBBARD 8 0 0 2
+POTENTIALS
+0 8 O 1 1 0.001 0
+1 28 Ni 2 2 4 2
+ATOMS
+0 0 0 0
+2 0 0 1
+END
+",
+        )?;
+        crate::execute_rdinp(&input, dir)?;
+        for name in ["geom.dat", "config.dat", "gtr_m00.bin", "gtr_off00.bin"] {
+            fs::write(dir.join(name), b"present")?;
+        }
+        assert!(super::managed_hubbard(dir)?.is_none());
+        fs::write(dir.join("v_hubbard.bin"), b"present")?;
+        assert!(super::managed_hubbard(dir)?.is_some());
+        for name in ["gtr00.bin", "gtr01.bin", "gtr_m01.bin", "gtr_off01.bin"] {
+            fs::write(dir.join(name), b"imported")?;
+            assert!(super::managed_hubbard(dir)?.is_none(), "{name}");
+            fs::remove_file(dir.join(name))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn ldos_reports_active_hubbard_spectrum_bootstrap_only_before_v_handoff() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write_ldos_input(temp.path(), true)?;

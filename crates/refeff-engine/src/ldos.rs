@@ -1431,6 +1431,122 @@ fn active_hubbard_ldos_enabled(work_dir: &Path) -> Result<bool> {
     Ok(read_hubbard_input_optional(work_dir)?.is_some_and(|input| input.mldos_hubb == 2))
 }
 
+pub(super) struct ManagedHubbard {
+    centers: usize,
+    idwopt: i32,
+}
+
+/// A managed POT can be current even if the previous calculation stopped
+/// before LDOS. Only rebuild a completed independent-center calculation.
+/// First-pass inputs and ordinary or center-specific traces are imports.
+pub(super) fn managed_hubbard(work_dir: &Path) -> Result<Option<ManagedHubbard>> {
+    if ![
+        "gtr_off00.bin",
+        "gtr_m00.bin",
+        "ldos.inp",
+        "xsph.inp",
+        "fms.inp",
+        "geom.dat",
+        "config.dat",
+    ]
+    .iter()
+    .all(|name| work_dir.join(name).is_artifact())
+        || !(work_dir.join("v_hubbard.bin").is_artifact()
+            || work_dir.join("transformation_hubbard.bin").is_artifact())
+        || !active_hubbard_ldos_enabled(work_dir)?
+    {
+        return Ok(None);
+    }
+    let input = read_input(work_dir)?;
+    let pot = crate::pot::read_input(work_dir)?;
+    let fms = crate::fms::read_input(work_dir)?;
+    let centers = input.lmaxph.len();
+    if !supported_ldos_wavefunction_source_controls(&input)
+        || input.control.lfms2 != 0
+        || pot.start_from_file
+        || pot.run.nscmt <= 0
+        || fms.control.mfms == 0
+        || crate::xsph::read_input(work_dir)?.control.mphase == 0
+        || work_dir.join("gtr00.bin").is_artifact()
+        || (1..centers).any(|i| {
+            ["gtr", "gtr_m", "gtr_off"]
+                .iter()
+                .any(|stem| work_dir.join(format!("{stem}{i:02}.bin")).is_artifact())
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(ManagedHubbard {
+        centers,
+        idwopt: fms.control.idwopt,
+    }))
+}
+
+/// Rebuild both Hubbard passes from the current potential. The persisted
+/// gtr_m00 is a second-pass trace and cannot seed the first pass. Keep the
+/// temporary LDOS phase grid out of the spectrum workspace.
+pub(super) fn refresh_managed_hubbard(work_dir: &Path, plan: ManagedHubbard) -> Result<usize> {
+    let scratch = crate::execution::ScratchWorkspace::new(work_dir, "refeff-hubbard-")?;
+    let stage = scratch.path();
+    let mut inputs: Vec<PathBuf> = [
+        ".dimensions.dat",
+        "config.dat",
+        "geom.dat",
+        "global.inp",
+        "fms.inp",
+        "hubbard.inp",
+        "ldos.inp",
+        "pot.bin",
+        "pot.inp",
+        "xsph.inp",
+        "reciprocal.inp",
+        "eels.inp",
+        "grid.inp",
+        "wscrn.dat",
+        "loss.dat",
+        "exc.dat",
+        "specfunct.dat",
+        "pot.ch",
+        "yoshi.dat",
+        "bphl.dat",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    match plan.idwopt {
+        1 | 2 => inputs.push("spring.inp".into()),
+        4 => inputs.push("sig2.dat".into()),
+        5 => {
+            inputs.push("dmdw.inp".into());
+            inputs.extend(crate::dmdw_path::scratch_matrix(work_dir)?);
+        }
+        _ => {}
+    }
+    scratch.stage_inputs(work_dir, inputs)?;
+    crate::xsph::run_in_dir(stage).context("failed to bootstrap ordinary Hubbard phases")?;
+    run_with_spectrum(stage, HubbardSpectrum::RefreshAfterLdos)?;
+    let mut outputs = vec![
+        "v_hubbard.bin".to_owned(),
+        "transformation_hubbard.bin".to_owned(),
+        "gtr_m00.bin".to_owned(),
+        "gtr_off00.bin".to_owned(),
+        "logdos.dat".to_owned(),
+    ];
+    for i in 0..plan.centers {
+        for stem in ["ldos", "rhoc", "lmdos", "rhocm"] {
+            outputs.push(format!("{stem}{i:02}.dat"));
+        }
+    }
+    if let Some(missing) = outputs.iter().find(|name| !stage.join(name).is_artifact()) {
+        bail!("incomplete Hubbard LDOS calculation, missing {missing}");
+    }
+    for name in &outputs {
+        refeff_io::fs::copy(stage.join(name), work_dir.join(name))
+            .with_context(|| format!("failed to publish Hubbard LDOS output {name}"))?;
+    }
+    Ok(outputs.len())
+}
+
 /// Whether this run still needs FEFF's active-Hubbard spectrum refresh.
 ///
 /// The Rust LDOS bridge currently consumes an ordinary XSPH/FMS bootstrap
