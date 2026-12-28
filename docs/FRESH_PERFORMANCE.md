@@ -67,9 +67,25 @@ To isolate the remaining rounding error, each program recomputed LDOS using the 
 
 FEFF10's real-space LU uses `cgetrf` and `cgetrs` in `FMS/gglu.f90`. Both the CPU and GPU implementations retain single-complex arithmetic there. Double-precision stages retain their existing precision. Reordering operations can change the last digits. No energy point or angular channel was removed.
 
+## Workflow checks
+
+The CPU build passed all 44 stock workflows. The HIGHZ workflow checked
+136 binding energies and the two expected native convergence failures at
+Z = 118 and 119. The largest relative error among those 136 energies was
+1.27 × 10⁻⁷.
+
+The Metal-enabled build also ran each of the other 43 workflows in a fresh
+in-memory workspace. Both `auto` and `gpu` passed all 51 required file
+comparisons against the pinned reference fixtures. Automatic mode accepted
+58,460 symmetry-reduced systems and retried four with full CPU LU. Explicit
+GPU mode accepted 9,692 GPU solves across 21 workflows and retried 40
+systems on the CPU. These counts include calculations at multiple energies
+and SCF iterations. They are separate from the five-round timings above.
+
 ## Measurement conditions
 
 * Apple M4, four performance and six efficiency cores, 32 GB RAM, macOS 27.0.1, Rust 1.95.0, release profile and eight Rust workers.
+* The timed executable used the implementation in `1862bbd`, before the release version bump. Its SHA-256 was `b8908091819aff06abdedcc1847004daaf70eb29935d1973bc0bd8917728b679`. The machine also ran ordinary desktop applications. The medians describe this machine and workload.
 * The baseline used disk and the current build used `--in-memory`. The harness rotated execution order, disabled fast cache hits with `REFEFF_CACHE=audit` and included process startup plus final publication. It checked the output after each run. Input copying and numerical comparisons were outside the timer.
 * The original FEFF10 serial executables at source revision `0a4fbd7` provided independent reference spectra. All 125 complete runs of the five stock cases passed the spectral comparison. In two GeCl₄ runs, serial FEFF10 stopped on an unreadable `gg.bin` header in MKGTR. The harness excluded both incomplete attempts and restarted each in a fresh directory.
 * All 4,027 GPU-enabled release tests passed. The WASI library and execution tests passed all 20 cases. The additional BN geometry checks above used archived FEFF10 output for each input and are excluded from the five-round timing table.

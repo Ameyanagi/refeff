@@ -137,7 +137,8 @@ parity evidence** for the tested revision. It verifies source revision,
 toolchain, reference revision, complete inventory, every bundled input hash and
 the complete successful local readiness audit,
 then produces the `release-parity-evidence` artifact. Supply that successful run
-ID to the publish workflow. Publishing repeats ordinary CI and source-only
+ID to the publish workflow. Publishing now requires a complete, successful
+CI run on `main` for that exact revision. It repeats the source-only
 module, compatibility and evidence-reference checks. Fixture presence and
 provenance remain mandatory in the bundled local audit; the publishing runner
 does not contain those fixtures. Schema version 2 rejects old evidence without
