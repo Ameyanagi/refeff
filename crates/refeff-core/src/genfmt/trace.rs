@@ -347,6 +347,13 @@ fn genfmt_termination_path_product_trace(
 pub fn genfmt_scattering_path_product(
     input: GenfmtScatteringPathProductInput<'_>,
 ) -> Result<GenfmtScatteringPathProduct, GenfmtError> {
+    scattering_path_product(input, None)
+}
+
+fn scattering_path_product(
+    input: GenfmtScatteringPathProductInput<'_>,
+    t_matrices: Option<ArrayView2<'_, Complex>>,
+) -> Result<GenfmtScatteringPathProduct, GenfmtError> {
     let leg_count = input.path_potential_indices.len();
     if leg_count < 2 {
         return Err(GenfmtError::InvalidAngularLimit {
@@ -387,12 +394,23 @@ pub fn genfmt_scattering_path_product(
         )?;
 
         let angular_limit = input.angular_limits[previous_potential_index];
-        let phase_shifts = genfmt_phase_shifts_for_potential(
-            input.phase_shifts,
-            input.signed_angular_offset,
-            previous_potential_index,
-            angular_limit,
-        )?;
+        let phase_shifts = if t_matrices.is_some() {
+            // The evaluator already checked every active signed l for this potential.
+            let offset = input.signed_angular_offset;
+            let mut column = input.phase_shifts.column(previous_potential_index);
+            column.slice_axis_inplace(
+                Axis(0),
+                Slice::from(offset - angular_limit..=offset + angular_limit),
+            );
+            column
+        } else {
+            genfmt_phase_shifts_for_potential(
+                input.phase_shifts,
+                input.signed_angular_offset,
+                previous_potential_index,
+                angular_limit,
+            )?
+        };
         let first_leg_polynomials = input
             .curved_wave_polynomials
             .index_axis(Axis(2), task.current_leg_index);
@@ -404,20 +422,23 @@ pub fn genfmt_scattering_path_product(
         // task indices are zero-based, while `fmtrxi` reads `eta(ileg)`.
         let eta = finite_vector_value(input.eta_angles, "eta_angles", task.current_leg_index + 1)?;
 
-        let matrix = scattering_amplitude_matrix(ScatteringAmplitudeMatrixInput {
-            m_indices: input.m_indices,
-            n_indices: input.n_indices,
-            left_lambda_count: task.left_lambda_count,
-            right_lambda_count: task.right_lambda_count,
-            phase_shifts,
-            angular_limit,
-            first_leg_polynomials,
-            second_leg_polynomials,
-            rotation,
-            rotation_magnetic_offset: input.rotation_magnetic_offset,
-            xnlm: input.xnlm,
-            eta,
-        })?;
+        let matrix = super::matrices::scattering_amplitude_matrix_with_t(
+            ScatteringAmplitudeMatrixInput {
+                m_indices: input.m_indices,
+                n_indices: input.n_indices,
+                left_lambda_count: task.left_lambda_count,
+                right_lambda_count: task.right_lambda_count,
+                phase_shifts,
+                angular_limit,
+                first_leg_polynomials,
+                second_leg_polynomials,
+                rotation,
+                rotation_magnetic_offset: input.rotation_magnetic_offset,
+                xnlm: input.xnlm,
+                eta,
+            },
+            t_matrices.map(|values| values.index_axis_move(Axis(0), previous_potential_index)),
+        )?;
         scattering_matrices.push(matrix);
     }
 
@@ -455,22 +476,32 @@ pub fn genfmt_scattering_path_product(
 pub fn genfmt_ordinary_path_trace(
     input: GenfmtOrdinaryPathTraceInput<'_>,
 ) -> Result<GenfmtOrdinaryPathTrace, GenfmtError> {
+    ordinary_path_trace(input, None)
+}
+
+fn ordinary_path_trace(
+    input: GenfmtOrdinaryPathTraceInput<'_>,
+    t_matrices: Option<ArrayView2<'_, Complex>>,
+) -> Result<GenfmtOrdinaryPathTrace, GenfmtError> {
     let leg_count = input.path_potential_indices.len();
-    let scattering_product = genfmt_scattering_path_product(GenfmtScatteringPathProductInput {
-        m_indices: input.m_indices,
-        n_indices: input.n_indices,
-        full_lambda_count: input.full_lambda_count,
-        initial_lambda_count: input.initial_lambda_count,
-        path_potential_indices: input.path_potential_indices,
-        angular_limits: input.angular_limits,
-        phase_shifts: input.phase_shifts,
-        signed_angular_offset: input.signed_angular_offset,
-        curved_wave_polynomials: input.curved_wave_polynomials,
-        rotations: input.rotations,
-        rotation_magnetic_offset: input.rotation_magnetic_offset,
-        xnlm: input.xnlm,
-        eta_angles: input.eta_angles,
-    })?;
+    let scattering_product = scattering_path_product(
+        GenfmtScatteringPathProductInput {
+            m_indices: input.m_indices,
+            n_indices: input.n_indices,
+            full_lambda_count: input.full_lambda_count,
+            initial_lambda_count: input.initial_lambda_count,
+            path_potential_indices: input.path_potential_indices,
+            angular_limits: input.angular_limits,
+            phase_shifts: input.phase_shifts,
+            signed_angular_offset: input.signed_angular_offset,
+            curved_wave_polynomials: input.curved_wave_polynomials,
+            rotations: input.rotations,
+            rotation_magnetic_offset: input.rotation_magnetic_offset,
+            xnlm: input.xnlm,
+            eta_angles: input.eta_angles,
+        },
+        t_matrices,
+    )?;
 
     let termination_matrix =
         polarized_scattering_amplitude_matrix(PolarizedScatteringAmplitudeInput {
@@ -516,6 +547,13 @@ pub fn genfmt_ordinary_path_trace(
 /// geometry when `abs(ck(ie)) <= eps`.
 pub fn genfmt_ordinary_path_energy_point(
     input: GenfmtOrdinaryPathEnergyPointInput<'_>,
+) -> Result<GenfmtOrdinaryPathEnergyPoint, GenfmtError> {
+    ordinary_path_energy_point(input, None)
+}
+
+fn ordinary_path_energy_point(
+    input: GenfmtOrdinaryPathEnergyPointInput<'_>,
+    t_matrices: Option<ArrayView2<'_, Complex>>,
 ) -> Result<GenfmtOrdinaryPathEnergyPoint, GenfmtError> {
     let required_energy_count =
         input
@@ -567,25 +605,28 @@ pub fn genfmt_ordinary_path_energy_point(
             leg_limits: &leg_limits.limits,
             mixed_order_capacity: leg_limits.mixed_order_capacity,
         })?;
-    let path_trace = genfmt_ordinary_path_trace(GenfmtOrdinaryPathTraceInput {
-        m_indices: input.m_indices,
-        n_indices: input.n_indices,
-        full_lambda_count: input.full_lambda_count,
-        initial_lambda_count: input.initial_lambda_count,
-        path_potential_indices: input.path_potential_indices,
-        angular_limits: input.angular_limits.index_axis(Axis(0), input.energy_index),
-        phase_shifts: input.phase_shifts.index_axis(Axis(0), input.energy_index),
-        signed_angular_offset: input.signed_angular_offset,
-        curved_wave_polynomials: curved_wave_polynomials.tables.view(),
-        rotations: input.rotations,
-        rotation_magnetic_offset: input.rotation_magnetic_offset,
-        xnlm: input.xnlm,
-        eta_angles: input.eta_angles,
-        transition_angular_momenta: input.transition_angular_momenta,
-        radial_factors: input.radial_factors.index_axis(Axis(0), input.energy_index),
-        transition_matrix: input.transition_matrix,
-        transition_magnetic_offset: input.transition_magnetic_offset,
-    })?;
+    let path_trace = ordinary_path_trace(
+        GenfmtOrdinaryPathTraceInput {
+            m_indices: input.m_indices,
+            n_indices: input.n_indices,
+            full_lambda_count: input.full_lambda_count,
+            initial_lambda_count: input.initial_lambda_count,
+            path_potential_indices: input.path_potential_indices,
+            angular_limits: input.angular_limits.index_axis(Axis(0), input.energy_index),
+            phase_shifts: input.phase_shifts.index_axis(Axis(0), input.energy_index),
+            signed_angular_offset: input.signed_angular_offset,
+            curved_wave_polynomials: curved_wave_polynomials.tables.view(),
+            rotations: input.rotations,
+            rotation_magnetic_offset: input.rotation_magnetic_offset,
+            xnlm: input.xnlm,
+            eta_angles: input.eta_angles,
+            transition_angular_momenta: input.transition_angular_momenta,
+            radial_factors: input.radial_factors.index_axis(Axis(0), input.energy_index),
+            transition_matrix: input.transition_matrix,
+            transition_magnetic_offset: input.transition_magnetic_offset,
+        },
+        t_matrices,
+    )?;
     let path_factor = genfmt_curved_wave_path_factor(GenfmtCurvedWavePathFactorInput {
         leg_rhos: geometry.leg_rhos.view(),
         wave_number: input.wave_number,
@@ -609,6 +650,57 @@ pub fn genfmt_ordinary_path_energy_point(
     })
 }
 
+pub(super) fn validate_ordinary_grid_axes(
+    spin_channel_count: usize,
+    complex_momenta: ArrayView2<'_, Complex>,
+    wave_numbers: ArrayView1<'_, Real>,
+    angular_limits: ArrayView2<'_, usize>,
+    spin_phase_shifts: ArrayView4<'_, Complex>,
+    spin_radial_factors: ArrayView3<'_, Complex>,
+) -> Result<(), GenfmtError> {
+    validate_genfmt_spin_channel_count(spin_channel_count)?;
+    validate_positive_limit("complex_momenta", complex_momenta.shape()[0])?;
+    let energy_count = complex_momenta.shape()[0];
+    ensure_axis_len(
+        "complex_momenta",
+        "spin",
+        complex_momenta.shape()[1],
+        spin_channel_count,
+    )?;
+    ensure_axis_len("wave_numbers", "energy", wave_numbers.len(), energy_count)?;
+    ensure_axis_len(
+        "angular_limits",
+        "energy",
+        angular_limits.shape()[0],
+        energy_count,
+    )?;
+    ensure_axis_len(
+        "spin_phase_shifts",
+        "energy",
+        spin_phase_shifts.shape()[0],
+        energy_count,
+    )?;
+    ensure_axis_len(
+        "spin_phase_shifts",
+        "spin",
+        spin_phase_shifts.shape()[2],
+        spin_channel_count,
+    )?;
+    ensure_axis_len(
+        "spin_radial_factors",
+        "energy",
+        spin_radial_factors.shape()[0],
+        energy_count,
+    )?;
+    ensure_axis_len(
+        "spin_radial_factors",
+        "spin",
+        spin_radial_factors.shape()[2],
+        spin_channel_count,
+    )?;
+    Ok(())
+}
+
 /// Build an ordinary FEFF GENFMT energy-loop input from checked path setup.
 ///
 /// This ports the path-local driver wiring before the ordinary spin loop:
@@ -619,50 +711,13 @@ pub fn genfmt_ordinary_path_energy_point(
 pub fn genfmt_ordinary_path_energy_grid_from_setup<'a>(
     input: GenfmtOrdinaryPathEnergyGridFromSetupInput<'a>,
 ) -> Result<GenfmtOrdinaryPathEnergyGridInput<'a>, GenfmtError> {
-    validate_genfmt_spin_channel_count(input.spin_channel_count)?;
-    validate_positive_limit("complex_momenta", input.complex_momenta.shape()[0])?;
-    let energy_count = input.complex_momenta.shape()[0];
-    ensure_axis_len(
-        "complex_momenta",
-        "spin",
-        input.complex_momenta.shape()[1],
+    validate_ordinary_grid_axes(
         input.spin_channel_count,
-    )?;
-    ensure_axis_len(
-        "wave_numbers",
-        "energy",
-        input.wave_numbers.len(),
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "angular_limits",
-        "energy",
-        input.angular_limits.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_phase_shifts",
-        "energy",
-        input.spin_phase_shifts.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_phase_shifts",
-        "spin",
-        input.spin_phase_shifts.shape()[2],
-        input.spin_channel_count,
-    )?;
-    ensure_axis_len(
-        "spin_radial_factors",
-        "energy",
-        input.spin_radial_factors.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_radial_factors",
-        "spin",
-        input.spin_radial_factors.shape()[2],
-        input.spin_channel_count,
+        input.complex_momenta,
+        input.wave_numbers,
+        input.angular_limits,
+        input.spin_phase_shifts,
+        input.spin_radial_factors,
     )?;
     ensure_axis_len(
         "transition_matrices",
@@ -789,50 +844,20 @@ pub fn genfmt_ordinary_path_energy_grid_from_driver_setup<'a>(
 pub fn genfmt_ordinary_path_energy_grid(
     input: GenfmtOrdinaryPathEnergyGridInput<'_>,
 ) -> Result<GenfmtOrdinaryPathEnergyGrid, GenfmtError> {
-    validate_genfmt_spin_channel_count(input.spin_channel_count)?;
-    validate_positive_limit("complex_momenta", input.complex_momenta.shape()[0])?;
-    let energy_count = input.complex_momenta.shape()[0];
-    ensure_axis_len(
-        "complex_momenta",
-        "spin",
-        input.complex_momenta.shape()[1],
+    ordinary_path_energy_grid(input, None)
+}
+
+fn ordinary_path_energy_grid(
+    input: GenfmtOrdinaryPathEnergyGridInput<'_>,
+    t_matrices: Option<&Array4<Complex>>,
+) -> Result<GenfmtOrdinaryPathEnergyGrid, GenfmtError> {
+    validate_ordinary_grid_axes(
         input.spin_channel_count,
-    )?;
-    ensure_axis_len(
-        "wave_numbers",
-        "energy",
-        input.wave_numbers.len(),
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "angular_limits",
-        "energy",
-        input.angular_limits.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_phase_shifts",
-        "energy",
-        input.spin_phase_shifts.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_phase_shifts",
-        "spin",
-        input.spin_phase_shifts.shape()[2],
-        input.spin_channel_count,
-    )?;
-    ensure_axis_len(
-        "spin_radial_factors",
-        "energy",
-        input.spin_radial_factors.shape()[0],
-        energy_count,
-    )?;
-    ensure_axis_len(
-        "spin_radial_factors",
-        "spin",
-        input.spin_radial_factors.shape()[2],
-        input.spin_channel_count,
+        input.complex_momenta,
+        input.wave_numbers,
+        input.angular_limits,
+        input.spin_phase_shifts,
+        input.spin_radial_factors,
     )?;
     ensure_axis_len(
         "transition_matrices",
@@ -841,6 +866,7 @@ pub fn genfmt_ordinary_path_energy_grid(
         input.spin_channel_count,
     )?;
 
+    let energy_count = input.complex_momenta.nrows();
     let mut active = Array2::<bool>::from_elem((input.spin_channel_count, energy_count).f(), false);
     let mut path_traces = Array2::<Complex>::zeros((input.spin_channel_count, energy_count).f());
     let mut path_factors = Array2::<Complex>::zeros((input.spin_channel_count, energy_count).f());
@@ -848,23 +874,34 @@ pub fn genfmt_ordinary_path_energy_grid(
     let mut chi = Array1::<Complex>::zeros(energy_count);
 
     for spin in 0..input.spin_channel_count {
-        let phase_shifts = genfmt_spin_phase_shifts(GenfmtSpinPhaseShiftInput {
-            spin_phase_shifts: input.spin_phase_shifts,
-            angular_limits: input.angular_limits,
-            signed_angular_offset: input.signed_angular_offset,
-            spin_channel_count: input.spin_channel_count,
-            mode: GenfmtReferenceEnergyMode::SpinChannel { spin_index: spin },
-        })?;
-        let radial_factors = genfmt_spin_radial_factors(GenfmtSpinRadialFactorInput {
-            spin_radial_factors: input.spin_radial_factors,
-            spin_channel_count: input.spin_channel_count,
-            spin_index: spin,
-        })?;
+        let phases;
+        let factors;
+        let (phase_shifts, radial_factors) = if t_matrices.is_some() {
+            (
+                input.spin_phase_shifts.index_axis(Axis(2), spin),
+                input.spin_radial_factors.index_axis(Axis(2), spin),
+            )
+        } else {
+            phases = genfmt_spin_phase_shifts(GenfmtSpinPhaseShiftInput {
+                spin_phase_shifts: input.spin_phase_shifts,
+                angular_limits: input.angular_limits,
+                signed_angular_offset: input.signed_angular_offset,
+                spin_channel_count: input.spin_channel_count,
+                mode: GenfmtReferenceEnergyMode::SpinChannel { spin_index: spin },
+            })?;
+            factors = genfmt_spin_radial_factors(GenfmtSpinRadialFactorInput {
+                spin_radial_factors: input.spin_radial_factors,
+                spin_channel_count: input.spin_channel_count,
+                spin_index: spin,
+            })?;
+            (phases.phase_shifts.view(), factors.radial_factors.view())
+        };
+        let spin_t = t_matrices.map(|values| values.index_axis(Axis(0), spin));
         let transition_matrix = input.transition_matrices.index_axis(Axis(0), spin);
 
         for energy in 0..energy_count {
-            let energy_point =
-                genfmt_ordinary_path_energy_point(GenfmtOrdinaryPathEnergyPointInput {
+            let energy_point = ordinary_path_energy_point(
+                GenfmtOrdinaryPathEnergyPointInput {
                     m_indices: input.m_indices,
                     n_indices: input.n_indices,
                     full_lambda_count: input.full_lambda_count,
@@ -872,7 +909,7 @@ pub fn genfmt_ordinary_path_energy_grid(
                     energy_index: energy,
                     path_potential_indices: input.path_potential_indices,
                     angular_limits: input.angular_limits,
-                    phase_shifts: phase_shifts.phase_shifts.view(),
+                    phase_shifts,
                     signed_angular_offset: input.signed_angular_offset,
                     leg_lengths: input.leg_lengths,
                     complex_momentum: table_complex_entry(
@@ -890,13 +927,15 @@ pub fn genfmt_ordinary_path_energy_grid(
                     xnlm: input.xnlm,
                     eta_angles: input.eta_angles,
                     transition_angular_momenta: input.transition_angular_momenta,
-                    radial_factors: radial_factors.radial_factors.view(),
+                    radial_factors,
                     transition_matrix,
                     transition_magnetic_offset: input.transition_magnetic_offset,
                     accumulated_chi: chi[energy],
                     spin_channel_count: input.spin_channel_count,
                     spin_index: spin,
-                })?;
+                },
+                spin_t.map(|values| values.index_axis_move(Axis(0), energy)),
+            )?;
 
             active[(spin, energy)] = energy_point.geometry.active;
             if let Some(path_trace) = energy_point.path_trace.as_ref() {
@@ -2956,7 +2995,14 @@ pub fn genfmt_ordinary_path_energy_grid_finalization(
 pub fn genfmt_ordinary_path_evaluation(
     input: GenfmtOrdinaryPathEvaluationInput<'_>,
 ) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
-    let energy_grid = genfmt_ordinary_path_energy_grid(input.energy_grid)?;
+    ordinary_path_evaluation(input, None)
+}
+
+fn ordinary_path_evaluation(
+    input: GenfmtOrdinaryPathEvaluationInput<'_>,
+    t_matrices: Option<&Array4<Complex>>,
+) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
+    let energy_grid = ordinary_path_energy_grid(input.energy_grid, t_matrices)?;
     let effective_half_path_length_bohr =
         genfmt_effective_half_path_length_bohr(input.energy_grid.leg_lengths)?;
     let finalization = genfmt_ordinary_path_energy_grid_finalization(
@@ -2994,6 +3040,13 @@ pub fn genfmt_ordinary_path_evaluation(
 pub fn genfmt_ordinary_path_evaluation_from_setup(
     input: GenfmtOrdinaryPathEvaluationFromSetupInput<'_>,
 ) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
+    ordinary_path_evaluation_from_setup(input, None)
+}
+
+pub(super) fn ordinary_path_evaluation_from_setup(
+    input: GenfmtOrdinaryPathEvaluationFromSetupInput<'_>,
+    t_matrices: Option<&Array4<Complex>>,
+) -> Result<GenfmtOrdinaryPathEvaluation, GenfmtError> {
     let path_setup = input.energy_grid.path_setup;
     let leg_count = path_setup.angles.leg_lengths.len();
     validate_positive_limit("leg_lengths", leg_count)?;
@@ -3005,20 +3058,23 @@ pub fn genfmt_ordinary_path_evaluation_from_setup(
     }
 
     let energy_grid = genfmt_ordinary_path_energy_grid_from_setup(input.energy_grid)?;
-    genfmt_ordinary_path_evaluation(GenfmtOrdinaryPathEvaluationInput {
-        energy_grid,
-        path_index: input.path_index,
-        print_level: input.print_level,
-        curved_wave_criterion_percent: input.curved_wave_criterion_percent,
-        momentum_magnitudes: input.momentum_magnitudes,
-        edge_start_index: input.edge_start_index,
-        active_energy_count: input.active_energy_count,
-        degeneracy: input.degeneracy,
-        current_normalization: input.current_normalization,
-        positions: input.positions,
-        beta_angles: path_setup.angles.beta_angles.view(),
-        phase_epsilon: input.phase_epsilon,
-    })
+    ordinary_path_evaluation(
+        GenfmtOrdinaryPathEvaluationInput {
+            energy_grid,
+            path_index: input.path_index,
+            print_level: input.print_level,
+            curved_wave_criterion_percent: input.curved_wave_criterion_percent,
+            momentum_magnitudes: input.momentum_magnitudes,
+            edge_start_index: input.edge_start_index,
+            active_energy_count: input.active_energy_count,
+            degeneracy: input.degeneracy,
+            current_normalization: input.current_normalization,
+            positions: input.positions,
+            beta_angles: path_setup.angles.beta_angles.view(),
+            phase_epsilon: input.phase_epsilon,
+        },
+        t_matrices,
+    )
 }
 
 /// Evaluate one ordinary FEFF GENFMT path from checked driver/path setup.
@@ -4682,7 +4738,7 @@ fn validate_decomposed_chi_amplitude_phase_input(
     Ok(())
 }
 
-fn ensure_axis_len(
+pub(super) fn ensure_axis_len(
     table: &'static str,
     axis: &'static str,
     length: usize,

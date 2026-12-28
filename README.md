@@ -197,7 +197,7 @@ CI checks this dependency boundary with `cargo tree`.
 Embedded EXAFS consumers can also exclude the full/XANES scheduler:
 
 ```toml
-refeff = { version = "0.5.0", default-features = false, features = ["exafs"] }
+refeff = { version = "0.6.0", default-features = false, features = ["exafs"] }
 ```
 
 The `full` feature remains the default for compatibility. `sfconv` is additive
@@ -205,6 +205,26 @@ and optional in a reduced build. Known modules outside the selected feature
 set return a typed feature-disabled error. For the current typed outputs,
 cancellation support and remaining embedding work, see
 [`docs/EMBEDDING_ROADMAP.md`](docs/EMBEDDING_ROADMAP.md).
+
+### Fitting atomic positions
+
+`refeff::exafs_gradient` proposes coordinates from unpolarized, single-scattering
+EXAFS tables. One gradient step can move every unfixed atom. The search keeps
+each atom within its displacement limit and stops early on a target loss or a
+stalled fit. The file-based FEFF calculation is unchanged.
+
+Run the [two-atom example](crates/refeff/examples/exafs_gradient.rs) with
+`cargo run -p refeff --example exafs_gradient`. Its signal is synthetic.
+For experimental data, use the same units, absorber weights and electronic
+inputs for the tables and the full calculation. Always check the proposed
+geometry with all required path orders and structural constraints before
+keeping it. See [gradient fitting](docs/EXAFS_GRADIENT.md) for the equations,
+assumptions and validation procedure.
+
+For repeated calculations at fixed electronic inputs,
+[`GenfmtOrdinaryPathEvaluator`](crates/refeff-core/src/genfmt/evaluator.rs)
+prepares the spin-resolved scattering factors once. Each geometry still uses
+its own leg lengths, rotations and transition matrices.
 
 ## WebAssembly
 

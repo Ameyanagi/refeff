@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 pub use refeff_core as core;
+/// Opt-in, bounded EXAFS fitting from radial single-scattering tables.
+pub use refeff_core::exafs_gradient;
 pub use refeff_core::execution::{CancellationToken, Interrupted};
 pub use refeff_core::fms::FmsBackend;
 pub use refeff_io as io;

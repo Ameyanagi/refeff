@@ -12,6 +12,7 @@ use ndarray::{
 
 use crate::{Complex, Real};
 
+mod evaluator;
 mod lambda;
 mod matrices;
 mod path;
@@ -23,6 +24,9 @@ mod types;
 mod validation;
 mod xstar;
 
+pub use evaluator::{
+    GenfmtOrdinaryPathEvaluator, GenfmtOrdinaryPathEvaluatorInput, GenfmtOrdinaryPathInput,
+};
 pub use lambda::lambda_indices;
 pub use matrices::{
     energy_independent_transition_matrix, genfmt_jas_transition_matrices,

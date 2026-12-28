@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "refeff"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "refeff-core",
  "refeff-engine",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "refeff-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1951,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "refeff-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "refeff-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ndarray",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "refeff-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "refeff-linalg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "accelerate-src",
  "bytemuck",

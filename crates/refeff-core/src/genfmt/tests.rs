@@ -11522,3 +11522,146 @@ fn rotation_nonzero_count(rotation: &InitialStateRotation) -> usize {
         .filter(|&&value| value.abs() > 1.0e-14)
         .count()
 }
+
+#[test]
+fn genfmt_ordinary_path_evaluator_matches_driver_bitwise_across_paths()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::{
+        GenfmtOrdinaryPathEvaluator, GenfmtOrdinaryPathEvaluatorInput, GenfmtOrdinaryPathInput,
+    };
+    let data = genfmt_ordinary_path_trace_reference_data()?;
+    let energies = Array1::from_shape_fn(5, |i| Complex::new(0.375 + 0.05 * i as Real, 0.05));
+    let xyz = arr2(&[
+        [1.2, -0.4, 0.7],
+        [-0.3, 1.1, 1.5],
+        [0.5, 0.2, -0.6],
+        [0.0, 0.0, 0.0],
+    ]);
+    let potentials = Array1::from_vec(vec![1, 0, 1, 0]);
+    let bits = |z: Complex| (z.re.to_bits(), z.im.to_bits());
+
+    for spins in 1..=2 {
+        let mut grid = genfmt_ordinary_energy_grid_reference_data(&data, energies.len(), spins);
+        // Exercise a different signed range for each energy at the scatterer.
+        // Inactive padding must never enter the j average or finite checks.
+        for i in 0..energies.len() {
+            grid.angular_limits[(i, 1)] = i % 4;
+            grid.spin_phase_shifts[(i, 0, spins - 1, 1)] = Complex::new(Real::NAN, 0.0);
+        }
+        let driver = grid.driver_setup(&energies)?;
+        let electronic = GenfmtOrdinaryPathEvaluatorInput {
+            driver_setup: &driver,
+            angular_limits: grid.angular_limits.view(),
+            spin_phase_shifts: grid.spin_phase_shifts.view(),
+            signed_angular_offset: 4,
+            momentum_zero_epsilon: 1.0e-16,
+            xnlm: data.xnlm.view(),
+            transition_angular_momenta: data.transition_angular_momenta.view(),
+            spin_radial_factors: grid.spin_radial_factors.view(),
+        };
+        let evaluator = GenfmtOrdinaryPathEvaluator::new(electronic)?;
+        for legs in 2..=4 {
+            let rows = Slice::from(4 - legs..);
+            let positions = xyz.slice_axis(Axis(0), rows);
+            let path_potential_indices = potentials.slice_axis(Axis(0), rows);
+            let setup = genfmt_ordinary_path_setup(GenfmtOrdinaryPathSetupInput {
+                positions,
+                polarized: legs != 3,
+                calculation: 2,
+                initial_l: 1,
+                lambda_capacity: 80,
+                max_m: 4,
+                max_n: 4,
+                lmaxp1: 4,
+            })?;
+            let matrices = grid.transition_matrices.mapv(|z| z * (legs as Real));
+            let path = GenfmtOrdinaryPathInput {
+                path_setup: &setup,
+                path_potential_indices,
+                transition_matrices: matrices.view(),
+                transition_magnetic_offset: 4,
+                path_index: legs,
+                print_level: 0,
+                curved_wave_criterion_percent: 0.0,
+                edge_start_index: 0,
+                active_energy_count: 3,
+                degeneracy: legs as Real,
+                current_normalization: -1.0,
+                positions,
+                phase_epsilon: 1.0e-16,
+            };
+            let expected = genfmt_ordinary_path_evaluation_from_driver_setup(
+                GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
+                    energy_grid: GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
+                        path_potential_indices,
+                        transition_matrices: matrices.view(),
+                        ..grid.driver_input(&data, &setup, &driver)
+                    },
+                    path_index: path.path_index,
+                    print_level: path.print_level,
+                    curved_wave_criterion_percent: path.curved_wave_criterion_percent,
+                    edge_start_index: path.edge_start_index,
+                    active_energy_count: path.active_energy_count,
+                    degeneracy: path.degeneracy,
+                    current_normalization: path.current_normalization,
+                    positions,
+                    phase_epsilon: path.phase_epsilon,
+                },
+            )?;
+            let actual = evaluator.evaluate(path)?;
+            assert_eq!(actual, expected);
+            let a = &actual.energy_grid;
+            let b = &expected.energy_grid;
+            assert!(!a.active[(0, 1)]);
+            assert_eq!(a.path_traces.mapv(bits), b.path_traces.mapv(bits));
+            assert_eq!(
+                a.signals.contributions.mapv(bits),
+                b.signals.contributions.mapv(bits)
+            );
+            assert_eq!(a.signals.chi.mapv(bits), b.signals.chi.mapv(bits));
+            let a = actual.finalization.output_decision.retained_output.unwrap();
+            let b = expected
+                .finalization
+                .output_decision
+                .retained_output
+                .unwrap();
+            assert_eq!(
+                a.amplitudes.mapv(Real::to_bits),
+                b.amplitudes.mapv(Real::to_bits)
+            );
+            assert_eq!(a.phases.mapv(Real::to_bits), b.phases.mapv(Real::to_bits));
+
+            let mut invalid = path;
+            invalid
+                .transition_matrices
+                .slice_axis_inplace(Axis(0), Slice::from(..spins - 1));
+            assert!(matches!(
+                evaluator.evaluate(invalid),
+                Err(GenfmtError::TableAxisTooShort {
+                    table: "transition_matrices",
+                    axis: "spin",
+                    ..
+                })
+            ));
+        }
+        let mut invalid = electronic;
+        invalid.signed_angular_offset = 1;
+        assert!(matches!(
+            GenfmtOrdinaryPathEvaluator::new(invalid),
+            Err(GenfmtError::InvalidAngularLimit {
+                name: "signed_angular_offset",
+                ..
+            })
+        ));
+        let mut phases = grid.spin_phase_shifts.clone();
+        phases[(2, 4, spins - 1, 1)] = Complex::new(Real::NAN, 0.0);
+        assert!(
+            GenfmtOrdinaryPathEvaluator::new(GenfmtOrdinaryPathEvaluatorInput {
+                spin_phase_shifts: phases.view(),
+                ..electronic
+            })
+            .is_err()
+        );
+    }
+    Ok(())
+}

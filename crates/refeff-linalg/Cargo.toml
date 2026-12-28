@@ -1,6 +1,6 @@
 [package]
 name = "refeff-linalg"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "faer-backed linear algebra bridge (LU solves, eigensolvers, FEFF-compatible kernels) for the refeff FEFF10 port"
