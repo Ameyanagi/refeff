@@ -113,14 +113,14 @@ pub fn mdff_dat_string(data: &MdffDatData) -> Result<String> {
 /// Read FEFF `mdff.dat` text from a file.
 pub fn read_mdff_dat(path: impl AsRef<Path>) -> Result<MdffDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_mdff_dat(&text)
 }
 
 /// Write FEFF `mdff.dat` text to a file.
 pub fn write_mdff_dat(path: impl AsRef<Path>, data: &MdffDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, mdff_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, mdff_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 struct MdffRow {
@@ -194,9 +194,7 @@ fn validate_finite(field: &'static str, value: f64, row: usize) -> Result<()> {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 
@@ -213,7 +211,7 @@ fn parse_error_value(line: usize, message: impl Into<String>) -> IoError {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

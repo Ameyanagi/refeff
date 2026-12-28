@@ -1,6 +1,10 @@
 //! FEFF `KSPACE/strbbdd.f90` structure-factor lattice-sum helpers.
 
-use ndarray::{Array1, Array2, Array3, Array4, ArrayView2, ArrayView3, ArrayView4};
+mod geometry;
+pub use geometry::KSpaceMeshGeometry;
+use geometry::MeshPoint;
+
+use ndarray::{Array1, Array2, Array3, Array4, ArrayView2, ArrayView3, ArrayView4, ShapeBuilder};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::support::{validate_basis, validate_vector, validate_vector_component};
@@ -428,6 +432,9 @@ pub fn kspace_direct_lattice_terms(
                     shape.max_direct_terms,
                 ));
                 let mut pair_max_index_abs = 0;
+                // STRCONFRA depends only on radius and l - j22. Reuse its
+                // continued fractions across exactly equal lattice shells.
+                let mut shells = std::collections::HashMap::new();
                 for direct_term in 0..input.direct_counts[q_pair] {
                     let direct_index = input.direct_index_by_pair[(direct_term, q_pair)];
                     let r = [
@@ -464,6 +471,9 @@ pub fn kspace_direct_lattice_terms(
                     let gaussian = (-radial_argument).exp();
                     validate_vector_component("direct_lattice_gaussian", direct_term, gaussian)?;
 
+                    let fractions = shells
+                        .entry(radial_argument.to_bits())
+                        .or_insert_with(|| vec![None; input.j22max + input.lmax + 1]);
                     let mut angular_factor = 1.0 / (-input.eta / 2.0);
                     let mut mml = 0;
                     for angular_momentum in 0..=input.lmax {
@@ -483,8 +493,15 @@ pub fn kspace_direct_lattice_terms(
 
                         let mut radial_factor = 1.0;
                         for j22 in 0..=input.j22max {
-                            let aa = angular_momentum as Real - j22 as Real + 0.5;
-                            let value = strconfra(aa, radial_argument)? * radial_factor;
+                            let slot = &mut fractions[input.j22max + angular_momentum - j22];
+                            let fraction = match *slot {
+                                Some(value) => value,
+                                None => {
+                                    let aa = angular_momentum as Real - j22 as Real + 0.5;
+                                    *slot.insert(strconfra(aa, radial_argument)?)
+                                }
+                            };
+                            let value = fraction * radial_factor;
                             validate_vector_component("radial_terms", j22, value)?;
                             pair_radial_terms[(j22, angular_momentum, direct_term)] = value;
                             radial_factor /= input.eta * (j22 as Real + 1.0);
@@ -554,35 +571,46 @@ pub fn kspace_energy_dependent_terms(
         validate_complex("d1term3", angular_momentum, d1term3[angular_momentum])?;
     }
 
+    // Stream one contiguous radial order at a time. Each active (l, term,
+    // q) still accumulates powers in ascending j22 order, starting at E^0.
     let mut direct_multipliers =
         Array3::<Complex>::zeros((input.lmax + 1, shape.max_direct_terms, shape.q_pair_count));
-    for q_pair in 0..shape.q_pair_count {
-        for direct_term in 0..input.direct_counts[q_pair] {
-            for angular_momentum in 0..=input.lmax {
-                let mut energy_power = Complex::new(1.0, 0.0);
-                let mut multiplier = Complex::new(0.0, 0.0);
-                for j22 in 0..shape.radial_order_count {
-                    multiplier += energy_power
-                        * input.radial_terms[(j22, angular_momentum, direct_term, q_pair)];
-                    energy_power *= input.energy;
-                }
-                multiplier *= epwmllh[angular_momentum];
-                validate_complex("direct_multipliers", angular_momentum, multiplier)?;
-                direct_multipliers[(angular_momentum, direct_term, q_pair)] = multiplier;
+    let mut power = Complex::new(1.0, 0.0);
+    for coefficients in input.radial_terms.outer_iter() {
+        ndarray::Zip::from(&mut direct_multipliers)
+            .and(coefficients)
+            .for_each(|sum, &coefficient| *sum += power * coefficient);
+        power *= input.energy;
+    }
+    // Keep FEFF's error order and discard all padding, even for an input
+    // view with nonzero values beyond a particular pair's term count.
+    for (q, &count) in input.direct_counts.iter().enumerate() {
+        for term in 0..count {
+            for l in 0..=input.lmax {
+                let multiplier = &mut direct_multipliers[(l, term, q)];
+                *multiplier *= epwmllh[l];
+                validate_complex("direct_multipliers", l, *multiplier)?;
+            }
+        }
+        for term in count..shape.max_direct_terms {
+            for l in 0..=input.lmax {
+                direct_multipliers[(l, term, q)] = Complex::default();
             }
         }
     }
 
+    // The harmonic index varies fastest in STRBBDD's direct sum.
     let mut direct_terms =
-        Array3::<Complex>::zeros((shape.mml_count, shape.max_direct_terms, shape.q_pair_count));
+        Array3::<Complex>::zeros((shape.mml_count, shape.max_direct_terms, shape.q_pair_count).f());
     for q_pair in 0..shape.q_pair_count {
         for direct_term in 0..input.direct_counts[q_pair] {
-            for mml in 0..shape.mml_count {
-                let angular_momentum = angular_momentum_for_mml(mml);
-                let value = input.base_direct_terms[(mml, direct_term, q_pair)]
-                    * direct_multipliers[(angular_momentum, direct_term, q_pair)];
-                validate_complex("energy_direct_terms", mml, value)?;
-                direct_terms[(mml, direct_term, q_pair)] = value;
+            for l in 0..=input.lmax {
+                let multiplier = direct_multipliers[(l, direct_term, q_pair)];
+                for mml in l * l..(l + 1).pow(2) {
+                    let value = input.base_direct_terms[(mml, direct_term, q_pair)] * multiplier;
+                    validate_complex("energy_direct_terms", mml, value)?;
+                    direct_terms[(mml, direct_term, q_pair)] = value;
+                }
             }
         }
     }
@@ -731,17 +759,36 @@ pub fn kspace_strbbdd_lattice_sum(
     input: KSpaceStrbbddInput<'_>,
 ) -> Result<Array2<Complex>, KSpaceError> {
     let shape = validate_input(&input)?;
-    let mut dllmmke = Array2::<Complex>::zeros((shape.mml_count, shape.q_pair_count));
+    lattice_sum(input, shape, None, &[])
+}
 
-    accumulate_reciprocal_lattice_sum(&input, shape, &mut dllmmke)?;
-    apply_missing_reciprocal_pair_phase(&input, &mut dllmmke)?;
-    accumulate_direct_lattice_sum(&input, shape, &mut dllmmke)?;
+fn lattice_sum(
+    input: KSpaceStrbbddInput<'_>,
+    shape: StructureFactorShape,
+    prepared: Option<&MeshPoint>,
+    prefixes: &[usize],
+) -> Result<Array2<Complex>, KSpaceError> {
+    // Accumulate into contiguous q-pair rows. Keeping ordinary slices in the
+    // hot loops avoids checking the ndarray strides on every addition.
+    let overflow = || KSpaceError::StructureFactorSizeOverflow {
+        name: "strbbdd_result",
+    };
+    let count = shape
+        .mml_count
+        .checked_mul(shape.q_pair_count)
+        .ok_or_else(overflow)?;
+    let mut sums = vec![Complex::default(); count];
+    accumulate_reciprocal_lattice_sum(&input, shape, &mut sums, prepared)?;
+    apply_missing_reciprocal_pair_phase(&input, &mut sums)?;
+    accumulate_direct_lattice_sum(&input, shape, &mut sums, prepared, prefixes)?;
 
-    if shape.mml_count > 0 && shape.q_pair_count > 0 {
+    if let Some(first) = sums.first_mut() {
         validate_complex("d300", 0, input.d300)?;
-        dllmmke[(0, 0)] += input.d300;
+        *first += input.d300;
     }
 
+    let dllmmke = Array2::from_shape_vec((shape.mml_count, shape.q_pair_count), sums)
+        .map_err(|_| overflow())?;
     validate_complex_matrix("strbbdd_result", dllmmke.view())?;
     Ok(dllmmke)
 }
@@ -754,8 +801,55 @@ pub fn kspace_strbbdd_lattice_sum(
 pub fn kspace_strset_non_rel_from_lattice_sum(
     input: KSpaceStrsetNonRelFromLatticeSumInput<'_>,
 ) -> Result<KSpaceStrsetMatrices, KSpaceError> {
+    let shape = validate_input(&input.lattice_sum)?;
+    non_rel_matrices(input, shape, None, &[])
+}
+
+/// A validated, immutable lattice and energy shared across a k-point mesh.
+/// Only the reduced vector changes between calls. Keeping the views borrowed
+/// prevents the validated tables from being replaced behind the plan.
+pub(crate) struct KSpaceStrsetNonRelPlan<'a> {
+    input: KSpaceStrsetNonRelFromLatticeSumInput<'a>,
+    shape: StructureFactorShape,
+    prefixes: Vec<usize>,
+    mesh: Option<&'a KSpaceMeshGeometry<'a>>,
+}
+
+impl<'a> KSpaceStrsetNonRelPlan<'a> {
+    pub(crate) fn new(
+        input: KSpaceStrsetNonRelFromLatticeSumInput<'a>,
+        mesh: Option<&'a KSpaceMeshGeometry<'a>>,
+    ) -> Result<Self, KSpaceError> {
+        let shape = validate_input(&input.lattice_sum)?;
+        let prefixes = direct_prefixes(&input.lattice_sum, shape);
+        let mesh = mesh.filter(|mesh| mesh.matches(&input.lattice_sum));
+        Ok(Self {
+            input,
+            shape,
+            prefixes,
+            mesh,
+        })
+    }
+
+    pub(crate) fn at(&self, index: usize, k: Vector3) -> Result<KSpaceStrsetMatrices, KSpaceError> {
+        validate_vector("k", k)?;
+        let mut input = self.input;
+        input.lattice_sum.k = k;
+        let prepared = self
+            .mesh
+            .and_then(|cache| cache.point(index, &input.lattice_sum));
+        non_rel_matrices(input, self.shape, prepared, &self.prefixes)
+    }
+}
+
+fn non_rel_matrices(
+    input: KSpaceStrsetNonRelFromLatticeSumInput<'_>,
+    shape: StructureFactorShape,
+    prepared: Option<&MeshPoint>,
+    prefixes: &[usize],
+) -> Result<KSpaceStrsetMatrices, KSpaceError> {
     let KSpaceStrsetNonRelFromLatticeSumInput {
-        lattice_sum,
+        lattice_sum: lattice,
         angular_state_count,
         q_pair_sites,
         q_pair_counts,
@@ -767,7 +861,7 @@ pub fn kspace_strset_non_rel_from_lattice_sum(
         cipwl,
         wave_number,
     } = input;
-    let dllmmke = kspace_strbbdd_lattice_sum(lattice_sum)?;
+    let dllmmke = lattice_sum(lattice, shape, prepared, prefixes)?;
     let taukinv = kspace_strset_non_relativistic(KSpaceStrsetNonRelInput {
         angular_state_count,
         dllmmke: dllmmke.view(),
@@ -886,7 +980,6 @@ struct StructureFactorShape {
     q_pair_count: usize,
     reciprocal_count: usize,
     max_direct_terms: usize,
-    radial_order_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1111,7 +1204,8 @@ fn copy_equivalent_rel_q_pair_blocks(
 fn accumulate_reciprocal_lattice_sum(
     input: &KSpaceStrbbddInput<'_>,
     shape: StructureFactorShape,
-    dllmmke: &mut Array2<Complex>,
+    dllmmke: &mut [Complex],
+    prepared: Option<&MeshPoint>,
 ) -> Result<(), KSpaceError> {
     if shape.reciprocal_count == 0 || shape.mml_count == 0 {
         return Ok(());
@@ -1123,43 +1217,118 @@ fn accumulate_reciprocal_lattice_sum(
         (-2.0 * dot(input.reciprocal_basis[2], input.k) / input.eta).exp(),
     ];
     let f0 = (-dot(input.k, input.k) / input.eta).exp();
-
-    for reciprocal_index in 0..shape.reciprocal_count {
-        let g = [
-            input.reciprocal_indices[(reciprocal_index, 0)],
-            input.reciprocal_indices[(reciprocal_index, 1)],
-            input.reciprocal_indices[(reciprocal_index, 2)],
-        ];
-        let kn = shifted_vector(input.k, input.reciprocal_basis, g);
-        let denom = Complex::new(dot(kn, kn), 0.0) - input.energy;
-        if denom.re <= input.gmax_squared {
-            let hp = harmonic_polynomials(kn, input.lmax, input.qjltab)?;
-            let ex2kgn = reciprocal_power_base[0].powi(g[0])
-                * reciprocal_power_base[1].powi(g[1])
-                * reciprocal_power_base[2].powi(g[2]);
-            let f1 = Complex::new(f0 * ex2kgn, 0.0) / denom;
-            validate_complex("strbbdd_reciprocal_factor", reciprocal_index, f1)?;
-
-            for q_pair in 0..shape.q_pair_count {
-                let reciprocal_pair_phase =
-                    input.reciprocal_pair_phases[(reciprocal_index, q_pair)];
-                for mml in 0..shape.mml_count {
-                    let angular_momentum = angular_momentum_for_mml(mml);
-                    dllmmke[(mml, q_pair)] +=
-                        f1 * reciprocal_pair_phase * input.d1term3[angular_momentum] * hp[mml];
+    // Keep eight consecutive vectors together so each accumulator can
+    // stay in a register. Both complex multiplications precede the real
+    // harmonic, and each lane is added in FEFF's reciprocal-vector order.
+    const BLOCK: usize = 8;
+    let mut basis = vec![[0.; BLOCK]; shape.mml_count];
+    let mut phased = vec![[Complex::default(); BLOCK]; shape.q_pair_count];
+    let mut weights = vec![[Complex::default(); BLOCK]; shape.q_pair_count];
+    let mut used = 0;
+    let mut accumulate = |basis: &[[Real; BLOCK]], phased: &[[Complex; BLOCK]], used: usize| {
+        for l in 0..=input.lmax {
+            let d1 = input.d1term3[l];
+            for (weight, values) in weights.iter_mut().zip(phased) {
+                for lane in 0..BLOCK {
+                    weight[lane] = values[lane] * d1;
+                }
+            }
+            for mml in l * l..(l + 1).pow(2) {
+                let hp = &basis[mml];
+                let start = mml * shape.q_pair_count;
+                let row = &mut dllmmke[start..start + shape.q_pair_count];
+                for (sum, w) in row.iter_mut().zip(&weights) {
+                    let mut value = *sum;
+                    if used == BLOCK {
+                        for lane in 0..BLOCK {
+                            value += w[lane] * hp[lane];
+                        }
+                    } else {
+                        for lane in 0..used {
+                            value += w[lane] * hp[lane];
+                        }
+                    }
+                    *sum = value;
                 }
             }
         }
-    }
+    };
 
+    let mut append =
+        |reciprocal_index: usize, hp: &[Real], f1: Complex| -> Result<(), KSpaceError> {
+            validate_complex("strbbdd_reciprocal_factor", reciprocal_index, f1)?;
+
+            for (values, &harmonic) in basis.iter_mut().zip(hp) {
+                values[used] = harmonic;
+            }
+            let phases = input.reciprocal_pair_phases.row(reciprocal_index);
+            for (values, &phase) in phased.iter_mut().zip(phases.iter()) {
+                values[used] = f1 * phase;
+            }
+            used += 1;
+            if used == BLOCK {
+                accumulate(&basis, &phased, used);
+                used = 0;
+            }
+
+            Ok(())
+        };
+    let mut start = 0;
+    if let Some(cache) = prepared {
+        start = cache.lengths_and_factors.len();
+        for (index, (&(length, factor), hp)) in cache
+            .lengths_and_factors
+            .iter()
+            .zip(cache.harmonics.chunks_exact(shape.mml_count))
+            .enumerate()
+        {
+            let denom = Complex::new(length, 0.0) - input.energy;
+            if denom.re <= input.gmax_squared {
+                let numerator = if cache.eta == input.eta {
+                    factor
+                } else {
+                    let g = input.reciprocal_indices.row(index);
+                    let gaussian = reciprocal_power_base[0].powi(g[0])
+                        * reciprocal_power_base[1].powi(g[1])
+                        * reciprocal_power_base[2].powi(g[2]);
+                    f0 * gaussian
+                };
+                append(index, hp, Complex::new(numerator, 0.0) / denom)?;
+            }
+        }
+    }
+    if start < shape.reciprocal_count {
+        let mut harmonics = HarmonicPolynomials::new(input.lmax)?;
+        for reciprocal_index in start..shape.reciprocal_count {
+            let g = [
+                input.reciprocal_indices[(reciprocal_index, 0)],
+                input.reciprocal_indices[(reciprocal_index, 1)],
+                input.reciprocal_indices[(reciprocal_index, 2)],
+            ];
+            let kn = shifted_vector(input.k, input.reciprocal_basis, g);
+            let denom = Complex::new(dot(kn, kn), 0.0) - input.energy;
+            if denom.re <= input.gmax_squared {
+                let hp = harmonics.evaluate(kn, input.qjltab)?;
+                let ex2kgn = reciprocal_power_base[0].powi(g[0])
+                    * reciprocal_power_base[1].powi(g[1])
+                    * reciprocal_power_base[2].powi(g[2]);
+                let f1 = Complex::new(f0 * ex2kgn, 0.0) / denom;
+                append(reciprocal_index, hp, f1)?;
+            }
+        }
+    }
+    if used != 0 {
+        accumulate(&basis, &phased, used);
+    }
     Ok(())
 }
 
 fn apply_missing_reciprocal_pair_phase(
     input: &KSpaceStrbbddInput<'_>,
-    dllmmke: &mut Array2<Complex>,
+    dllmmke: &mut [Complex],
 ) -> Result<(), KSpaceError> {
-    for q_pair in 1..dllmmke.ncols() {
+    let pairs = input.q_pair_offsets.nrows();
+    for q_pair in 1..pairs {
         let offset = [
             input.q_pair_offsets[(q_pair, 0)],
             input.q_pair_offsets[(q_pair, 1)],
@@ -1167,46 +1336,156 @@ fn apply_missing_reciprocal_pair_phase(
         ];
         let phase = complex_phase(PI2 * dot(input.k, offset));
         validate_complex("strbbdd_q_pair_phase", q_pair, phase)?;
-        for mml in 0..dllmmke.nrows() {
-            dllmmke[(mml, q_pair)] *= phase;
+        for row in dllmmke.chunks_exact_mut(pairs) {
+            row[q_pair] *= phase;
         }
     }
     Ok(())
 }
 
-fn accumulate_direct_lattice_sum(
-    input: &KSpaceStrbbddInput<'_>,
-    shape: StructureFactorShape,
-    dllmmke: &mut Array2<Complex>,
-) -> Result<(), KSpaceError> {
-    if shape.mml_count == 0 {
-        return Ok(());
+// A suffix is a candidate only if every component of every actual term in
+// it is smaller than 2^-96. Neither lattice lengths nor q offsets alone
+// guarantee that the coefficients decrease. Do the scan once per energy.
+fn direct_prefixes(input: &KSpaceStrbbddInput<'_>, shape: StructureFactorShape) -> Vec<usize> {
+    const SMALL: Real = 1.0 / ((1_u128 << 96) as Real);
+    let packed = input.direct_terms.reversed_axes();
+    if shape.max_direct_terms < 64 {
+        return Vec::new();
     }
+    let Some(values) = packed.as_slice() else {
+        return Vec::new();
+    };
+    let mut limits = Vec::with_capacity(shape.q_pair_count);
+    let stride = shape.max_direct_terms * shape.mml_count;
+    for (terms, &count) in values.chunks_exact(stride).zip(input.direct_counts) {
+        let active = &terms[..count * shape.mml_count];
+        let last = active
+            .iter()
+            .rposition(|z| z.re.abs() >= SMALL || z.im.abs() >= SMALL);
+        limits.push(last.map_or(0, |index| index / shape.mml_count + 1));
+    }
+    if limits == input.direct_counts {
+        Vec::new()
+    } else {
+        limits
+    }
+}
 
+#[inline]
+fn add_direct_term(sums: &mut [Complex], coefficients: &[Complex], phase: Complex) {
+    let (blocks, tail) = sums.as_chunks_mut::<4>();
+    let (factors, rest) = coefficients.as_chunks::<4>();
+    for (block, factor) in blocks.iter_mut().zip(factors) {
+        for i in 0..4 {
+            block[i] += phase * factor[i];
+        }
+    }
+    for (sum, value) in tail.iter_mut().zip(rest) {
+        *sum += phase * value;
+    }
+}
+
+fn direct_phases(input: &KSpaceStrbbddInput<'_>) -> Result<Vec<Complex>, KSpaceError> {
     let direct_power_base = [
         complex_phase(PI2 * dot(input.direct_basis[0], input.k)),
         complex_phase(PI2 * dot(input.direct_basis[1], input.k)),
         complex_phase(PI2 * dot(input.direct_basis[2], input.k)),
     ];
 
-    for q_pair in 0..shape.q_pair_count {
-        for direct_term in 0..input.direct_counts[q_pair] {
-            let direct_index = input.direct_index_by_pair[(direct_term, q_pair)];
-            let r = [
-                input.direct_indices[(direct_index, 0)],
-                input.direct_indices[(direct_index, 1)],
-                input.direct_indices[(direct_index, 2)],
-            ];
-            let phase = direct_power_base[0].powi(r[0])
-                * direct_power_base[1].powi(r[1])
-                * direct_power_base[2].powi(r[2]);
-            validate_complex("strbbdd_direct_phase", direct_index, phase)?;
-            for mml in 0..shape.mml_count {
-                dllmmke[(mml, q_pair)] += phase * input.direct_terms[(mml, direct_term, q_pair)];
+    // One lattice vector can occur in many q-pairs. Evaluate and validate
+    // only referenced phases, in FEFF's original first-use order.
+    let mut phases = vec![Complex::default(); input.direct_indices.nrows()];
+    let mut seen = vec![false; phases.len()];
+    for (q_pair, &count) in input.direct_counts.iter().enumerate() {
+        for term in 0..count {
+            let index = input.direct_index_by_pair[(term, q_pair)];
+            if !seen[index] {
+                let r = input.direct_indices.row(index);
+                let phase = direct_power_base[0].powi(r[0])
+                    * direct_power_base[1].powi(r[1])
+                    * direct_power_base[2].powi(r[2]);
+                validate_complex("strbbdd_direct_phase", index, phase)?;
+                phases[index] = phase;
+                seen[index] = true;
             }
         }
     }
+    Ok(phases)
+}
 
+fn accumulate_direct_lattice_sum(
+    input: &KSpaceStrbbddInput<'_>,
+    shape: StructureFactorShape,
+    dllmmke: &mut [Complex],
+    prepared: Option<&MeshPoint>,
+    prefixes: &[usize],
+) -> Result<(), KSpaceError> {
+    let pairs = shape.q_pair_count;
+    if dllmmke.is_empty() || shape.max_direct_terms == 0 {
+        return Ok(());
+    }
+
+    let uncached;
+    let phases = if let Some(point) = prepared {
+        &point.phases
+    } else {
+        uncached = direct_phases(input)?;
+        &uncached
+    };
+    let bounded = !prefixes.is_empty()
+        && phases
+            .iter()
+            .all(|z| z.re.abs() <= 2.0 && z.im.abs() <= 2.0);
+    // Keep a single pair's harmonic sums hot, including ragged tails.
+    // The generated table has contiguous harmonics. Arbitrary caller
+    // views use the same term order with indexed access.
+    let harmonics = shape.mml_count;
+    let mut sums = vec![Complex::default(); harmonics];
+    let packed = input.direct_terms.reversed_axes();
+    for (q, &count) in input.direct_counts.iter().enumerate() {
+        for (sum, row) in sums.iter_mut().zip(dllmmke.chunks_exact(pairs)) {
+            *sum = row[q];
+        }
+        let terms = packed.index_axis(ndarray::Axis(0), q);
+        let indices = input.direct_index_by_pair.column(q);
+        if let Some(values) = terms.as_slice() {
+            let prefix = if bounded { prefixes[q] } else { count };
+            let mut terms = values
+                .chunks_exact(harmonics)
+                .zip(indices.iter())
+                .take(count);
+            for (coefficients, &index) in terms.by_ref().take(prefix) {
+                add_direct_term(&mut sums, coefficients, phases[index]);
+            }
+            // |phase component| <= 2 bounds each remaining product component by
+            // 2^-94. At |sum| >= 2^-39 the nearest binary64 rounding boundary
+            // is at least 2^-93 away, even towards zero at a power of two.
+            // Every individual addition therefore preserves *all* bits.
+            // Zero, cancellation and nonfinite components take the full loop.
+            const MIN_SUM: Real = 1.0 / ((1_u64 << 39) as Real);
+            if prefix < count
+                && !sums.iter().all(|z| {
+                    z.re.is_finite()
+                        && z.im.is_finite()
+                        && z.re.abs() >= MIN_SUM
+                        && z.im.abs() >= MIN_SUM
+                })
+            {
+                for (coefficients, &index) in terms {
+                    add_direct_term(&mut sums, coefficients, phases[index]);
+                }
+            }
+        } else {
+            for (term, &index) in indices.iter().take(count).enumerate() {
+                for (sum, &value) in sums.iter_mut().zip(terms.row(term)) {
+                    *sum += phases[index] * value;
+                }
+            }
+        }
+        for (&sum, row) in sums.iter().zip(dllmmke.chunks_exact_mut(pairs)) {
+            row[q] = sum;
+        }
+    }
     Ok(())
 }
 
@@ -1291,8 +1570,7 @@ fn validate_input(input: &KSpaceStrbbddInput<'_>) -> Result<StructureFactorShape
     }
 
     if reciprocal_count > 0 && mml_count > 0 {
-        let required_d1term3 = angular_momentum_for_mml(mml_count - 1) + 1;
-        validate_length("d1term3", input.d1term3.len(), required_d1term3)?;
+        validate_length("d1term3", input.d1term3.len(), input.lmax + 1)?;
     }
     validate_complex_vector("d1term3", input.d1term3)?;
 
@@ -1321,7 +1599,6 @@ fn validate_input(input: &KSpaceStrbbddInput<'_>) -> Result<StructureFactorShape
         q_pair_count,
         reciprocal_count,
         max_direct_terms,
-        radial_order_count: 0,
     })
 }
 
@@ -1810,7 +2087,6 @@ fn validate_direct_lattice_terms_input(
         q_pair_count,
         reciprocal_count: 0,
         max_direct_terms,
-        radial_order_count: input.j22max + 1,
     })
 }
 
@@ -1872,7 +2148,6 @@ fn validate_energy_dependent_terms_input(
         q_pair_count,
         reciprocal_count: 0,
         max_direct_terms: direct_terms_shape.1,
-        radial_order_count: radial_shape.0,
     })
 }
 
@@ -2357,108 +2632,125 @@ fn harmonic_polynomials(
     lmax: usize,
     qjltab: ArrayView2<'_, Real>,
 ) -> Result<Array1<Real>, KSpaceError> {
-    let count = harmonic_polynomial_count(lmax)?;
-    let mut hp = Array1::<Real>::zeros(count);
-    let mut t = Array2::<Real>::zeros((lmax + 1, lmax + 1));
-    t[(0, 0)] = 1.0;
-    for ll in 1..=lmax {
-        t[(ll, ll)] = t[(ll - 1, ll - 1)] * (2.0 * ll as Real - 1.0);
+    let mut scratch = HarmonicPolynomials::new(lmax)?;
+    scratch.evaluate(vector, qjltab)?;
+    Ok(Array1::from(scratch.hp))
+}
+
+/// STRHARPOL scratch for a sequence of vectors with the same angular cutoff.
+/// Only the diagonal normalization and the zeroth powers survive each call.
+struct HarmonicPolynomials {
+    hp: Vec<Real>,
+    t: Array2<Real>,
+    shp: Vec<Real>,
+    chp: Vec<Real>,
+}
+
+impl HarmonicPolynomials {
+    fn new(lmax: usize) -> Result<Self, KSpaceError> {
+        let count = harmonic_polynomial_count(lmax)?;
+        let mut t = Array2::<Real>::zeros((lmax + 1, lmax + 1));
+        t[(0, 0)] = 1.0;
+        for ll in 1..=lmax {
+            t[(ll, ll)] = t[(ll - 1, ll - 1)] * (2.0 * ll as Real - 1.0);
+        }
+
+        let mut chp = vec![0.; lmax + 1];
+        chp[0] = 1.;
+        Ok(Self {
+            hp: vec![0.; count],
+            t,
+            shp: vec![0.; lmax + 1],
+            chp,
+        })
     }
 
-    hp[0] = qjltab[(0, 0)] * t[(0, 0)];
-    if vector[0].abs() + vector[1].abs() + vector[2].abs() < STRHARPOL_ZERO_VECTOR_EPSILON {
-        return Ok(hp);
-    }
-
-    let mut shp = vec![0.0; lmax + 1];
-    let mut chp = vec![0.0; lmax + 1];
-    chp[0] = 1.0;
-
-    let x = vector[0];
-    let y = vector[1];
-    let z = vector[2];
-    let xy = x * x + y * y;
-    let zsq = z * z;
-    let rsq = xy + zsq;
-
-    for jj in 0..lmax {
-        let jjp1 = jj + 1;
-        chp[jjp1] = x * chp[jj] - y * shp[jj];
-        shp[jjp1] = x * shp[jj] + y * chp[jj];
-    }
-
-    if lmax >= 1 {
-        t[(1, 0)] = z;
-    }
-
-    let mut f1 = z;
-    let mut f2 = 0.0;
-    let mut f3 = 1.0;
-    for ll in 1..lmax {
-        f1 += z + z;
-        f2 += rsq;
-        f3 += 1.0;
-        t[(ll + 1, 0)] = (f1 * t[(ll, 0)] - f2 * t[(ll - 1, 0)]) / f3;
-    }
-
-    if xy > zsq {
-        let f20 = z / xy;
-        let f10 = 1.0 + z * f20;
+    fn evaluate(
+        &mut self,
+        vector: Vector3,
+        qjltab: ArrayView2<'_, Real>,
+    ) -> Result<&[Real], KSpaceError> {
+        let Self { hp, t, shp, chp } = self;
+        let lmax = shp.len() - 1;
+        if vector[0].abs() + vector[1].abs() + vector[2].abs() < STRHARPOL_ZERO_VECTOR_EPSILON {
+            hp.fill(0.);
+            hp[0] = qjltab[(0, 0)];
+            return Ok(hp);
+        }
+        hp[0] = qjltab[(0, 0)];
+        let x = vector[0];
+        let y = vector[1];
+        let z = vector[2];
+        let xy = x * x + y * y;
+        let zsq = z * z;
+        let rsq = xy + zsq;
 
         for jj in 0..lmax {
             let jjp1 = jj + 1;
-            let mut f1 = f10 * (jj + jj + 1) as Real;
-            let mut f2 = f20;
-            for ll in (jj + 2)..=lmax {
-                f1 += f10;
-                f2 += f20;
-                t[(ll, jjp1)] = f1 * t[(ll - 1, jj)] - f2 * t[(ll, jj)];
+            chp[jjp1] = x * chp[jj] - y * shp[jj];
+            shp[jjp1] = x * shp[jj] + y * chp[jj];
+        }
+
+        if lmax >= 1 {
+            t[(1, 0)] = z;
+        }
+
+        let mut f1 = z;
+        let mut f2 = 0.0;
+        let mut f3 = 1.0;
+        for ll in 1..lmax {
+            f1 += z + z;
+            f2 += rsq;
+            f3 += 1.0;
+            t[(ll + 1, 0)] = (f1 * t[(ll, 0)] - f2 * t[(ll - 1, 0)]) / f3;
+        }
+
+        if xy > zsq {
+            let f20 = z / xy;
+            let f10 = 1.0 + z * f20;
+
+            for jj in 0..lmax {
+                let jjp1 = jj + 1;
+                let mut f1 = f10 * (jj + jj + 1) as Real;
+                let mut f2 = f20;
+                for ll in (jj + 2)..=lmax {
+                    f1 += f10;
+                    f2 += f20;
+                    t[(ll, jjp1)] = f1 * t[(ll - 1, jj)] - f2 * t[(ll, jj)];
+                }
+            }
+        } else if lmax >= 2 {
+            let f1 = -xy / z;
+            let f20 = rsq / z;
+
+            for ll in 2..=lmax {
+                let mut jj = ll;
+                let mut f2 = f20 * (ll + jj) as Real;
+                let mut f3 = (ll - jj) as Real;
+
+                for _ in 1..ll {
+                    jj -= 1;
+                    f2 -= f20;
+                    f3 += 1.0;
+                    t[(ll, jj)] = (f1 * t[(ll, jj + 1)] + f2 * t[(ll - 1, jj)]) / f3;
+                }
             }
         }
-    } else if lmax >= 2 {
-        let f1 = -xy / z;
-        let f20 = rsq / z;
 
-        for ll in 2..=lmax {
-            let mut jj = ll;
-            let mut f2 = f20 * (ll + jj) as Real;
-            let mut f3 = (ll - jj) as Real;
-
-            for _ in 1..ll {
-                jj -= 1;
-                f2 -= f20;
-                f3 += 1.0;
-                t[(ll, jj)] = (f1 * t[(ll, jj + 1)] + f2 * t[(ll - 1, jj)]) / f3;
+        for ll in 1..=lmax {
+            let mm0ll = ll * ll + ll;
+            hp[mm0ll] = qjltab[(0, ll)] * t[(ll, 0)];
+            for jj in 1..=ll {
+                let factor = qjltab[(jj, ll)] * t[(ll, jj)];
+                hp[mm0ll + jj] = factor * chp[jj];
+                hp[mm0ll - jj] = factor * shp[jj];
             }
         }
-    }
 
-    for ll in 1..=lmax {
-        let mm0ll = ll * ll + ll;
-        hp[mm0ll] = qjltab[(0, ll)] * t[(ll, 0)];
-        for jj in 1..=ll {
-            let factor = qjltab[(jj, ll)] * t[(ll, jj)];
-            hp[mm0ll + jj] = factor * chp[jj];
-            hp[mm0ll - jj] = factor * shp[jj];
+        for (index, &value) in hp.iter().enumerate() {
+            validate_vector_component("harmonic_polynomials", index, value)?;
         }
-    }
-
-    for (index, &value) in hp.indexed_iter() {
-        validate_vector_component("harmonic_polynomials", index, value)?;
-    }
-    Ok(hp)
-}
-
-fn angular_momentum_for_mml(index: usize) -> usize {
-    let mut remaining = index;
-    let mut angular_momentum = 0;
-    loop {
-        let width = 2 * angular_momentum + 1;
-        if remaining < width {
-            return angular_momentum;
-        }
-        remaining -= width;
-        angular_momentum += 1;
+        Ok(hp)
     }
 }
 
@@ -2676,8 +2968,8 @@ fn validate_real_matrix(
     name: &'static str,
     values: ArrayView2<'_, Real>,
 ) -> Result<(), KSpaceError> {
-    for ((row, column), &value) in values.indexed_iter() {
-        validate_vector_component(name, row * values.ncols() + column, value)?;
+    for (index, &value) in values.iter().enumerate() {
+        validate_vector_component(name, index, value)?;
     }
     Ok(())
 }
@@ -2696,8 +2988,8 @@ fn validate_complex_matrix(
     name: &'static str,
     values: ArrayView2<'_, Complex>,
 ) -> Result<(), KSpaceError> {
-    for ((row, column), &value) in values.indexed_iter() {
-        validate_complex(name, row * values.ncols() + column, value)?;
+    for (index, &value) in values.iter().enumerate() {
+        validate_complex(name, index, value)?;
     }
     Ok(())
 }
@@ -2706,9 +2998,13 @@ fn validate_complex_cube(
     name: &'static str,
     values: ArrayView3<'_, Complex>,
 ) -> Result<(), KSpaceError> {
-    let shape = values.dim();
-    for ((first, second, third), &value) in values.indexed_iter() {
-        let index = (first * shape.1 + second) * shape.2 + third;
+    if let Some(slice) = values.as_slice_memory_order()
+        && slice.iter().all(|z| z.is_finite())
+    {
+        return Ok(());
+    }
+    // Nonfinite entries are reported in logical, not storage, order.
+    for (index, &value) in values.iter().enumerate() {
         validate_complex(name, index, value)?;
     }
     Ok(())
@@ -2733,8 +3029,7 @@ fn validate_real_array4(
             expected_fourth: expected.3,
         });
     }
-    for ((first, second, third, fourth), &value) in values.indexed_iter() {
-        let index = ((first * actual.1 + second) * actual.2 + third) * actual.3 + fourth;
+    for (index, &value) in values.iter().enumerate() {
         validate_vector_component(name, index, value)?;
     }
     Ok(())

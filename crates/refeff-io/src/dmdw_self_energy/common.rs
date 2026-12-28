@@ -149,9 +149,7 @@ pub(super) fn parse_f64(
     field: &'static str,
     token: &str,
 ) -> Result<f64> {
-    let value = token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    let value = crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(path, line, format!("invalid {field} value {token:?}")))?;
     if value.is_finite() {
         Ok(value)

@@ -30,43 +30,54 @@ pub fn sum_loucks_spherical_overlap(
     }
     validate_positive_grid_length("source", source_len)?;
     validate_component_values("source", input.source)?;
-    validate_component_values("accumulated", input.accumulated)?;
-
-    // COMMON/xx.f90 promotes its single-precision parameter literals to double.
-    // The integration radii and the cap interpolation must use the same grid.
-    let cutoff_index = feff_legacy_loucks_index_below(SUMAX_WIGNER_SEITZ_RADIUS)?;
-    let active_len = feff_legacy_loucks_index_below(input.neighbor_distance)?;
-    ensure_source_length("source", cutoff_index, source_len)?;
-    ensure_source_length("accumulated", active_len, accumulated_len)?;
-
-    let source = input.source.iter().copied().collect::<Vec<_>>();
-    let mut accumulated = input.accumulated.iter().copied().collect::<Array1<_>>();
-    if active_len == 0 {
-        return Ok(LoucksSphericalOverlap {
-            accumulated,
-            active_len,
-        });
-    }
-
-    let top_x = feff_legacy_loucks_x(cutoff_index);
-
-    for index in 1..=active_len {
-        let x = feff_legacy_loucks_x(index);
-        let radius = x.exp();
-        let contribution = sumax_integral_contribution(
-            input.neighbor_distance,
-            input.multiplicity,
-            &source,
-            top_x,
-            radius,
-        )?;
-        accumulated[index - 1] += contribution;
-    }
-
+    let terms = LoucksOverlapTerms::new(input.source, input.neighbor_distance, input.multiplicity)?;
+    let mut accumulated = input.accumulated.to_owned();
+    terms.add_to(&mut accumulated)?;
     Ok(LoucksSphericalOverlap {
         accumulated,
-        active_len,
+        active_len: terms.0.len(),
     })
+}
+
+/// The active prefix of one neighbor's contribution, independent of the
+/// destination. The caller supplies a validated source column and multiplicity.
+pub(crate) struct LoucksOverlapTerms(Vec<Real>);
+
+impl LoucksOverlapTerms {
+    pub(crate) fn new(
+        source: ArrayView1<'_, Real>,
+        distance: Real,
+        multiplicity: Real,
+    ) -> Result<Self, GridError> {
+        // COMMON/xx.f90 promotes its single-precision parameter literals to double.
+        // The integration radii and the cap interpolation must use the same grid.
+        let cutoff_index = feff_legacy_loucks_index_below(SUMAX_WIGNER_SEITZ_RADIUS)?;
+        let active_len = feff_legacy_loucks_index_below(distance)?;
+        ensure_source_length("source", cutoff_index, source.len())?;
+        ensure_source_length("accumulated", active_len, source.len())?;
+        let source = source.to_vec();
+        let top_x = feff_legacy_loucks_x(cutoff_index);
+        let mut terms = Vec::with_capacity(active_len);
+        for index in 1..=active_len {
+            let radius = feff_legacy_loucks_x(index).exp();
+            terms.push(sumax_integral_contribution(
+                distance,
+                multiplicity,
+                &source,
+                top_x,
+                radius,
+            )?);
+        }
+        Ok(Self(terms))
+    }
+
+    pub(crate) fn add_to(&self, accumulated: &mut Array1<Real>) -> Result<(), GridError> {
+        validate_component_values("accumulated", accumulated.view())?;
+        for (value, &term) in accumulated.iter_mut().zip(&self.0) {
+            *value += term;
+        }
+        Ok(())
+    }
 }
 
 fn sumax_integral_contribution(

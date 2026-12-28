@@ -29,14 +29,8 @@ pub fn path_phase_criteria_tables(
     let mut mean_free_paths = Vec::with_capacity(energy_count);
 
     for energy in 0..energy_count {
-        let energy_value = finite_phase_complex("energy", energy, 0, 0, input.energies[energy])?;
-        let reference = finite_phase_complex(
-            "reference energy",
-            energy,
-            0,
-            0,
-            input.reference_energies[energy],
-        )?;
+        let energy_value = input.energies[energy];
+        let reference = input.reference_energies[energy];
         let wave = (Complex::new(2.0, 0.0) * (energy_value - reference)).sqrt();
         let wave_number = single_precision_path_value(wave.re / BOHR_ANGSTROM);
         if !wave_number.is_finite() {
@@ -65,35 +59,37 @@ pub fn path_phase_criteria_tables(
     }
 
     let mut fbeta = Array3::zeros((PATH_BETA_GRID_SIZE, potential_count, energy_count).f());
-    let mut legendre = vec![0.0; angular_channels];
-    let two_i = Complex::new(0.0, 2.0);
+    // P_l(cos beta) is shared by all energies and potentials. Keep beta
+    // contiguous, as in fbeta, and evaluate each phase exponential only once.
+    let mut legendre = vec![[0.0; PATH_BETA_GRID_SIZE]; angular_channels];
+    let mut values = vec![0.0; angular_channels];
     for beta_row in 0..PATH_BETA_GRID_SIZE {
         let beta_index = beta_row as i32 - PATH_BETA_HALF_WIDTH;
-        let mut cosine = 0.025 * Real::from(beta_index);
-        if beta_index == -PATH_BETA_HALF_WIDTH {
-            cosine = -1.0;
-        } else if beta_index == PATH_BETA_HALF_WIDTH {
-            cosine = 1.0;
+        legendre_polynomials_into(0.025 * Real::from(beta_index), &mut values);
+        for (row, &value) in legendre.iter_mut().zip(&values) {
+            row[beta_row] = value;
         }
-        legendre_polynomials_into(cosine, &mut legendre);
+    }
 
-        for potential in 0..potential_count {
-            for energy in 0..energy_count {
-                let angular_limit = input.angular_limits[(energy, potential)];
-                let mut amplitude = Complex::new(0.0, 0.0);
-                for (angular, &legendre_value) in
-                    legendre.iter().enumerate().take(angular_limit + 1)
-                {
-                    let phase = finite_phase_complex(
-                        "phase shift",
-                        energy,
-                        angular,
-                        potential,
-                        input.phase_shifts[(energy, angular, potential)],
-                    )?;
-                    let t_matrix = ((two_i * phase).exp() - Complex::new(1.0, 0.0)) / two_i;
-                    amplitude += t_matrix * legendre_value * (2 * angular + 1) as Real;
+    let two_i = Complex::new(0.0, 2.0);
+    for potential in 0..potential_count {
+        for energy in 0..energy_count {
+            let angular_limit = input.angular_limits[(energy, potential)];
+            let mut amplitudes = [Complex::new(0.0, 0.0); PATH_BETA_GRID_SIZE];
+            for (angular, row) in legendre[..=angular_limit].iter().enumerate() {
+                let phase = finite_phase_complex(
+                    "phase shift",
+                    energy,
+                    angular,
+                    potential,
+                    input.phase_shifts[(energy, angular, potential)],
+                )?;
+                let t_matrix = ((two_i * phase).exp() - Complex::new(1.0, 0.0)) / two_i;
+                for (amplitude, &polynomial) in amplitudes.iter_mut().zip(row) {
+                    *amplitude += t_matrix * polynomial * (2 * angular + 1) as Real;
                 }
+            }
+            for (beta_row, amplitude) in amplitudes.into_iter().enumerate() {
                 let value = single_precision_path_value(amplitude.norm());
                 if !value.is_finite() {
                     return Err(PathError::NonFinitePathPhaseScalar {

@@ -1,5 +1,7 @@
 //! FEFF stage scheduling, preserving the explicit scientific branch order.
 use super::*;
+#[cfg(feature = "full")]
+use refeff_io::fs::WorkspacePath as _;
 
 #[cfg(all(test, feature = "full"))]
 pub(super) fn run_supported_cached_modules(work_dir: &Path) -> Result<Vec<SupportedModuleReport>> {
@@ -18,18 +20,20 @@ pub(super) fn run_supported_cached_modules_into(
     execution::start("atomic")?;
     let stage_start = Instant::now();
     let atomic_cached = atomic::has_cached_atomic_output(work_dir)?;
-    let prepared_no_scf_available =
-        !atomic_cached && matches!(pot_context.prepared_no_scf(work_dir), Ok(Some(_)));
-    let atomic_source_handoff = !atomic_cached
-        && (prepared_no_scf_available || atomic::has_supported_atomic_source_handoff(work_dir)?);
-    if atomic_cached || atomic_source_handoff {
-        let prepared_no_scf = if prepared_no_scf_available {
-            pot_context.prepared_no_scf(work_dir)?
-        } else {
-            None
-        };
-        let count = atomic::run_in_dir_with_prepared_no_scf(work_dir, prepared_no_scf)
-            .context("failed to run supported atomic stage")?;
+    let prepared_no_scf = if atomic_cached {
+        None
+    } else {
+        pot_context.prepared_no_scf(work_dir).ok().flatten()
+    };
+    let prepared_atom = if atomic_cached || prepared_no_scf.is_some() {
+        None
+    } else {
+        atomic::prepare_atomic_source_handoff(work_dir)
+    };
+    if atomic_cached || prepared_no_scf.is_some() || prepared_atom.is_some() {
+        let count =
+            atomic::run_in_dir_with_prepared(work_dir, prepared_no_scf, prepared_atom.as_ref())
+                .context("failed to run supported atomic stage")?;
         if count > 0 {
             reports.push(SupportedModuleReport {
                 name: "atomic",
@@ -82,6 +86,11 @@ pub(super) fn run_supported_cached_modules_into(
 
     execution::start("pot")?;
     let pot_start = Instant::now();
+    // Check ownership before discovery, which can also validate an imported
+    // POT and create its first provenance record.
+    let had_scf = work_dir
+        .join(atomic::POT_SCF_CACHE_PROVENANCE_FILE)
+        .is_artifact();
     let pot_cached = pot::has_cached_pot_output_with_context(work_dir, pot_context)?;
     if pot_cached
         || pot::has_supported_pot_source_handoff_with_context(work_dir, pot_context)?
@@ -102,7 +111,7 @@ pub(super) fn run_supported_cached_modules_into(
                 print_stage_line(index, report);
             }
         }
-    } else if let Some(count) = pot::run_supported_pot_scf_source_handoff_once_in_dir(work_dir)? {
+    } else if let Some(count) = pot::run_pot_scf_with_prepared_atom(work_dir, prepared_atom)? {
         if count > 0 {
             let completed = pot::has_cached_pot_output(work_dir)?;
             reports.push(SupportedModuleReport {
@@ -148,6 +157,10 @@ pub(super) fn run_supported_cached_modules_into(
     // source, matching FEFF's POT -> LDOS -> XSPH -> FMS final ordering.
     let active_hubbard_spectrum_bootstrap_pending =
         ldos::active_hubbard_spectrum_bootstrap_pending(work_dir)?;
+    let fresh_hubbard = active_hubbard_spectrum_bootstrap_pending
+        && ["phase.bin", "gg.bin", "gg.dat", "fms.bin"]
+            .iter()
+            .all(|name| !work_dir.join(name).is_artifact());
 
     // MPSE XSPH consumes the loss function as its excitation-pole source.
     // OPCONS may need the freshly generated POT Norman radii to determine
@@ -174,7 +187,17 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    if screen::has_completed_screen_output(work_dir)? {
+    // A previous run can have stopped after committing POT but before
+    // SCREEN or XSPH. For a managed SCF, use the current source throughout
+    // this audit, including when POT itself passed validation. The ordinary
+    // cache checks already solve these sources to compare with the sidecars.
+    let pot_generated = !pot_cached && reports.iter().any(|r| r.name == "pot");
+    let managed_scf = had_scf && (pot_cached || pot_generated);
+    if (pot_generated || managed_scf) && screen::has_inline_sources(work_dir, managed_scf)? {
+        run_required_module(reports, "screen", "row(s)", || {
+            screen::run_with_pot(work_dir, managed_scf)
+        })?;
+    } else if screen::has_completed_screen_output(work_dir)? {
         execution::start("screen")?;
         let stage_start = Instant::now();
         let count = screen::run_in_dir(work_dir).context("failed to run supported screen stage")?;
@@ -246,19 +269,24 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    if xsph::has_supported_xsph_output(work_dir)?
+    // Discovery can compute the phase and cross section for this run.
+    // Include that work in the XSPH time, along with publication.
+    let xsph_start = Instant::now();
+    let mut xsph_context = xsph::XsphRunContext::default();
+    xsph_context.refresh_phase = managed_scf;
+    if xsph::has_supported_xsph_output_with_context(work_dir, &mut xsph_context)?
         || xsph::has_supported_tdlda_xsedge_output(work_dir)?
     {
         execution::start("xsph")?;
-        let stage_start = Instant::now();
-        let count = xsph::run_in_dir(work_dir).context("failed to run supported xsph stage")?;
+        let count = xsph::run_in_dir_with_context(work_dir, &mut xsph_context)
+            .context("failed to run supported xsph stage")?;
         if count > 0 {
             reports.push(SupportedModuleReport {
                 name: "xsph",
                 count,
                 unit: "file(s)",
-                status: StageStatus::Cached,
-                duration_ms: elapsed_ms(stage_start),
+                status: StageStatus::from_cached(!xsph_context.generated),
+                duration_ms: elapsed_ms(xsph_start),
             });
             let index = reports.len();
             if let Some(report) = reports.last_mut() {
@@ -325,30 +353,12 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    ldos::with_preserved_active_hubbard_ldos_magnetic_sources(work_dir, || {
+    ldos::with_preserved_active_hubbard_ldos_magnetic_sources(work_dir, |trace| {
         if fms::has_runnable_fms_solver(work_dir)? {
-            let status = if fms::has_cached_fms_solver_output(work_dir)? {
-                StageStatus::Cached
-            } else {
-                StageStatus::Generated
-            };
-            execution::start("fms")?;
-            let stage_start = Instant::now();
-            let count =
-                fms::run_fms_in_dir(work_dir).context("failed to run supported fms stage")?;
-            if count > 0 {
-                reports.push(SupportedModuleReport {
-                    name: "fms",
-                    count,
-                    unit: "file(s)",
-                    status,
-                    duration_ms: elapsed_ms(stage_start),
-                });
-                let index = reports.len();
-                if let Some(report) = reports.last_mut() {
-                    print_stage_line(index, report);
-                }
-            }
+            // The solver records whether a readable matrix was stale.
+            run_required_module(reports, "fms", "file(s)", || {
+                fms::run_fms_with_hubbard_trace(work_dir, trace)
+            })?;
 
             let status = if fms::has_cached_mkgtr_output(work_dir)? {
                 StageStatus::Cached
@@ -394,7 +404,7 @@ pub(super) fn run_supported_cached_modules_into(
             }
         }
     } else if band::has_supported_pre_solver_handoff(work_dir)? {
-        execution::start("rixs")?;
+        execution::start("band")?;
         let stage_start = Instant::now();
         let count = band::run_supported_pre_solver_handoff_in_dir(work_dir)
             .context("failed to run supported band pre-solver handoff")?;
@@ -414,9 +424,9 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
+    let stage_start = Instant::now();
     if rixs::has_cached_rixs_output(work_dir)? {
         execution::start("rixs")?;
-        let stage_start = Instant::now();
         let count = rixs::run_in_dir(work_dir).context("failed to run supported rixs stage")?;
         if count > 0 {
             reports.push(SupportedModuleReport {
@@ -431,13 +441,12 @@ pub(super) fn run_supported_cached_modules_into(
                 print_stage_line(index, report);
             }
         }
-    } else if rixs::has_supported_solver_handoff(work_dir)? {
-        execution::start("compton")?;
-        let stage_start = Instant::now();
-        let count = rixs::run_supported_solver_handoff_in_dir(work_dir)
+    } else if let Some(solver) = rixs::prepare_solver_handoff(work_dir)? {
+        execution::start("rixs")?;
+        let (count, completed) = solver
+            .publish(work_dir)
             .context("failed to run supported rixs solver handoff")?;
         if count > 0 {
-            let completed = rixs::has_cached_rixs_output(work_dir)?;
             reports.push(SupportedModuleReport {
                 name: if completed { "rixs" } else { "rixs-handoff" },
                 count,
@@ -452,11 +461,12 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    if compton::has_supported_outputs(work_dir)? {
+    let stage_start = Instant::now();
+    if let Some(run) = compton::ComptonRun::supported(work_dir) {
         execution::start("compton")?;
-        let stage_start = Instant::now();
-        let count =
-            compton::run_in_dir(work_dir).context("failed to run supported compton stage")?;
+        let count = run
+            .execute(work_dir)
+            .context("failed to run supported compton stage")?;
         if count > 0 {
             reports.push(SupportedModuleReport {
                 name: "compton",
@@ -530,6 +540,7 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
+    let mut hubbard_spectrum = ldos::HubbardSpectrum::Standalone;
     if ldos::has_cached_ldos_output(work_dir)? {
         execution::start("ldos")?;
         let stage_start = Instant::now();
@@ -568,7 +579,14 @@ pub(super) fn run_supported_cached_modules_into(
     } else if ldos::has_supported_source_output_handoff(work_dir)? {
         execution::start("ldos")?;
         let stage_start = Instant::now();
-        let count = ldos::run_in_dir(work_dir)
+        if fresh_hubbard
+            && fms::has_cached_fms_solver_output(work_dir)?
+            && !fms::read_input(work_dir)?.save_gg_slice
+            && ldos::read_input(work_dir)?.control.lfms2 == 0
+        {
+            hubbard_spectrum = ldos::HubbardSpectrum::RefreshAfterLdos;
+        }
+        let count = ldos::run_with_spectrum(work_dir, hubbard_spectrum)
             .context("failed to run supported ldos source-output handoff")?;
         if count > 0 {
             reports.push(SupportedModuleReport {
@@ -603,7 +621,7 @@ pub(super) fn run_supported_cached_modules_into(
         }
     }
 
-    if active_hubbard_spectrum_bootstrap_pending && work_dir.join("v_hubbard.bin").is_file() {
+    if active_hubbard_spectrum_bootstrap_pending && work_dir.join("v_hubbard.bin").is_artifact() {
         execution::start("xsph")?;
         let stage_start = Instant::now();
         let count = xsph::run_in_dir(work_dir)
@@ -622,11 +640,17 @@ pub(super) fn run_supported_cached_modules_into(
             }
         }
 
-        ldos::with_preserved_active_hubbard_ldos_magnetic_sources(work_dir, || {
-            if fms::has_runnable_fms_solver(work_dir)? {
+        ldos::with_preserved_active_hubbard_ldos_magnetic_sources(work_dir, |trace| {
+            let refresh = hubbard_spectrum == ldos::HubbardSpectrum::RefreshAfterLdos;
+            if refresh || fms::has_runnable_fms_solver(work_dir)? {
                 execution::start("fms")?;
                 let stage_start = Instant::now();
-                let count = fms::run_fms_in_dir(work_dir)
+                let trace = if refresh {
+                    fms::HubbardTrace::RefreshAfterLdos
+                } else {
+                    trace
+                };
+                let count = fms::run_fms_with_hubbard_trace(work_dir, trace)
                     .context("failed to refresh active Hubbard fms spectrum after ldos")?;
                 if count > 0 {
                     reports.push(SupportedModuleReport {
@@ -876,23 +900,24 @@ pub(super) fn run_remaining_required_modules(
     reports: &mut Vec<SupportedModuleReport>,
     pot_context: &mut pot::PotRunContext,
 ) -> Result<()> {
-    if !atomic::has_cached_atomic_output(work_dir)? {
+    let completed = |reports: &[SupportedModuleReport], name: &str| {
+        reports
+            .iter()
+            .any(|report| report.name == name && report.count > 0)
+    };
+    if !completed(reports, "atomic") && !atomic::has_cached_atomic_output(work_dir)? {
         run_required_module(reports, "atomic", "file(s)", || {
             atomic::run_in_dir(work_dir)
         })?;
     }
-    if !reports
-        .iter()
-        .any(|report| report.name == "pot" && report.count > 0)
+    if !completed(reports, "pot")
         && !pot::has_cached_pot_output_with_context(work_dir, pot_context)?
     {
         run_required_module(reports, "pot", "file(s)", || {
             pot::run_in_dir_with_context(work_dir, pot_context)
         })?;
     }
-    if !reports
-        .iter()
-        .any(|report| report.name == "xsph" && report.count > 0)
+    if !completed(reports, "xsph")
         && !xsph::has_supported_xsph_output(work_dir)?
         && !xsph::has_supported_tdlda_xsedge_output(work_dir)?
     {
@@ -900,18 +925,10 @@ pub(super) fn run_remaining_required_modules(
             xsph::run_required_in_dir(work_dir)
         })?;
     }
-    if !reports
-        .iter()
-        .any(|report| report.name == "fms" && report.count > 0)
-        && !fms::has_cached_fms_solver_output(work_dir)?
-    {
+    if !completed(reports, "fms") && !fms::has_cached_fms_solver_output(work_dir)? {
         run_required_module(reports, "fms", "file(s)", || fms::run_fms_in_dir(work_dir))?;
     }
-    if fms::has_cached_fms_solver_output(work_dir)?
-        && !reports
-            .iter()
-            .any(|report| report.name == "mkgtr" && report.count > 0)
-    {
+    if !completed(reports, "mkgtr") && fms::has_cached_fms_solver_output(work_dir)? {
         run_required_module(reports, "mkgtr", "file(s)", || {
             fms::run_mkgtr_in_dir(work_dir)
         })?;
@@ -919,7 +936,7 @@ pub(super) fn run_remaining_required_modules(
     if !band::has_cached_band_output(work_dir)? {
         run_required_module(reports, "band", "file(s)", || band::run_in_dir(work_dir))?;
     }
-    if !rixs::has_cached_rixs_output(work_dir)? {
+    if !completed(reports, "rixs") && !rixs::has_cached_rixs_output(work_dir)? {
         run_required_module(reports, "rixs", "file(s)", || rixs::run_in_dir(work_dir))?;
     }
     if !rhorrp::has_supported_rhorrp_output(work_dir)? {
@@ -930,7 +947,7 @@ pub(super) fn run_remaining_required_modules(
     if !opcons::has_complete_table_inputs(work_dir)? {
         run_required_module(reports, "opcons", "row(s)", || opcons::run_in_dir(work_dir))?;
     }
-    if !compton::has_supported_outputs(work_dir)? {
+    if !completed(reports, "compton") && compton::ComptonRun::supported(work_dir).is_none() {
         run_required_module(reports, "compton", "row(s)", || {
             compton::run_in_dir(work_dir)
         })?;
@@ -945,10 +962,24 @@ pub(super) fn run_remaining_required_modules(
     {
         run_required_module(reports, "crpa", "row(s)", || crpa::run_in_dir(work_dir))?;
     }
-    if !screen::has_completed_screen_output(work_dir)? {
+    if !completed(reports, "screen") && !screen::has_completed_screen_output(work_dir)? {
         run_required_module(reports, "screen", "row(s)", || screen::run_in_dir(work_dir))?;
     }
-    if !ldos::has_cached_ldos_output(work_dir)? {
+    // Auditing LDOS from disk solves the radial equations again. A completed
+    // first pass already did this work. Recheck after a late source change
+    // (including the Hubbard spectrum refresh), or a k-mesh-only pass.
+    let current_ldos = reports
+        .iter()
+        .rev()
+        .find(|report| {
+            report.count > 0
+                && matches!(
+                    report.name,
+                    "atomic" | "pot" | "xsph" | "fms" | "mkgtr" | "screen" | "ldos" | "ldos-kmesh"
+                )
+        })
+        .is_some_and(|report| report.name == "ldos");
+    if !current_ldos && !ldos::has_cached_ldos_output(work_dir)? {
         run_required_module(reports, "ldos", "file(s)", || ldos::run_in_dir(work_dir))?;
     }
     if !dmdw::has_cached_dmdw_output(work_dir)? {
@@ -982,10 +1013,7 @@ pub(super) fn run_remaining_required_modules(
             sfconv::run_self_in_dir(work_dir)
         })?;
     }
-    if !reports
-        .iter()
-        .any(|report| report.name == "sfconv" && report.count > 0)
-    {
+    if !completed(reports, "sfconv") {
         run_required_module(reports, "sfconv", "target(s)", || {
             sfconv::run_in_dir(work_dir)
         })?;
@@ -1001,18 +1029,19 @@ pub(super) fn run_exafs_pipeline(
     let mut pot_context = pot::PotRunContext::default();
 
     let atomic_cached = atomic::has_cached_atomic_output(work_dir)?;
-    let prepared_no_scf_available =
-        !atomic_cached && matches!(pot_context.prepared_no_scf(work_dir), Ok(Some(_)));
-    let atomic_source_handoff =
-        prepared_no_scf_available || atomic::has_supported_atomic_source_handoff(work_dir)?;
-    if atomic_cached || atomic_source_handoff {
-        let prepared_no_scf = if prepared_no_scf_available {
-            pot_context.prepared_no_scf(work_dir)?
-        } else {
-            None
-        };
+    let prepared_no_scf = if atomic_cached {
+        None
+    } else {
+        pot_context.prepared_no_scf(work_dir).ok().flatten()
+    };
+    let prepared_atom = if atomic_cached || prepared_no_scf.is_some() {
+        None
+    } else {
+        atomic::prepare_atomic_source_handoff(work_dir)
+    };
+    if atomic_cached || prepared_no_scf.is_some() || prepared_atom.is_some() {
         run_required_module(reports, "atomic", "file(s)", || {
-            atomic::run_in_dir_with_prepared_no_scf(work_dir, prepared_no_scf)
+            atomic::run_in_dir_with_prepared(work_dir, prepared_no_scf, prepared_atom.as_ref())
         })?;
     } else {
         run_required_module(reports, "atomic", "file(s)", || {

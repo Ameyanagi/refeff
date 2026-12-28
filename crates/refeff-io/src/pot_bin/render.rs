@@ -123,7 +123,7 @@ pub fn pot_bin_string(data: &PotBinData) -> Result<String> {
 /// Write FEFF `pot.bin` text to a file.
 pub fn write_pot_bin(path: impl AsRef<Path>, data: &PotBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, pot_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, pot_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn raw_pot_bin_matches(data: &PotBinData, raw_text: &str) -> Result<bool> {

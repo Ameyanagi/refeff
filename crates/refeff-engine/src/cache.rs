@@ -64,7 +64,8 @@ pub(crate) fn pipeline(
     reports: &mut Vec<crate::SupportedModuleReport>,
     compute: impl FnOnce(&mut Vec<crate::SupportedModuleReport>) -> Result<()>,
 ) -> Result<()> {
-    if std::env::var("REFEFF_CACHE").as_deref() != Ok("provenance")
+    if refeff_io::fs::Workspace::current().is_some()
+        || std::env::var("REFEFF_CACHE").as_deref() != Ok("provenance")
         || crate::execution::captures_spectra()
     {
         return compute(reports);
@@ -209,10 +210,11 @@ fn fingerprint(root: &Path) -> Result<Option<String>> {
     let mut hash = Sha256::new();
     hash.update(build.as_bytes());
     hash.update(format!(
-        "schema=1;full={};sfconv={};threads={}",
+        "schema=1;full={};sfconv={};threads={};fms={:?}",
         cfg!(feature = "full"),
         cfg!(feature = "sfconv"),
-        rayon::current_num_threads()
+        rayon::current_num_threads(),
+        crate::execution::fms_solver().backend()
     ));
     let mut environment: Vec<_> = std::env::vars()
         .filter(|(key, _)| {
@@ -221,8 +223,18 @@ fn fingerprint(root: &Path) -> Result<Option<String>> {
         .collect();
     environment.sort();
     hash.update(serde_json::to_vec(&(entries, environment))?);
-    Ok(Some(format!("{:x}", hash.finalize())))
+    Ok(Some(finish_hex(hash)))
 }
+
+fn finish_hex(hash: Sha256) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn digest_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
@@ -234,14 +246,16 @@ fn digest_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(finish_hex(hash))
 }
 pub(crate) fn run(
     root: &Path,
     stage: &'static str,
     compute: impl FnOnce() -> Result<usize>,
 ) -> Result<usize> {
-    if std::env::var("REFEFF_CACHE").as_deref() != Ok("provenance") {
+    if refeff_io::fs::Workspace::current().is_some()
+        || std::env::var("REFEFF_CACHE").as_deref() != Ok("provenance")
+    {
         return compute();
     }
     run_provenance(root, stage, compute)
@@ -341,6 +355,18 @@ fn file_stamps(root: &Path) -> Result<BTreeMap<PathBuf, (u64, std::time::SystemT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_digest_preserves_lowercase_hex_and_leading_zeros() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), b"abc")?;
+        assert_eq!(
+            digest_file(file.path())?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
+    }
+
     #[test]
     fn typed_capture_executes_even_when_stage_file_provenance_matches() -> Result<()> {
         let root = tempfile::tempdir()?;

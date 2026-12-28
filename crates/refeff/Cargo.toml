@@ -15,6 +15,7 @@ license.workspace = true
 workspace = true
 
 [features]
+gpu = ["refeff-engine/gpu"]
 default = ["full"]
 full = ["refeff-engine/full"]
 exafs = ["refeff-engine/exafs"]

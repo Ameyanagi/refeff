@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -7,7 +8,7 @@ pub(crate) fn write_optional_or_generated_kmesh(work_dir: &Path, path: &Path) ->
     if kmesh_needs_generation(work_dir, path)? {
         return write_generated_kmesh(work_dir, path);
     }
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     write_cached_kmesh(path)
@@ -15,7 +16,7 @@ pub(crate) fn write_optional_or_generated_kmesh(work_dir: &Path, path: &Path) ->
 
 pub(crate) fn prepare_optional_or_generated_kmesh(work_dir: &Path, path: &Path) -> Result<()> {
     if !kmesh_needs_generation(work_dir, path)? {
-        if path.is_file() {
+        if path.is_artifact() {
             read_kmesh_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
         }
         return Ok(());
@@ -51,7 +52,7 @@ fn write_cached_kmesh(path: &Path) -> Result<usize> {
 }
 
 pub(crate) fn kmesh_needs_generation(work_dir: &Path, path: &Path) -> Result<bool> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return can_generate_kmesh(work_dir);
     }
     if read_kmesh_dat(path).is_ok() {
@@ -79,7 +80,7 @@ fn write_generated_kmesh(work_dir: &Path, path: &Path) -> Result<usize> {
 
 fn can_generate_kmesh(work_dir: &Path) -> Result<bool> {
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    if !reciprocal_path.is_file() {
+    if !reciprocal_path.is_artifact() {
         return Ok(false);
     }
 
@@ -91,7 +92,7 @@ fn can_generate_kmesh(work_dir: &Path) -> Result<bool> {
 }
 
 pub(crate) fn read_reciprocal_input(path: &Path) -> Result<ReciprocalInput> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     ReciprocalInput::parse_str(path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))

@@ -259,7 +259,7 @@ pub fn read_residue_dat(path: impl AsRef<Path>) -> Result<XscorrComplexTable> {
 /// chemical-potential column.
 pub fn read_residue_dat_lossless(path: impl AsRef<Path>) -> Result<XscorrResidueDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_residue_dat_lossless(&text)
 }
 
@@ -383,7 +383,7 @@ pub fn thermal_curve_dat_string(data: &XscorrThermalCurveDatData) -> Result<Stri
 /// Read FEFF `curve.dat` text from a file.
 pub fn read_curve_dat(path: impl AsRef<Path>) -> Result<XscorrCurveDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_curve_dat(&text)
 }
 
@@ -588,7 +588,7 @@ fn raw_header_plain_scalar(value: f64) -> String {
 /// Read FEFF XSCORR `raw.dat` text from a file.
 pub fn read_xscorr_raw_dat(path: impl AsRef<Path>) -> Result<XscorrRawDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_xscorr_raw_dat(&text)
 }
 
@@ -640,13 +640,13 @@ fn read_complex_table(
     parse: impl FnOnce(&str) -> Result<XscorrComplexTable>,
 ) -> Result<XscorrComplexTable> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse(&text)
 }
 
 fn write_text(path: impl AsRef<Path>, text: String) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, text).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, text).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_raw_header_line(
@@ -1111,11 +1111,11 @@ fn validate_finite(path: &'static str, field: &'static str, value: f64, row: usi
 fn is_numeric_line(line: &str) -> bool {
     line.split_whitespace()
         .next()
-        .is_some_and(|token| token.replace(['D', 'd'], "E").parse::<f64>().is_ok())
+        .is_some_and(|token| crate::format::parse_fortran_f64(token).is_ok())
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error_value(
             path,
             line,

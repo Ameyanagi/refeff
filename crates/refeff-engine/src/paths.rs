@@ -1,11 +1,12 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use refeff_core::{PathfinderReductionInput, pathfinder_reduction};
+use refeff_core::{PathPhaseCriteriaTables, PathfinderReductionInput};
 use refeff_io::{
-    EelsInput, GeomDat, GlobalInput, ModuleLogData, PathsDatData, PathsInput,
-    PathsdPathsDatDataInput, pathsd_paths_dat_data, read_module_log_dat, read_paths_dat,
-    read_phase_bin, write_module_log_dat, write_paths_dat,
+    EelsInput, GeomDat, GlobalInput, ModuleLogData, PathfinderGeomHandoff, PathsDatData,
+    PathsInput, PathsdPathsDatDataInput, pathsd_paths_dat_data, read_module_log_dat,
+    read_paths_dat, read_phase_bin, write_module_log_dat, write_paths_dat,
 };
 
 use crate::work_dir_for_input;
@@ -22,13 +23,25 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 pub(crate) fn has_cached_paths_output(work_dir: &Path) -> Result<bool> {
     Ok(prepare_stage(work_dir)?.is_some())
 }
-/// Owned read-only preparation: no path search is performed during discovery.
+
+/// Keep the decoded handoffs and criteria computed during discovery. Only
+/// execution performs the path search.
 pub(crate) struct PathStagePlan {
     input: PathsInput,
-    cached: Option<Result<PathsDatData>>,
+    cached: Option<PathsDatData>,
+    source: Option<PathSource>,
 }
+
+struct PathSource {
+    geom: PathfinderGeomHandoff,
+    criteria_tables: PathPhaseCriteriaTables,
+    potential_labels: Vec<String>,
+    spin_count: usize,
+    global: GlobalInput,
+}
+
 pub(crate) fn prepare_stage(work_dir: &Path) -> Result<Option<PathStagePlan>> {
-    if !work_dir.join("paths.inp").is_file() {
+    if !work_dir.join("paths.inp").is_artifact() {
         return Ok(None);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -37,17 +50,38 @@ pub(crate) fn prepare_stage(work_dir: &Path) -> Result<Option<PathStagePlan>> {
     if !path_enabled(&input) {
         return Ok(None);
     }
+    Ok(read_stage_plan(work_dir, input).ok())
+}
+
+fn read_stage_plan(work_dir: &Path, input: PathsInput) -> Result<PathStagePlan> {
     let path = work_dir.join("paths.dat");
-    let cached = path.is_file().then(|| {
+    let cached = path.is_artifact().then(|| {
         read_paths_dat(&path).with_context(|| format!("failed to read {}", path.display()))
     });
-    let readable = cached.as_ref().is_some_and(|data| data.is_ok());
-    let source = path_zero_output_branch(&input) || path_generation_handoffs_present(work_dir);
-    if !(readable || source) || validate_declared_path_source_handoffs(work_dir, &input).is_err() {
-        return Ok(None);
+    let zero = path_zero_output_branch(&input);
+    if !zero
+        && !cached.as_ref().is_some_and(Result::is_ok)
+        && !path_generation_handoffs_present(work_dir)
+    {
+        if let Some(Err(error)) = cached {
+            return Err(error);
+        }
+        bail!(
+            "PATH pathfinder generation requires cached paths.dat output or phase.bin/geom.dat/global.inp source handoffs"
+        );
     }
-    Ok(Some(PathStagePlan { input, cached }))
+    let source = if zero {
+        None
+    } else {
+        read_path_source(work_dir)?
+    };
+    Ok(PathStagePlan {
+        input,
+        cached: cached.and_then(Result::ok),
+        source,
+    })
 }
+
 pub(crate) fn run_prepared(work_dir: &Path, plan: PathStagePlan) -> Result<usize> {
     crate::cache::run(work_dir, "path", || run_prepared_uncached(work_dir, plan))
 }
@@ -62,82 +96,49 @@ pub(crate) fn run_prepared(work_dir: &Path, plan: PathStagePlan) -> Result<usize
 /// `rmax < 1.0` branch writes a zero-path header.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let input = read_input(work_dir)?;
-    let path = work_dir.join("paths.dat");
-    let cached = path.is_file().then(|| {
-        read_paths_dat(&path).with_context(|| format!("failed to read {}", path.display()))
-    });
-    run_prepared(work_dir, PathStagePlan { input, cached })
-}
-fn run_prepared_uncached(work_dir: &Path, plan: PathStagePlan) -> Result<usize> {
-    let input = plan.input;
-    crate::execution::record_action("path", crate::StageStatus::Generated);
-    if !path_enabled(&input) {
-        return Ok(0);
-    }
-
-    let output_path = work_dir.join("paths.dat");
-    let data = if let Some(cached) = plan.cached {
-        match cached {
-            Ok(data) => {
-                if let Some(generated) =
-                    generate_paths_if_stale_against_source(work_dir, &input, &data)?
-                {
-                    generated
-                } else {
-                    crate::execution::record_action("path", crate::StageStatus::Cached);
-                    data
-                }
-            }
-            Err(error) => recover_malformed_paths_dat(work_dir, &input, error)?,
+    crate::cache::run(work_dir, "path", || {
+        if !path_enabled(&input) {
+            crate::execution::record_action("path", crate::StageStatus::Generated);
+            return Ok(0);
         }
-    } else if path_zero_output_branch(&input) {
-        empty_paths_dat_for_input(&input)?
-    } else if path_generation_handoffs_present(work_dir) {
-        generate_paths_dat_from_handoffs(work_dir, &input)?
+        run_prepared_uncached(work_dir, read_stage_plan(work_dir, input)?)
+    })
+}
+
+fn run_prepared_uncached(work_dir: &Path, plan: PathStagePlan) -> Result<usize> {
+    let PathStagePlan {
+        input,
+        cached,
+        source,
+    } = plan;
+    let output_path = work_dir.join("paths.dat");
+    let generated = if path_zero_output_branch(&input) {
+        Some(empty_paths_dat_for_input(&input)?)
     } else {
-        bail!(
-            "PATH pathfinder generation requires cached paths.dat output or phase.bin/geom.dat/global.inp source handoffs"
-        );
+        source
+            .map(|source| generate_paths_dat_from_handoffs(work_dir, &input, source))
+            .transpose()?
+    };
+    let data = match (cached, generated) {
+        (Some(cached), generated)
+            if generated
+                .as_ref()
+                .is_none_or(|source| paths_dat_matches_source(&cached, source)) =>
+        {
+            crate::execution::record_action("path", crate::StageStatus::Cached);
+            cached
+        }
+        (_, generated) => {
+            crate::execution::record_action("path", crate::StageStatus::Generated);
+            generated
+                .context("PATH preparation did not produce source handoffs or a readable cache")?
+        }
     };
     let path_count = data.paths.len();
     write_cached_output(&output_path, &data)?;
     write_or_generate_module_log(&work_dir.join("log4.dat"), &input, &data)?;
     crate::execution::retain_paths(&output_path, data);
     Ok(path_count)
-}
-
-fn generate_paths_if_stale_against_source(
-    work_dir: &Path,
-    input: &PathsInput,
-    cached: &PathsDatData,
-) -> Result<Option<PathsDatData>> {
-    let generated = if path_zero_output_branch(input) {
-        empty_paths_dat_for_input(input)?
-    } else if path_generation_handoffs_present(work_dir) {
-        generate_paths_dat_from_handoffs(work_dir, input)?
-    } else {
-        validate_present_path_source_handoffs(work_dir)?;
-        return Ok(None);
-    };
-    if paths_dat_matches_source(cached, &generated) {
-        Ok(None)
-    } else {
-        Ok(Some(generated))
-    }
-}
-
-fn recover_malformed_paths_dat(
-    work_dir: &Path,
-    input: &PathsInput,
-    cache_error: anyhow::Error,
-) -> Result<PathsDatData> {
-    if path_zero_output_branch(input) {
-        return empty_paths_dat_for_input(input);
-    }
-    if path_generation_handoffs_present(work_dir) {
-        return generate_paths_dat_from_handoffs(work_dir, input);
-    }
-    Err(cache_error)
 }
 
 fn paths_dat_matches_source(cached: &PathsDatData, source: &PathsDatData) -> bool {
@@ -217,7 +218,7 @@ fn path_enabled(input: &PathsInput) -> bool {
 
 fn read_input(work_dir: &Path) -> Result<PathsInput> {
     let input_path = work_dir.join("paths.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     PathsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -230,40 +231,52 @@ fn path_zero_output_branch(input: &PathsInput) -> bool {
 fn path_generation_handoffs_present(work_dir: &Path) -> bool {
     ["phase.bin", "geom.dat", "global.inp"]
         .iter()
-        .all(|name| work_dir.join(name).is_file())
+        .all(|name| work_dir.join(name).is_artifact())
 }
 
-fn validate_declared_path_source_handoffs(work_dir: &Path, input: &PathsInput) -> Result<()> {
-    if path_zero_output_branch(input) {
-        return Ok(());
-    }
-    validate_present_path_source_handoffs(work_dir)?;
-    Ok(())
-}
-
-fn validate_present_path_source_handoffs(work_dir: &Path) -> Result<()> {
-    let geom_path = work_dir.join("geom.dat");
-    if geom_path.is_file() {
-        let geom = read_geom_dat(work_dir)?;
-        geom.to_pathfinder_handoff()
-            .context("failed to validate PATH geom.dat source handoff")?;
-    }
+// A partial set can accompany a cached paths.dat. Validate every present
+// file even when there are too few handoffs to regenerate the cache.
+fn read_path_source(work_dir: &Path) -> Result<Option<PathSource>> {
+    let geom = if work_dir.join("geom.dat").is_artifact() {
+        Some(
+            read_geom_dat(work_dir)?
+                .to_pathfinder_handoff()
+                .context("failed to validate PATH geom.dat source handoff")?,
+        )
+    } else {
+        None
+    };
     let phase_path = work_dir.join("phase.bin");
-    if phase_path.is_file() {
+    let phase = if phase_path.is_artifact() {
         let phase = read_phase_bin(&phase_path)
             .with_context(|| format!("failed to read {}", phase_path.display()))?;
         let handoff = phase
             .to_path_handoff()
             .context("failed to validate PATH phase.bin source handoff")?;
-        handoff
+        let criteria = handoff
             .criteria_tables()
             .context("failed to validate PATH phase.bin criteria tables")?;
-    }
-    let global_path = work_dir.join("global.inp");
-    if global_path.is_file() {
-        read_global_input(work_dir)?;
-    }
-    Ok(())
+        Some((criteria, handoff.potential_labels, phase.spin_count))
+    } else {
+        None
+    };
+    let global = work_dir
+        .join("global.inp")
+        .is_artifact()
+        .then(|| read_global_input(work_dir))
+        .transpose()?;
+    Ok(match (geom, phase, global) {
+        (Some(geom), Some((criteria_tables, potential_labels, spin_count)), Some(global)) => {
+            Some(PathSource {
+                geom,
+                criteria_tables,
+                potential_labels,
+                spin_count,
+                global,
+            })
+        }
+        _ => None,
+    })
 }
 
 fn empty_paths_dat_for_input(input: &PathsInput) -> Result<PathsDatData> {
@@ -287,15 +300,18 @@ fn paths_dat_titles_for_input(input: &PathsInput) -> Result<Vec<String>> {
     )])
 }
 
-fn generate_paths_dat_from_handoffs(work_dir: &Path, input: &PathsInput) -> Result<PathsDatData> {
-    let geom = read_geom_dat(work_dir)?;
-    let geom_handoff = geom.to_pathfinder_handoff()?;
-    let phase_path = work_dir.join("phase.bin");
-    let phase = read_phase_bin(&phase_path)
-        .with_context(|| format!("failed to read {}", phase_path.display()))?;
-    let phase_handoff = phase.to_path_handoff()?;
-    let criteria_tables = phase_handoff.criteria_tables()?;
-    let global = read_global_input(work_dir)?;
+fn generate_paths_dat_from_handoffs(
+    work_dir: &Path,
+    input: &PathsInput,
+    source: PathSource,
+) -> Result<PathsDatData> {
+    let PathSource {
+        geom: geom_handoff,
+        criteria_tables,
+        potential_labels,
+        spin_count,
+        global,
+    } = source;
     let output_energy_count = criteria_tables.output_energy_count;
     let wave_numbers = criteria_tables
         .wave_numbers
@@ -306,7 +322,7 @@ fn generate_paths_dat_from_handoffs(work_dir: &Path, input: &PathsInput) -> Resu
         .get(..output_energy_count)
         .context("PATH phase mean-free-path table is shorter than neout")?;
     let max_path_length = doubled_path_length(input.criteria.rmax)?;
-    let output = pathfinder_reduction(PathfinderReductionInput {
+    let output = PathfinderReductionInput {
         atom_positions: geom_handoff.atom_positions_angstrom.view(),
         atom_potentials: &geom_handoff.atom_potentials,
         first_bounce_degeneracies: &geom_handoff.first_bounce_degeneracies,
@@ -328,14 +344,14 @@ fn generate_paths_dat_from_handoffs(work_dir: &Path, input: &PathsInput) -> Resu
         criterion_percent: input.criteria.critpw,
         retention_reference: None,
         polarization: global.control.ipol,
-        spin: path_spin_for_global(phase.spin_count, &global),
+        spin: path_spin_for_global(spin_count, &global),
         electric_vector: global.evec,
         incident_vector: global.xivec,
         symmetry_case_override: symmetry_case_override(input),
         force_no_symmetry: force_no_symmetry(work_dir, &global)?,
-    })?;
-    let potential_labels = phase_handoff
-        .potential_labels
+    }
+    .reduce_for_output()?;
+    let potential_labels = potential_labels
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
@@ -343,8 +359,8 @@ fn generate_paths_dat_from_handoffs(work_dir: &Path, input: &PathsInput) -> Resu
     pathsd_paths_dat_data(PathsdPathsDatDataInput {
         titles: &paths_dat_titles_for_input(input)?,
         reduction: &output.reduction,
-        atom_positions: output.preparation.atom_positions.view(),
-        atom_potentials: &output.preparation.atom_potentials,
+        atom_positions: output.atom_positions.view(),
+        atom_potentials: &output.atom_potentials,
         potential_labels: &potential_labels,
     })
     .with_context(|| {
@@ -357,7 +373,7 @@ fn generate_paths_dat_from_handoffs(work_dir: &Path, input: &PathsInput) -> Resu
 
 fn read_geom_dat(work_dir: &Path) -> Result<GeomDat> {
     let geom_path = work_dir.join("geom.dat");
-    let geom_text = std::fs::read_to_string(&geom_path)
+    let geom_text = refeff_io::fs::read_to_string(&geom_path)
         .with_context(|| format!("failed to read {}", geom_path.display()))?;
     GeomDat::parse_str(&geom_path, &geom_text)
         .with_context(|| format!("failed to parse {}", geom_path.display()))
@@ -365,7 +381,7 @@ fn read_geom_dat(work_dir: &Path) -> Result<GeomDat> {
 
 fn read_global_input(work_dir: &Path) -> Result<GlobalInput> {
     let global_path = work_dir.join("global.inp");
-    let global_text = std::fs::read_to_string(&global_path)
+    let global_text = refeff_io::fs::read_to_string(&global_path)
         .with_context(|| format!("failed to read {}", global_path.display()))?;
     GlobalInput::parse_str(&global_path, &global_text)
         .with_context(|| format!("failed to parse {}", global_path.display()))
@@ -413,10 +429,10 @@ fn force_no_symmetry(work_dir: &Path, global: &GlobalInput) -> Result<bool> {
     }
 
     let eels_path = work_dir.join("eels.inp");
-    if !eels_path.is_file() {
+    if !eels_path.is_artifact() {
         return Ok(false);
     }
-    let eels_text = std::fs::read_to_string(&eels_path)
+    let eels_text = refeff_io::fs::read_to_string(&eels_path)
         .with_context(|| format!("failed to read {}", eels_path.display()))?;
     let eels = EelsInput::parse_str(&eels_path, &eels_text)
         .with_context(|| format!("failed to parse {}", eels_path.display()))?;
@@ -428,7 +444,7 @@ fn write_cached_output(path: &Path, data: &PathsDatData) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -441,7 +457,7 @@ fn write_or_generate_module_log(
     input: &PathsInput,
     paths: &PathsDatData,
 ) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     let data = generated_path_module_log(input, paths)?;
@@ -572,9 +588,9 @@ mod tests {
         write_paths_input_for_generation(temp.path())?;
         write_path_generation_handoffs(temp.path())?;
 
-        assert!(has_cached_paths_output(temp.path())?);
+        let plan = super::prepare_stage(temp.path())?.context("PATH stage not prepared")?;
 
-        let count = run_in_dir(temp.path())?;
+        let count = super::run_prepared(temp.path(), plan)?;
 
         assert_eq!(count, 3);
         let paths = read_paths_dat(temp.path().join("paths.dat"))?;
@@ -723,6 +739,41 @@ mod tests {
             &log,
             &format!("    Unique paths{:7},  total paths{:8}", 3, 6),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn path_module_validates_and_refreshes_cache_below_first_bounce() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_paths_input_with_rmax(dir, 1, 1.0)?;
+        write_path_generation_handoffs(dir)?;
+        let mut geom = sample_path_generation_geom();
+        geom.atoms[1].x = 1.25;
+        std::fs::write(dir.join("geom.dat"), geom_dat_string(&geom)?)?;
+        let cached = sample_paths_dat();
+        let path = dir.join("paths.dat");
+        write_paths_dat(&path, &cached)?;
+
+        // The radius is above FEFF's trivial branch, so optional inputs
+        // must still be parsed, even when no next bounce is reachable.
+        let eels = dir.join("eels.inp");
+        std::fs::write(&eels, "malformed")?;
+        let error = run_in_dir(dir).expect_err("invalid EELS input");
+        assert!(format!("{error:#}").contains("eels.inp"));
+        assert_eq!(read_paths_dat(&path)?, cached);
+        std::fs::remove_file(eels)?;
+
+        assert_eq!(run_in_dir(dir)?, 0);
+        let empty = read_paths_dat(&path)?;
+        assert!(empty.paths.is_empty());
+        assert!(empty.titles[0].contains("Rmax= 1.000"));
+        assert_log_contains(
+            &read_module_log_dat(dir.join("log4.dat"))?,
+            "0 paths retained.",
+        );
+        assert_eq!(run_in_dir(dir)?, 0);
+        assert_eq!(read_paths_dat(path)?, empty);
         Ok(())
     }
 

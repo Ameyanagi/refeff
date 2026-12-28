@@ -201,42 +201,69 @@ pub fn accumulate_pot_scf_energy_point(
 pub fn run_pot_scf_contour(
     input: PotScfContourRunInput<'_>,
 ) -> Result<PotScfContourRun, DensityError> {
+    integrate_contour_rows(input, None)
+}
+
+pub(super) fn integrate_contour_rows(
+    input: PotScfContourRunInput<'_>,
+    previous: Option<PotScfContourRun>,
+) -> Result<PotScfContourRun, DensityError> {
     let (point_count, angular_count, radial_count, potential_count) =
         validate_pot_scf_contour_run_input(input)?;
-
-    let mut embedded_ldos = Array2::<Complex>::zeros((angular_count, potential_count));
-    let mut previous_ldos = Array2::<Complex>::zeros((angular_count, potential_count));
-    let mut embedded_density = Array2::<Complex>::zeros((radial_count, potential_count));
-    let mut previous_density = Array2::<Complex>::zeros((radial_count, potential_count));
-    let mut valence_density = Array2::<Real>::zeros((radial_count, potential_count));
-    let mut occupancy_by_l = Array2::<Real>::zeros((angular_count, potential_count));
-
-    let mut current_energy = input.energy_grid[0];
-    let mut previous_energy = Complex::new(current_energy.re, 0.0);
-    let mut current_floor = input.floor_count;
-    let mut previous_floor = input.floor_count;
-    let mut direction = 1;
-    let mut can_step_up = false;
-    let mut current_electron_delta = 0.0;
-    let mut previous_electron_delta = 0.0;
-    let mut total_electron_count = 0.0;
-    let mut left_sum = Complex::new(0.0, 0.0);
-    let mut right_sum = Complex::new(0.0, 0.0);
+    let angular_shape = (angular_count, potential_count);
+    let radial_shape = (radial_count, potential_count);
+    let mut run = if let Some(previous) = previous {
+        if previous.status != PotScfContourRunStatus::NeedsMoreSourcePoints
+            || previous.embedded_ldos.dim() != angular_shape
+            || previous.previous_ldos.dim() != angular_shape
+            || previous.occupancy_by_l.dim() != angular_shape
+            || previous.embedded_density.dim() != radial_shape
+            || previous.previous_density.dim() != radial_shape
+            || previous.valence_density.dim() != radial_shape
+        {
+            return Err(DensityError::IncompatibleContourContinuation);
+        }
+        previous
+    } else {
+        PotScfContourRun {
+            status: PotScfContourRunStatus::NeedsMoreSourcePoints,
+            energy_points_used: 0,
+            current_energy: input.energy_grid[0],
+            previous_energy: Complex::new(input.energy_grid[0].re, 0.0),
+            current_floor: input.floor_count,
+            previous_floor: input.floor_count,
+            direction: 1,
+            can_step_up: false,
+            current_electron_delta: 0.0,
+            previous_electron_delta: 0.0,
+            total_electron_count: 0.0,
+            left_sum: Complex::default(),
+            right_sum: Complex::default(),
+            fermi_energy: None,
+            interpolation_fraction: None,
+            embedded_ldos: Array2::zeros(angular_shape),
+            previous_ldos: Array2::zeros(angular_shape),
+            embedded_density: Array2::zeros(radial_shape),
+            previous_density: Array2::zeros(radial_shape),
+            valence_density: Array2::zeros(radial_shape),
+            occupancy_by_l: Array2::zeros(angular_shape),
+        }
+    };
 
     for point_index in 0..point_count {
-        let energy_index = point_index + 1;
         validate_pot_scf_contour_source_energy(
-            point_index,
+            run.energy_points_used,
             input.source_energies[point_index],
-            current_energy,
+            run.current_energy,
         )?;
-        if point_index > 0 {
-            previous_ldos.assign(&embedded_ldos);
-            previous_density.assign(&embedded_density);
-        }
+        run.energy_points_used += 1;
+        let energy_index = run.energy_points_used;
+        std::mem::swap(&mut run.previous_ldos, &mut run.embedded_ldos);
+        std::mem::swap(&mut run.previous_density, &mut run.embedded_density);
 
-        embedded_ldos.assign(&input.embedded_ldos_source.index_axis(Axis(0), point_index));
-        embedded_density.assign(
+        run.embedded_ldos
+            .assign(&input.embedded_ldos_source.index_axis(Axis(0), point_index));
+        run.embedded_density.assign(
             &input
                 .embedded_density_source
                 .index_axis(Axis(0), point_index),
@@ -244,39 +271,39 @@ pub fn run_pot_scf_contour(
 
         let point = accumulate_pot_scf_energy_point(PotScfEnergyPointInput {
             energy_index,
-            current_energy,
-            previous_energy,
-            current_floor: contour_floor_as_i32(current_floor)?,
-            previous_floor: contour_floor_as_i32(previous_floor)?,
+            current_energy: run.current_energy,
+            previous_energy: run.previous_energy,
+            current_floor: contour_floor_as_i32(run.current_floor)?,
+            previous_floor: contour_floor_as_i32(run.previous_floor)?,
             highest_potential_index: input.highest_potential_index,
             last_indices: input.last_indices,
             potential_multiplicities: input.potential_multiplicities,
             scattering_trace: input.scattering_trace.index_axis(Axis(0), point_index),
             scattering_ldos: input.scattering_ldos.index_axis(Axis(0), point_index),
-            embedded_ldos: embedded_ldos.view(),
-            previous_ldos: previous_ldos.view(),
+            embedded_ldos: run.embedded_ldos.view(),
+            previous_ldos: run.previous_ldos.view(),
             scattering_density: input.scattering_density.index_axis(Axis(0), point_index),
-            embedded_density: embedded_density.view(),
-            previous_density: previous_density.view(),
-            valence_density: valence_density.view(),
-            occupancy_by_l: occupancy_by_l.view(),
+            embedded_density: run.embedded_density.view(),
+            previous_density: run.previous_density.view(),
+            valence_density: run.valence_density.view(),
+            occupancy_by_l: run.occupancy_by_l.view(),
             include_high_l: input.include_high_l,
         })?;
 
-        embedded_ldos = point.embedded_ldos;
-        previous_ldos = point.previous_ldos;
-        embedded_density = point.embedded_density;
-        previous_density = point.previous_density;
-        valence_density = point.valence_density;
-        occupancy_by_l = point.occupancy_by_l;
-        total_electron_count = point.total_electron_count;
-        left_sum = point.left_sum;
-        right_sum = point.right_sum;
+        run.embedded_ldos = point.embedded_ldos;
+        run.previous_ldos = point.previous_ldos;
+        run.embedded_density = point.embedded_density;
+        run.previous_density = point.previous_density;
+        run.valence_density = point.valence_density;
+        run.occupancy_by_l = point.occupancy_by_l;
+        run.total_electron_count = point.total_electron_count;
+        run.left_sum = point.left_sum;
+        run.right_sum = point.right_sum;
 
         if energy_index != 1 {
-            previous_electron_delta = current_electron_delta;
+            run.previous_electron_delta = run.current_electron_delta;
         }
-        current_electron_delta = total_electron_count - input.electron_count_target;
+        run.current_electron_delta = run.total_electron_count - input.electron_count_target;
 
         let step = pot_scf_contour_step(PotScfContourStepInput {
             first_scmt_call: input.first_scmt_call,
@@ -285,90 +312,51 @@ pub fn run_pot_scf_contour(
             floor_count: input.floor_count,
             energy_grid: input.energy_grid,
             steps: input.steps,
-            current_energy,
-            previous_energy,
-            current_floor,
-            previous_floor,
-            direction,
-            can_step_up,
-            current_electron_delta,
-            previous_electron_delta,
+            current_energy: run.current_energy,
+            previous_energy: run.previous_energy,
+            current_floor: run.current_floor,
+            previous_floor: run.previous_floor,
+            direction: run.direction,
+            can_step_up: run.can_step_up,
+            current_electron_delta: run.current_electron_delta,
+            previous_electron_delta: run.previous_electron_delta,
         })?;
 
         if step.status == PotScfContourStepStatus::Bracketed {
             let endpoint = finish_pot_scf_fermi_endpoint(PotScfFermiEndpointInput {
-                current_energy,
-                previous_energy,
-                current_electron_delta,
-                previous_electron_delta,
-                left_sum,
-                right_sum,
+                current_energy: run.current_energy,
+                previous_energy: run.previous_energy,
+                current_electron_delta: run.current_electron_delta,
+                previous_electron_delta: run.previous_electron_delta,
+                left_sum: run.left_sum,
+                right_sum: run.right_sum,
                 highest_potential_index: input.highest_potential_index,
                 last_indices: input.last_indices,
-                embedded_ldos: embedded_ldos.view(),
-                previous_ldos: previous_ldos.view(),
-                embedded_density: embedded_density.view(),
-                previous_density: previous_density.view(),
-                valence_density: valence_density.view(),
-                occupancy_by_l: occupancy_by_l.view(),
+                embedded_ldos: run.embedded_ldos.view(),
+                previous_ldos: run.previous_ldos.view(),
+                embedded_density: run.embedded_density.view(),
+                previous_density: run.previous_density.view(),
+                valence_density: run.valence_density.view(),
+                occupancy_by_l: run.occupancy_by_l.view(),
                 include_high_l: input.include_high_l,
             })?;
-            return Ok(PotScfContourRun {
-                status: PotScfContourRunStatus::Bracketed,
-                energy_points_used: energy_index,
-                current_energy,
-                previous_energy,
-                current_floor,
-                previous_floor,
-                direction,
-                can_step_up,
-                current_electron_delta,
-                previous_electron_delta,
-                total_electron_count,
-                left_sum,
-                right_sum,
-                fermi_energy: Some(endpoint.fermi_energy),
-                interpolation_fraction: Some(endpoint.interpolation_fraction),
-                embedded_ldos,
-                previous_ldos,
-                embedded_density,
-                previous_density,
-                valence_density: endpoint.valence_density,
-                occupancy_by_l: endpoint.occupancy_by_l,
-            });
+            run.status = PotScfContourRunStatus::Bracketed;
+            run.fermi_energy = Some(endpoint.fermi_energy);
+            run.interpolation_fraction = Some(endpoint.interpolation_fraction);
+            run.valence_density = endpoint.valence_density;
+            run.occupancy_by_l = endpoint.occupancy_by_l;
+            return Ok(run);
         }
 
-        current_energy = step.current_energy;
-        previous_energy = step.previous_energy;
-        current_floor = step.current_floor;
-        previous_floor = step.previous_floor;
-        direction = step.direction;
-        can_step_up = step.can_step_up;
+        run.current_energy = step.current_energy;
+        run.previous_energy = step.previous_energy;
+        run.current_floor = step.current_floor;
+        run.previous_floor = step.previous_floor;
+        run.direction = step.direction;
+        run.can_step_up = step.can_step_up;
     }
 
-    Ok(PotScfContourRun {
-        status: PotScfContourRunStatus::NeedsMoreSourcePoints,
-        energy_points_used: point_count,
-        current_energy,
-        previous_energy,
-        current_floor,
-        previous_floor,
-        direction,
-        can_step_up,
-        current_electron_delta,
-        previous_electron_delta,
-        total_electron_count,
-        left_sum,
-        right_sum,
-        fermi_energy: None,
-        interpolation_fraction: None,
-        embedded_ldos,
-        previous_ldos,
-        embedded_density,
-        previous_density,
-        valence_density,
-        occupancy_by_l,
-    })
+    Ok(run)
 }
 
 /// Apply FEFF `POT/scmt.f90` Fermi end-cap corrections after the contour bracket.

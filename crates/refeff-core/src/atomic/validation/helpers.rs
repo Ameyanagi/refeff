@@ -432,10 +432,21 @@ pub(in crate::atomic) fn validate_finite_slice(
     Ok(())
 }
 
+// A non-short-circuit reduction lets LLVM vectorize the common, finite case
+// in either storage order. Report failures in the original logical order.
+fn all_finite(values: &[Real]) -> bool {
+    values
+        .iter()
+        .fold(true, |valid, value| valid & value.is_finite())
+}
+
 pub(in crate::atomic) fn validate_finite_vector(
     field: &'static str,
     values: ArrayView1<'_, Real>,
 ) -> Result<(), AtomMathError> {
+    if values.as_slice_memory_order().is_some_and(all_finite) {
+        return Ok(());
+    }
     for value in values.iter().copied() {
         validate_finite_scalar(field, value)?;
     }
@@ -446,6 +457,9 @@ pub(in crate::atomic) fn validate_finite_matrix(
     field: &'static str,
     matrix: ArrayView2<'_, Real>,
 ) -> Result<(), AtomMathError> {
+    if matrix.as_slice_memory_order().is_some_and(all_finite) {
+        return Ok(());
+    }
     for value in matrix.iter().copied() {
         validate_finite_scalar(field, value)?;
     }

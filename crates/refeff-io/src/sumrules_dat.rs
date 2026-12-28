@@ -189,13 +189,13 @@ pub fn parse_sumrules_dat(text: &str) -> Result<SumRulesDatData> {
 /// Write FEFF `sumrules.dat` text to a file.
 pub fn write_sumrules_dat(path: impl AsRef<Path>, data: &SumRulesDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, sumrules_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, sumrules_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `sumrules.dat` text from a file.
 pub fn read_sumrules_dat(path: impl AsRef<Path>) -> Result<SumRulesDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_sumrules_dat(&text)
 }
 
@@ -276,9 +276,7 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("invalid {field} value {token:?}")))
 }
 
@@ -315,7 +313,7 @@ fn parse_error_value(line: usize, message: impl Into<String>) -> IoError {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

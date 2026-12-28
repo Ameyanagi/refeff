@@ -12,6 +12,13 @@ const PATHFINDER_BIG_DISTANCE: Real = 1.0e3;
 pub fn pathfinder_preparation(
     input: PathfinderPreparationInput<'_>,
 ) -> Result<PathfinderPreparation, PathError> {
+    prepare_neighbors(input, None)
+}
+
+fn prepare_neighbors(
+    input: PathfinderPreparationInput<'_>,
+    search_limit: Option<Real>,
+) -> Result<PathfinderPreparation, PathError> {
     validate_pathfinder_input(input)?;
 
     let fms_radius = input.fms_radius as f32;
@@ -52,13 +59,27 @@ pub fn pathfinder_preparation(
 
     let first_bounce_neighbors =
         pathfinder_neighbor_row(atom_positions.view(), None, &first_bounce_degeneracies)?;
-    let mut neighbor_rows = Vec::with_capacity(atom_positions.nrows());
-    for atom in 0..atom_positions.nrows() {
-        neighbor_rows.push(pathfinder_neighbor_row(
-            atom_positions.view(),
-            Some(atom),
-            &first_bounce_degeneracies,
-        )?);
+    // The heap is seeded only by the first sorted bounce. Use its actual
+    // single-precision round trip, including FEFF's tie and sentinel rules.
+    // Search still evaluates that bounce and runs all criteria validation.
+    let empty = search_limit.is_some_and(|limit| {
+        let first = row_position(atom_positions.view(), first_bounce_neighbors[0]);
+        let distance = single_precision_distance_between(absorber_position, first);
+        Real::from(distance + distance) > limit
+            // Preserve neighbor-sort errors for extreme coordinates. This
+            // bound keeps each squared component difference below MAX/4.
+            && atom_positions.iter().all(|v| v.abs() <= Real::from(f32::MAX.sqrt()) / 4.0)
+    });
+    let mut neighbor_rows = Vec::new();
+    if !empty {
+        neighbor_rows.reserve(atom_positions.nrows());
+        for atom in 0..atom_positions.nrows() {
+            neighbor_rows.push(pathfinder_neighbor_row(
+                atom_positions.view(),
+                Some(atom),
+                &first_bounce_degeneracies,
+            )?);
+        }
     }
 
     Ok(PathfinderPreparation {
@@ -103,6 +124,7 @@ pub fn pathfinder_search(input: PathfinderSearchInput<'_>) -> Result<PathfinderS
     let initial = pathfinder_decision(input, &initial_path, normalization)?;
     normalization = initial.normalization;
     if initial.add_to_heap && initial.total_path_length <= input.max_path_length {
+        heap::validate_key(0, initial.total_path_length)?;
         nodes.push(PathfinderHeapNode {
             path_indices: initial_path,
             neighbor_source: None,
@@ -148,9 +170,9 @@ pub fn pathfinder_search(input: PathfinderSearchInput<'_>) -> Result<PathfinderS
             &mut normalization,
             &mut heap_keys[0],
         )? {
-            path_heap_bubble_down(&mut heap_keys, &mut heap_indices)?;
+            heap::sift_down(&mut heap_keys, &mut heap_indices);
         } else {
-            remove_heap_root(&mut heap_keys, &mut heap_indices)?;
+            remove_heap_root(&mut heap_keys, &mut heap_indices);
             skipped_count += 1;
         }
 
@@ -195,12 +217,35 @@ pub fn pathfinder_search(input: PathfinderSearchInput<'_>) -> Result<PathfinderS
 pub fn pathfinder_reduction(
     input: PathfinderReductionInput<'_>,
 ) -> Result<PathfinderReduction, PathError> {
-    let preparation = pathfinder_preparation(PathfinderPreparationInput {
-        atom_positions: input.atom_positions,
-        atom_potentials: input.atom_potentials,
-        first_bounce_degeneracies: input.first_bounce_degeneracies,
-        fms_radius: input.fms_radius,
-    })?;
+    reduce_paths(input, None)
+}
+
+impl PathfinderReductionInput<'_> {
+    /// Reduce paths for rendering without retaining search state. Extension
+    /// rows are unnecessary when the initial path already exceeds the limit.
+    pub fn reduce_for_output(self) -> Result<PathfinderOutput, PathError> {
+        let output = reduce_paths(self, Some(self.max_path_length))?;
+        Ok(PathfinderOutput {
+            atom_positions: output.preparation.atom_positions,
+            atom_potentials: output.preparation.atom_potentials,
+            reduction: output.reduction,
+        })
+    }
+}
+
+fn reduce_paths(
+    input: PathfinderReductionInput<'_>,
+    search_limit: Option<Real>,
+) -> Result<PathfinderReduction, PathError> {
+    let preparation = prepare_neighbors(
+        PathfinderPreparationInput {
+            atom_positions: input.atom_positions,
+            atom_potentials: input.atom_potentials,
+            first_bounce_degeneracies: input.first_bounce_degeneracies,
+            fms_radius: input.fms_radius,
+        },
+        search_limit,
+    )?;
     let search = pathfinder_search(PathfinderSearchInput {
         preparation: &preparation,
         max_path_length: input.max_path_length,
@@ -344,6 +389,7 @@ fn advance_root_candidate(
     if decision.total_path_length > input.max_path_length || !decision.add_to_heap {
         return Ok(false);
     }
+    heap::validate_key(0, decision.total_path_length)?;
     *heap_key = decision.total_path_length;
     node.keep_for_output = decision.keep_for_output;
     Ok(true)
@@ -406,6 +452,7 @@ fn add_extended_candidate(
 
     let node_index = i32::try_from(nodes.len())
         .map_err(|_| PathError::PathfinderHeapNodeOverflow { nodes: nodes.len() })?;
+    heap::validate_key(heap_keys.len(), decision.total_path_length)?;
     nodes.push(PathfinderHeapNode {
         path_indices,
         neighbor_source: Some(last_atom),
@@ -414,25 +461,21 @@ fn add_extended_candidate(
     });
     heap_keys.push(decision.total_path_length);
     heap_indices.push(node_index);
-    path_heap_bubble_up(heap_keys, heap_indices)?;
+    heap::sift_up(heap_keys, heap_indices);
     Ok(true)
 }
 
-fn remove_heap_root(
-    heap_keys: &mut Vec<Real>,
-    heap_indices: &mut Vec<i32>,
-) -> Result<(), PathError> {
+fn remove_heap_root(heap_keys: &mut Vec<Real>, heap_indices: &mut Vec<i32>) {
     let Some(last) = heap_keys.len().checked_sub(1) else {
-        return Ok(());
+        return;
     };
     heap_keys.swap(0, last);
     heap_indices.swap(0, last);
     heap_keys.pop();
     heap_indices.pop();
     if !heap_keys.is_empty() {
-        path_heap_bubble_down(heap_keys, heap_indices)?;
+        heap::sift_down(heap_keys, heap_indices);
     }
-    Ok(())
 }
 
 fn neighbor_row(preparation: &PathfinderPreparation, source_atom: Option<usize>) -> &[usize] {

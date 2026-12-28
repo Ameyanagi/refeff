@@ -188,7 +188,7 @@ pub fn parse_fullspectrum_options(text: &str) -> Result<FullSpectrumOptions> {
 /// Read FEFF full-spectrum option cards from a file.
 pub fn read_fullspectrum_options(path: impl AsRef<Path>) -> Result<FullSpectrumOptions> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     FullSpectrumOptions::parse_str(path, &text)
 }
 

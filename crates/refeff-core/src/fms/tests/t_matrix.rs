@@ -197,6 +197,77 @@ fn fms_t_matrix_table_matches_feff_compact_layout() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn indexed_t_tables_match_all_pairs_for_reordered_states() -> Result<(), Box<dyn Error>> {
+    let atoms = [0, 1, 1].map(|potential| FmsAtom {
+        potential,
+        position: [0.; 3],
+    });
+    let spin_orbit = spin_orbit_coupling_tables(2)?;
+    let phases = Array3::from_shape_fn((2, 5, 2), |(s, l, p)| {
+        Complex32::new(0.04 * (s + l + 1) as f32, 0.01 * p as f32)
+    });
+    let magnetic = Array4::from_shape_fn((2, 5, 9, 2), |(s, l, m, p)| {
+        phases[(s, l, p)] * (1. + m as f32 * 0.1)
+    });
+    for (spins, selector) in [(1, 0), (1, -1), (2, 0)] {
+        let mut states = construct_state_kets(spins, &[0, 1, 1], &[1, 2], 2)?.states;
+        states.reverse();
+        states.remove(3);
+        states.push(states[0]);
+        let compact = fms_t_matrix_table(FmsTMatrixTableInput {
+            states: &states,
+            atoms: &atoms,
+            spin_channels: spins,
+            spin_selector: selector,
+            phase_shifts: phases.view(),
+            spin_orbit: &spin_orbit,
+        })?;
+        let full = fms_hubbard_t_matrix_table(FmsHubbardTMatrixTableInput {
+            states: &states,
+            atoms: &atoms,
+            spin_channels: spins,
+            spin_selector: selector,
+            magnetic_phase_shifts: magnetic.view(),
+            spin_orbit: &spin_orbit,
+        })?;
+        for (col, &second) in states.iter().enumerate() {
+            let potential = atoms[second.atom - 1].potential as usize;
+            let mut partner = Complex32::default();
+            for (row, &first) in states.iter().enumerate() {
+                let expected = fms_hubbard_t_matrix_element(FmsHubbardTMatrixInput {
+                    first,
+                    second,
+                    spin_channels: spins,
+                    spin_selector: selector,
+                    potential,
+                    magnetic_phase_shifts: magnetic.view(),
+                    spin_orbit: &spin_orbit,
+                })?;
+                assert_eq!(full[(row, col)], expected);
+                let expected = fms_t_matrix_element(FmsTMatrixInput {
+                    first: second,
+                    second: first,
+                    spin_channels: spins,
+                    spin_selector: selector,
+                    potential,
+                    phase_shifts: phases.view(),
+                    spin_orbit: &spin_orbit,
+                })?;
+                if first == second {
+                    assert_eq!(compact[(0, col)], expected);
+                } else if partner == Complex32::default() {
+                    partner = expected;
+                }
+            }
+            if spins == 2 {
+                assert_eq!(compact[(1, col)], partner);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fms_t_matrix_table_handles_non_spin_branch() -> Result<(), Box<dyn Error>> {
     let phases = reference_phase_shifts();
     let spin_orbit = spin_orbit_coupling_tables(2)?;

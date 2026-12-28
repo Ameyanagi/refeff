@@ -139,14 +139,14 @@ pub fn emesh_bin_bytes(data: &EmeshBinData) -> Result<Vec<u8>> {
 /// Read FEFF `emesh.bin` from a file.
 pub fn read_emesh_bin(path: impl AsRef<Path>) -> Result<EmeshBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_emesh_bin(&bytes)
 }
 
 /// Write FEFF `emesh.bin` bytes to a file.
 pub fn write_emesh_bin(path: impl AsRef<Path>, data: &EmeshBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, emesh_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, emesh_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn detect_endian(bytes: &[u8]) -> Result<Endian> {

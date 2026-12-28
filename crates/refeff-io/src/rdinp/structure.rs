@@ -10,7 +10,7 @@ pub fn atoms_dat_string(document: &FeffDocument) -> Result<String> {
         });
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 + 57 * document.atoms.len());
     write_atoms_dat(document, &mut out)?;
     Ok(out)
 }
@@ -31,7 +31,7 @@ pub fn geom_dat_string(document: &FeffDocument) -> Result<String> {
         });
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(160 + 52 * document.atoms.len());
     write_geom_dat(document, &mut out)?;
     Ok(out)
 }

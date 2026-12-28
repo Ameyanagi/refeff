@@ -18,59 +18,101 @@ pub fn sfconv_broadened_self_energy_integrands(
         "broadened self-energy shifted energy",
         input.energy + context.quasiparticle_energy,
     )?;
-    let dispersion = sfconv_pole_dispersion(
-        input.momentum,
-        context.pole_energy,
-        context.dispersion_parameter,
-    )?;
-    let pole_denominator = dispersion.powi(2) + context.pole_broadening.powi(2);
-    validate_nonzero_denominator("broadened self-energy pole denominator", pole_denominator)?;
-    let log_ratio = broadened_self_energy_log_ratio(
-        branch,
-        input.momentum,
-        shifted_energy,
-        context,
-        dispersion,
-    )?;
-    let atan_delta = broadened_self_energy_atan_delta(
-        branch,
-        input.momentum,
-        shifted_energy,
-        context,
-        dispersion,
-    );
-    let log_norm = checked_sqrt(
-        "broadened self-energy log normalization",
-        input.momentum.powi(2) + context.pole_energy * context.accuracy,
-    )?;
-    let atan_norm = checked_sqrt(
-        "broadened self-energy atan normalization",
-        input.momentum.powi(2) + context.plasma_frequency * context.accuracy,
-    )?;
-    validate_nonzero_denominator("broadened self-energy log normalization", log_norm)?;
-    validate_nonzero_denominator("broadened self-energy atan normalization", atan_norm)?;
-
-    let log_value = log_ratio.ln();
-    let pole_real = dispersion / pole_denominator;
-    let pole_imag = context.pole_broadening / pole_denominator;
+    let point = BroadenedPoint::new(branch, input.momentum, shifted_energy, context)?;
+    let (log_real, log_imag) = point.log_terms()?;
+    let (atan_real, atan_imag) = point.atan_terms()?;
     Ok(SfconvBroadenedSelfEnergyIntegrands {
-        log_real: finite_result(
-            "broadened log real integrand",
-            pole_real * log_value / log_norm,
-        )?,
-        log_imag: finite_result(
-            "broadened log imag integrand",
-            pole_imag * log_value / log_norm,
-        )?,
-        atan_real: finite_result(
-            "broadened atan real integrand",
-            pole_imag * atan_delta / atan_norm,
-        )?,
-        atan_imag: finite_result(
-            "broadened atan imag integrand",
-            pole_real * atan_delta / atan_norm,
-        )?,
+        log_real,
+        log_imag,
+        atan_real,
+        atan_imag,
     })
+}
+
+// FEFF integrates the four components independently, with different adaptive
+// meshes. A log-only sample need not evaluate either arctangent, and vice versa.
+struct BroadenedPoint {
+    branch: SfconvBroadenedSelfEnergyBranch,
+    momentum: Real,
+    shifted_energy: Real,
+    context: SfconvSelfEnergyContext,
+    dispersion: Real,
+    pole_denominator: Real,
+}
+
+impl BroadenedPoint {
+    fn new(
+        branch: SfconvBroadenedSelfEnergyBranch,
+        momentum: Real,
+        shifted_energy: Real,
+        context: SfconvSelfEnergyContext,
+    ) -> Result<Self, SfconvError> {
+        let dispersion =
+            pole_dispersion_value(momentum, context.pole_energy, context.dispersion_parameter)?;
+        let pole_denominator = dispersion.powi(2) + context.pole_broadening.powi(2);
+        validate_nonzero_denominator("broadened self-energy pole denominator", pole_denominator)?;
+        Ok(Self {
+            branch,
+            momentum,
+            shifted_energy,
+            context,
+            dispersion,
+            pole_denominator,
+        })
+    }
+
+    fn log_terms(&self) -> Result<(Real, Real), SfconvError> {
+        let log_value = broadened_self_energy_log_ratio(
+            self.branch,
+            self.momentum,
+            self.shifted_energy,
+            self.context,
+            self.dispersion,
+        )?
+        .ln();
+        let norm = checked_sqrt(
+            "broadened self-energy log normalization",
+            self.momentum.powi(2) + self.context.pole_energy * self.context.accuracy,
+        )?;
+        validate_nonzero_denominator("broadened self-energy log normalization", norm)?;
+        Ok((
+            finite_result(
+                "broadened log real integrand",
+                self.dispersion / self.pole_denominator * log_value / norm,
+            )?,
+            finite_result(
+                "broadened log imag integrand",
+                self.context.pole_broadening / self.pole_denominator * log_value / norm,
+            )?,
+        ))
+    }
+
+    fn atan_terms(&self) -> Result<(Real, Real), SfconvError> {
+        let (left, right) = broadened_self_energy_response_arguments(
+            self.branch,
+            self.momentum,
+            self.shifted_energy,
+            self.context,
+            self.dispersion,
+        );
+        let broadening = self.context.pole_broadening;
+        let delta = (left / broadening).atan() - (right / broadening).atan();
+        let norm = checked_sqrt(
+            "broadened self-energy atan normalization",
+            self.momentum.powi(2) + self.context.plasma_frequency * self.context.accuracy,
+        )?;
+        validate_nonzero_denominator("broadened self-energy atan normalization", norm)?;
+        Ok((
+            finite_result(
+                "broadened atan real integrand",
+                broadening / self.pole_denominator * delta / norm,
+            )?,
+            finite_result(
+                "broadened atan imag integrand",
+                self.dispersion / self.pole_denominator * delta / norm,
+            )?,
+        ))
+    }
 }
 
 /// Evaluate the FEFF `dbrsigma` broadened self-energy derivative integrands.
@@ -88,11 +130,17 @@ pub fn sfconv_broadened_self_energy_derivative_integrands(
         "broadened self-energy derivative shifted energy",
         input.energy + context.quasiparticle_energy,
     )?;
-    let dispersion = sfconv_pole_dispersion(
-        input.momentum,
-        context.pole_energy,
-        context.dispersion_parameter,
-    )?;
+    derivative_integrands(branch, input.momentum, shifted_energy, context)
+}
+
+fn derivative_integrands(
+    branch: SfconvBroadenedSelfEnergyBranch,
+    momentum: Real,
+    shifted_energy: Real,
+    context: SfconvSelfEnergyContext,
+) -> Result<SfconvBroadenedSelfEnergyDerivativeIntegrands, SfconvError> {
+    let dispersion =
+        pole_dispersion_value(momentum, context.pole_energy, context.dispersion_parameter)?;
     let pole_denominator = dispersion.powi(2) + context.pole_broadening.powi(2);
     validate_nonzero_denominator(
         "broadened self-energy derivative pole denominator",
@@ -100,7 +148,7 @@ pub fn sfconv_broadened_self_energy_derivative_integrands(
     )?;
     let (left, right) = broadened_self_energy_response_arguments(
         branch,
-        input.momentum,
+        momentum,
         shifted_energy,
         context,
         dispersion,
@@ -131,11 +179,11 @@ pub fn sfconv_broadened_self_energy_derivative_integrands(
     )?;
     let log_norm = checked_sqrt(
         "broadened self-energy derivative log normalization",
-        input.momentum.powi(2) + context.pole_energy * context.accuracy,
+        momentum.powi(2) + context.pole_energy * context.accuracy,
     )?;
     let atan_norm = checked_sqrt(
         "broadened self-energy derivative atan normalization",
-        input.momentum.powi(2) + context.plasma_frequency * context.accuracy,
+        momentum.powi(2) + context.plasma_frequency * context.accuracy,
     )?;
     validate_nonzero_denominator(
         "broadened self-energy derivative log normalization",
@@ -207,13 +255,13 @@ pub fn sfconv_broadened_self_energy(
         context.dispersion_parameter,
         qmax,
     )?;
-    let singularity_candidates = Array1::from_vec(vec![
+    let singularity_candidates = [
         low_singularity,
         limits.q1,
         limits.q2,
         limits.q3,
         high_singularity,
-    ]);
+    ];
     let absolute_tolerance = 1.0e-10;
     let relative_tolerance = 1.0e-7;
     let mut sums = BroadenedSelfEnergyAccumulator::default();
@@ -221,9 +269,9 @@ pub fn sfconv_broadened_self_energy(
         branch,
         lower,
         upper,
-        energy,
+        shifted_energy,
         context,
-        singularity_candidates: singularity_candidates.view(),
+        singularity_candidates: ArrayView1::from(&singularity_candidates[..]),
         absolute_tolerance,
         relative_tolerance,
     };
@@ -346,13 +394,13 @@ pub fn sfconv_broadened_self_energy_derivative(
         context.dispersion_parameter,
         qmax,
     )?;
-    let singularity_candidates = Array1::from_vec(vec![
+    let singularity_candidates = [
         low_singularity,
         limits.q1,
         limits.q2,
         limits.q3,
         high_singularity,
-    ]);
+    ];
     let absolute_tolerance = 1.0e-10;
     let relative_tolerance = 1.0e-7;
     let mut sums = BroadenedSelfEnergyAccumulator::default();
@@ -360,9 +408,9 @@ pub fn sfconv_broadened_self_energy_derivative(
         branch,
         lower,
         upper,
-        energy,
+        shifted_energy,
         context,
-        singularity_candidates: singularity_candidates.view(),
+        singularity_candidates: ArrayView1::from(&singularity_candidates[..]),
         absolute_tolerance,
         relative_tolerance,
     };
@@ -448,7 +496,7 @@ struct BroadenedSelfEnergyRangeInput<'a> {
     branch: SfconvBroadenedSelfEnergyBranch,
     lower: Real,
     upper: Real,
-    energy: Real,
+    shifted_energy: Real,
     context: SfconvSelfEnergyContext,
     singularity_candidates: ArrayView1<'a, Real>,
     absolute_tolerance: Real,
@@ -509,26 +557,21 @@ fn integrate_broadened_self_energy_range(
     }
     let singularities =
         sfconv_find_singularities(input.lower, input.upper, input.singularity_candidates)?
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
+            .into_raw_vec_and_offset()
+            .0;
     let range = BroadenedSelfEnergyRange {
-        log_real: integrate_broadened_self_energy_component(input, &singularities, |integrands| {
-            integrands.log_real
+        log_real: integrate_broadened_self_energy_component(input, &singularities, |point| {
+            Ok(point.log_terms()?.0)
         })?,
-        log_imag: integrate_broadened_self_energy_component(input, &singularities, |integrands| {
-            integrands.log_imag
+        log_imag: integrate_broadened_self_energy_component(input, &singularities, |point| {
+            Ok(point.log_terms()?.1)
         })?,
-        atan_real: integrate_broadened_self_energy_component(
-            input,
-            &singularities,
-            |integrands| integrands.atan_real,
-        )?,
-        atan_imag: integrate_broadened_self_energy_component(
-            input,
-            &singularities,
-            |integrands| integrands.atan_imag,
-        )?,
+        atan_real: integrate_broadened_self_energy_component(input, &singularities, |point| {
+            Ok(point.atan_terms()?.0)
+        })?,
+        atan_imag: integrate_broadened_self_energy_component(input, &singularities, |point| {
+            Ok(point.atan_terms()?.1)
+        })?,
     };
     total.add(range);
     Ok(())
@@ -537,19 +580,16 @@ fn integrate_broadened_self_energy_range(
 fn integrate_broadened_self_energy_component(
     input: BroadenedSelfEnergyRangeInput<'_>,
     singularities: &[Real],
-    select: impl Fn(SfconvBroadenedSelfEnergyIntegrands) -> Real,
+    select: impl Fn(BroadenedPoint) -> Result<Real, SfconvError>,
 ) -> Result<SfconvAdaptiveIntegral, SfconvError> {
     sfconv_grater_integrate(
         |momentum| {
-            let integrands = sfconv_broadened_self_energy_integrands(
+            select(BroadenedPoint::new(
                 input.branch,
-                SfconvBroadenedSelfEnergyIntegrandInput {
-                    momentum,
-                    energy: input.energy,
-                    context: input.context,
-                },
-            )?;
-            finite_result("broadened self-energy component", select(integrands))
+                momentum,
+                input.shifted_energy,
+                input.context,
+            )?)
         },
         input.lower,
         input.upper,
@@ -568,9 +608,8 @@ fn integrate_broadened_self_energy_derivative_range(
     }
     let singularities =
         sfconv_find_singularities(input.lower, input.upper, input.singularity_candidates)?
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
+            .into_raw_vec_and_offset()
+            .0;
     let range = BroadenedSelfEnergyRange {
         log_real: integrate_broadened_self_energy_derivative_component(
             input,
@@ -604,18 +643,9 @@ fn integrate_broadened_self_energy_derivative_component(
 ) -> Result<SfconvAdaptiveIntegral, SfconvError> {
     sfconv_grater_integrate(
         |momentum| {
-            let integrands = sfconv_broadened_self_energy_derivative_integrands(
-                input.branch,
-                SfconvBroadenedSelfEnergyIntegrandInput {
-                    momentum,
-                    energy: input.energy,
-                    context: input.context,
-                },
-            )?;
-            finite_result(
-                "broadened self-energy derivative component",
-                select(integrands),
-            )
+            let integrands =
+                derivative_integrands(input.branch, momentum, input.shifted_energy, input.context)?;
+            Ok(select(integrands))
         },
         input.lower,
         input.upper,
@@ -665,24 +695,6 @@ fn broadened_self_energy_log_ratio(
     let ratio = numerator / denominator;
     validate_positive_scalar("broadened self-energy log ratio", ratio)?;
     Ok(ratio)
-}
-
-fn broadened_self_energy_atan_delta(
-    branch: SfconvBroadenedSelfEnergyBranch,
-    momentum: Real,
-    shifted_energy: Real,
-    context: SfconvSelfEnergyContext,
-    dispersion: Real,
-) -> Real {
-    let broadening = context.pole_broadening;
-    let (left, right) = broadened_self_energy_response_arguments(
-        branch,
-        momentum,
-        shifted_energy,
-        context,
-        dispersion,
-    );
-    (left / broadening).atan() - (right / broadening).atan()
 }
 
 fn broadened_self_energy_response_arguments(

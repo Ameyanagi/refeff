@@ -222,13 +222,13 @@ pub fn compton_dat_lossless_string(data: &ComptonDatLosslessData) -> Result<Stri
 /// Write FEFF `compton.dat` text to a file.
 pub fn write_compton_dat(path: impl AsRef<Path>, data: &ComptonDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, compton_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, compton_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `compton.dat` text from a file.
 pub fn read_compton_dat(path: impl AsRef<Path>) -> Result<ComptonDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_compton_dat(&text)
 }
 
@@ -305,13 +305,13 @@ pub fn rhozzp_dat_lossless_string(data: &RhozzpDatLosslessData) -> Result<String
 /// Write FEFF `rhozzp.dat` text to a file.
 pub fn write_rhozzp_dat(path: impl AsRef<Path>, data: &RhozzpDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhozzp_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, rhozzp_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `rhozzp.dat` text from a file.
 pub fn read_rhozzp_dat(path: impl AsRef<Path>) -> Result<RhozzpDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rhozzp_dat(&text)
 }
 
@@ -431,13 +431,13 @@ pub fn jzzp_dat_lossless_string(data: &JzzpDatLosslessData) -> Result<String> {
 /// Write FEFF `jzzp.dat` cache text to a file.
 pub fn write_jzzp_dat(path: impl AsRef<Path>, data: &JzzpDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, jzzp_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, jzzp_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `jzzp.dat` cache text from a file.
 pub fn read_jzzp_dat(path: impl AsRef<Path>) -> Result<JzzpDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_jzzp_dat(&text)
 }
 
@@ -600,14 +600,11 @@ fn parse_f64_header(line: usize, field: &'static str, text: &str) -> Result<f64>
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::ComptonDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::ComptonDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn parse_usize(line: usize, field: &'static str, token: &str) -> Result<usize> {
@@ -621,25 +618,19 @@ fn parse_usize(line: usize, field: &'static str, token: &str) -> Result<usize> {
 }
 
 fn parse_rhozzp_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::RhozzpDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::RhozzpDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn parse_jzzp_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::JzzpDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::JzzpDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn parse_jzzp_usize(line: usize, field: &'static str, token: &str) -> Result<usize> {
@@ -743,7 +734,7 @@ fn jzzp_expected_len(nz: usize, nzp: usize) -> Result<usize> {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 fn last_numeric_token(line: &str) -> Option<&str> {

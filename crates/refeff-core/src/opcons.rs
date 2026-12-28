@@ -208,15 +208,9 @@ pub fn combine_epsilon_tables(
         let mut epsilon2_value = 0.0;
         for ((table, &weight), cursor) in slices.iter().zip(weights.iter()).zip(cursors.iter_mut())
         {
-            epsilon1_minus_one += weight
-                * interpolate_order1_cached(
-                    table.energy_ev,
-                    table.epsilon1_minus_one,
-                    energy_point,
-                    cursor,
-                );
-            epsilon2_value += weight
-                * interpolate_order1_cached(table.energy_ev, table.epsilon2, energy_point, cursor);
+            let (real, imaginary) = interpolate_order1_cached(table, energy_point, cursor);
+            epsilon1_minus_one += weight * real;
+            epsilon2_value += weight * imaginary;
         }
         let epsilon1_value = epsilon1_minus_one + 1.0;
         let denominator = epsilon1_value.mul_add(epsilon1_value, epsilon2_value * epsilon2_value);
@@ -516,7 +510,12 @@ fn ensure_finite(
     }
 }
 
-fn interpolate_order1_cached(xs: &[Real], ys: &[Real], x: Real, cursor: &mut usize) -> Real {
+fn interpolate_order1_cached(
+    table: &EpsilonSlices<'_>,
+    x: Real,
+    cursor: &mut usize,
+) -> (Real, Real) {
+    let xs = table.energy_ev;
     while *cursor + 1 < xs.len() && xs[*cursor + 1] <= x {
         *cursor += 1;
     }
@@ -524,7 +523,12 @@ fn interpolate_order1_cached(xs: &[Real], ys: &[Real], x: Real, cursor: &mut usi
     let lower = (*cursor).min(xs.len() - 2);
     let upper = lower + 1;
     let denominator = xs[upper] - xs[lower];
-    ys[lower] + (x - xs[lower]) * (ys[upper] - ys[lower]) / denominator
+    let interpolate =
+        |ys: &[Real]| ys[lower] + (x - xs[lower]) * (ys[upper] - ys[lower]) / denominator;
+    (
+        interpolate(table.epsilon1_minus_one),
+        interpolate(table.epsilon2),
+    )
 }
 
 #[cfg(test)]
@@ -677,26 +681,15 @@ mod tests {
         };
         let query = [-1.0, 0.0, 1.0, 2.0, 3.5, 4.0, 6.0, 8.0, 10.0];
         let validated = validate_table(0, &table)?;
-        let mut epsilon1_cursor = 0;
-        let mut epsilon2_cursor = 0;
+        let mut cursor = 0;
 
         for energy in query {
-            let actual_epsilon1 = interpolate_order1_cached(
-                validated.energy_ev,
-                validated.epsilon1_minus_one,
-                energy,
-                &mut epsilon1_cursor,
-            );
+            let (actual_epsilon1, actual_epsilon2) =
+                interpolate_order1_cached(&validated, energy, &mut cursor);
             let expected_epsilon1 =
                 terp(validated.energy_ev, validated.epsilon1_minus_one, 1, energy)?.value;
             assert_close(actual_epsilon1, expected_epsilon1);
 
-            let actual_epsilon2 = interpolate_order1_cached(
-                validated.energy_ev,
-                validated.epsilon2,
-                energy,
-                &mut epsilon2_cursor,
-            );
             let expected_epsilon2 = terp(validated.energy_ev, validated.epsilon2, 1, energy)?.value;
             assert_close(actual_epsilon2, expected_epsilon2);
         }

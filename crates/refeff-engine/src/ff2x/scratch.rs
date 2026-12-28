@@ -1,21 +1,30 @@
 //! Declared FF2X comparison inputs and temporary workspace ownership.
 use super::*;
+use refeff_io::fs::WorkspacePath as _;
 
-pub(super) struct Ff2xScratchWorkDir {
-    directory: tempfile::TempDir,
+pub(super) enum Ff2xScratchWorkDir {
+    Disk(tempfile::TempDir),
+    Memory(refeff_io::fs::Scratch),
 }
 
 impl Ff2xScratchWorkDir {
     pub(super) fn copy_source_files_from(work_dir: &Path) -> Result<Self> {
-        let directory = crate::execution::temporary_workspace("refeff-ff2x-source-")
-            .context("failed to create FF2X source scratch directory")?;
-        let scratch = Self { directory };
+        let scratch = match refeff_io::fs::Scratch::new(work_dir)? {
+            Some(dir) => Self::Memory(dir),
+            None => Self::Disk(
+                crate::execution::temporary_workspace("refeff-ff2x-source-")
+                    .context("failed to create FF2X source scratch directory")?,
+            ),
+        };
         copy_ff2x_source_files(work_dir, scratch.path())?;
         Ok(scratch)
     }
 
     pub(super) fn path(&self) -> &Path {
-        self.directory.path()
+        match self {
+            Self::Disk(dir) => dir.path(),
+            Self::Memory(dir) => dir.path(),
+        }
     }
 }
 
@@ -52,7 +61,7 @@ fn copy_ff2x_source_files(work_dir: &Path, scratch_dir: &Path) -> Result<()> {
         FF2X_CFAVERAGE_STATE_FILE,
     ];
     let mut sources: Vec<PathBuf> = names.into_iter().map(PathBuf::from).collect();
-    for entry in std::fs::read_dir(work_dir)? {
+    for entry in refeff_io::fs::read_dir(work_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -62,7 +71,9 @@ fn copy_ff2x_source_files(work_dir: &Path, scratch_dir: &Path) -> Result<()> {
             sources.push(PathBuf::from(name.as_ref()));
         }
     }
-    if let Some(calculation) = read_ff2x_dmdw_calculation(work_dir)? {
+    if let refeff_io::DmdwInput::Enabled(calculation) =
+        crate::dmdw_path::read_optional_input(work_dir)?
+    {
         let path = PathBuf::from(calculation.dym_file);
         // Absolute declared sources remain absolute in the copied input.
         if path.is_relative() {
@@ -79,14 +90,14 @@ fn copy_ff2x_source_files(work_dir: &Path, scratch_dir: &Path) -> Result<()> {
     sources.dedup();
     for relative in sources {
         let source = work_dir.join(&relative);
-        if !source.is_file() {
+        if !source.is_artifact() {
             continue;
         }
         let target = scratch_dir.join(relative);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            refeff_io::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&source, &target)
+        refeff_io::fs::copy(&source, &target)
             .with_context(|| format!("failed to copy FF2X dependency {}", source.display()))?;
     }
     Ok(())

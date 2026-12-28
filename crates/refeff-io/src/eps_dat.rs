@@ -125,13 +125,13 @@ pub fn parse_eps_dat(text: &str) -> Result<EpsDatData> {
 /// Write FEFF `eps.dat` text to a file.
 pub fn write_eps_dat(path: impl AsRef<Path>, data: &EpsDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, eps_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, eps_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `eps.dat` text from a file.
 pub fn read_eps_dat(path: impl AsRef<Path>) -> Result<EpsDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_eps_dat(&text)
 }
 
@@ -217,9 +217,7 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("invalid {field} value {token:?}")))
 }
 
@@ -256,7 +254,7 @@ fn parse_error_value(line: usize, message: impl Into<String>) -> IoError {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

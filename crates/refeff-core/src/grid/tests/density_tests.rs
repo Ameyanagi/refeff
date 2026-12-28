@@ -120,6 +120,7 @@ fn coulomb_potential_slw_rejects_invalid_inputs() {
     ));
 }
 
+// Both sets of reference values below were collected by calling FEFF10 grids.f90.
 #[test]
 fn scmt_energy_grid_matches_feff_grids_reference() -> Result<(), GridError> {
     let result = scmt_energy_grid(ScmtEnergyGridInput {
@@ -133,39 +134,39 @@ fn scmt_energy_grid_matches_feff_grids_reference() -> Result<(), GridError> {
     assert_eq!(result.lower_imaginary_count, 9);
     assert_eq!(result.real_axis_count, 19);
     assert_eq!(result.upper_imaginary_count, 16);
-    assert_energy(&result, 1, -0.5, 1.837_465_450_137_141e-3);
-    assert_energy(&result, 2, -0.5, 7.349_861_800_548_564e-3);
-    assert_energy(&result, 3, -0.5, 1.653_718_905_123_426_8e-2);
-    assert_energy(&result, 4, -0.5, 2.939_944_720_219_425_7e-2);
-    assert_energy(&result, 5, -0.5, 4.593_663_625_342_852e-2);
-    assert_energy(&result, 9, -0.5, 1.488_347_014_611_084_2e-1);
+    assert_energy(&result, 1, -0.5, 1.837_465_477_517_509_8e-3);
+    assert_energy(&result, 2, -0.5, 7.349_861_910_070_039_4e-3);
+    assert_energy(&result, 3, -0.5, 1.653_718_929_765_758_7e-2);
+    assert_energy(&result, 4, -0.5, 2.939_944_764_028_015_7e-2);
+    assert_energy(&result, 5, -0.5, 4.593_663_693_793_774_4e-2);
+    assert_energy(&result, 9, -0.5, 1.488_347_036_789_183e-1);
     assert_energy(
         &result,
         10,
         -4.631_578_947_368_421e-1,
-        1.488_347_014_611_084_2e-1,
+        1.488_347_036_789_183e-1,
     );
     assert_energy(
         &result,
         19,
         -1.315_789_473_684_210_2e-1,
-        1.488_347_014_611_084_2e-1,
+        1.488_347_036_789_183e-1,
     );
     assert_energy(
         &result,
         20,
         -9.473_684_210_526_312e-2,
-        1.488_347_014_611_084_2e-1,
+        1.488_347_036_789_183e-1,
     );
-    assert_energy(&result, 28, 0.2, 1.488_347_014_611_084_2e-1);
-    assert_energy(&result, 29, 0.2, 1.327_568_787_724_084_4e-1);
-    assert_energy(&result, 42, 0.2, 7.349_861_800_548_564e-3);
-    assert_energy(&result, 43, 0.2, 4.134_297_262_808_567e-3);
-    assert_energy(&result, 44, 0.2, 1.837_465_450_137_141e-3);
+    assert_energy(&result, 28, 0.2, 1.488_347_036_789_183e-1);
+    assert_energy(&result, 29, 0.2, 1.327_568_807_506_401e-1);
+    assert_energy(&result, 42, 0.2, 7.349_861_910_070_039_4e-3);
+    assert_energy(&result, 43, 0.2, 4.134_297_324_414_396_7e-3);
+    assert_energy(&result, 44, 0.2, 1.837_465_477_517_509_8e-3);
     assert_eq!(result.energies[44], Complex::new(0.0, 0.0));
-    assert_step(&result, 1, 4.593_663_625_342_853e-4);
-    assert_step(&result, 9, 1.148_415_906_335_713_1e-2);
-    assert_step(&result, 17, 3.720_867_536_527_71e-2);
+    assert_step(&result, 1, 4.593_663_693_793_774_6e-4);
+    assert_step(&result, 9, 1.148_415_923_448_443_6e-2);
+    assert_step(&result, 17, 3.720_867_591_972_957_4e-2);
     Ok(())
 }
 
@@ -182,26 +183,26 @@ fn scmt_energy_grid_matches_feff_grids_clamped_reference() -> Result<(), GridErr
     assert_eq!(result.lower_imaginary_count, 4);
     assert_eq!(result.real_axis_count, 31);
     assert_eq!(result.upper_imaginary_count, 7);
-    assert_energy(&result, 1, -0.2, 1.837_465_450_137_141e-3);
-    assert_energy(&result, 4, -0.2, 2.939_944_720_219_425_7e-2);
+    assert_energy(&result, 1, -0.2, 1.837_465_477_517_509_8e-3);
+    assert_energy(&result, 4, -0.2, 2.939_944_764_028_015_7e-2);
     assert_energy(
         &result,
         5,
         4.516_129_032_258_064_4e-1,
-        2.939_944_720_219_425_7e-2,
+        2.939_944_764_028_015_7e-2,
     );
     assert_energy(
         &result,
         21,
         1.087_741_935_483_871_1e1,
-        2.939_944_720_219_425_7e-2,
+        2.939_944_764_028_015_7e-2,
     );
-    assert_energy(&result, 40, 20.0, 7.349_861_800_548_564e-3);
-    assert_energy(&result, 41, 20.0, 4.134_297_262_808_567e-3);
-    assert_energy(&result, 42, 20.0, 1.837_465_450_137_141e-3);
-    assert_step(&result, 1, 4.593_663_625_342_853e-4);
-    assert_step(&result, 7, 7.349_861_800_548_564e-3);
-    assert_step(&result, 8, 7.349_861_800_548_564e-3);
+    assert_energy(&result, 40, 20.0, 7.349_861_910_070_039_4e-3);
+    assert_energy(&result, 41, 20.0, 4.134_297_324_414_396_7e-3);
+    assert_energy(&result, 42, 20.0, 1.837_465_477_517_509_8e-3);
+    assert_step(&result, 1, 4.593_663_693_793_774_6e-4);
+    assert_step(&result, 7, 7.349_861_910_070_039_4e-3);
+    assert_step(&result, 8, 7.349_861_910_070_039_4e-3);
     Ok(())
 }
 

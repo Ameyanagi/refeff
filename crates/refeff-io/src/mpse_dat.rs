@@ -238,13 +238,13 @@ pub fn parse_mpse_dat(text: &str) -> Result<MpseDatData> {
 /// Write FEFF `mpse.dat` text to a file.
 pub fn write_mpse_dat(path: impl AsRef<Path>, data: &MpseDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, mpse_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, mpse_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `mpse.dat` text from a file.
 pub fn read_mpse_dat(path: impl AsRef<Path>) -> Result<MpseDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_mpse_dat(&text)
 }
 
@@ -352,14 +352,11 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::MpseDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::MpseDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite(field: &'static str, value: f64, row: usize) -> Result<()> {
@@ -401,7 +398,7 @@ fn row_width_label(width: usize) -> &'static str {
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

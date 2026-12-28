@@ -215,12 +215,12 @@ pub fn dmdw_a2f_info_string(data: &DmdwA2fInfoData) -> Result<String> {
 /// Read FEFF `dmdw_a2f.info` from disk.
 pub fn read_dmdw_a2f_info(path: impl AsRef<Path>) -> Result<DmdwA2fInfoData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_a2f_info(&text)
 }
 
 /// Write FEFF `dmdw_a2f.info` text to disk.
 pub fn write_dmdw_a2f_info(path: impl AsRef<Path>, data: &DmdwA2fInfoData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_a2f_info_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dmdw_a2f_info_string(data)?).map_err(|source| IoError::io(path, source))
 }

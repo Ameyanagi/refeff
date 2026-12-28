@@ -260,14 +260,14 @@ pub fn rhorrp_density_filename_is_binary(filename: &str) -> bool {
 /// Read FEFF RHORRP binary density output from a file.
 pub fn read_rhorrp_density_bin(path: impl AsRef<Path>) -> Result<RhorrpDensityBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_rhorrp_density_bin(&bytes)
 }
 
 /// Write FEFF RHORRP binary density output to a file.
 pub fn write_rhorrp_density_bin(path: impl AsRef<Path>, data: &RhorrpDensityBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhorrp_density_bin_bytes(data)?)
+    crate::fs::write(path, rhorrp_density_bin_bytes(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 

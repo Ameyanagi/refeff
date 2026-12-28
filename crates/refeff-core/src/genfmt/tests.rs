@@ -2,7 +2,7 @@ use super::{
     CurvedWavePolynomialInput, EnergyIndependentMatrixInput, GenfmtCentralPhaseShiftInput,
     GenfmtChiAmplitudePhaseInput, GenfmtCurvedWaveLegLimit, GenfmtCurvedWaveLegLimitsInput,
     GenfmtCurvedWavePathFactorInput, GenfmtCurvedWavePolynomialTablesInput,
-    GenfmtDecomposedChiAmplitudePhase, GenfmtDecomposedChiAmplitudePhaseInput,
+    GenfmtDecomposedChiAmplitudePhase, GenfmtDecomposedChiAmplitudePhaseInput, GenfmtDriverSetup,
     GenfmtDriverSetupInput, GenfmtError, GenfmtFeffBinHeaderInput, GenfmtJasDriverOutputInput,
     GenfmtJasDriverSetupInput, GenfmtJasEffectiveInitialJInput,
     GenfmtJasEnergyGridBranchFromTransitionSetupInput, GenfmtJasLeftRightPathTraceInput,
@@ -61,10 +61,12 @@ use super::{
     genfmt_ordinary_path_energy_grid_from_driver_setup,
     genfmt_ordinary_path_energy_grid_from_setup, genfmt_ordinary_path_energy_point,
     genfmt_ordinary_path_evaluation, genfmt_ordinary_path_evaluation_from_driver_setup,
-    genfmt_ordinary_path_evaluation_from_setup, genfmt_ordinary_path_finalization,
+    genfmt_ordinary_path_evaluation_from_setup,
+    genfmt_ordinary_path_evaluation_prefix_from_driver_setup, genfmt_ordinary_path_finalization,
     genfmt_ordinary_path_outputs, genfmt_ordinary_path_sequence,
     genfmt_ordinary_path_sequence_from_driver_setup, genfmt_ordinary_path_sequence_from_setup,
-    genfmt_ordinary_path_setup, genfmt_ordinary_path_trace, genfmt_ordinary_spin_momentum_grid,
+    genfmt_ordinary_path_sequence_prefix_from_driver_setup, genfmt_ordinary_path_setup,
+    genfmt_ordinary_path_trace, genfmt_ordinary_spin_momentum_grid,
     genfmt_ordinary_transition_matrices, genfmt_path_geometry, genfmt_path_importance,
     genfmt_path_matrix_product, genfmt_path_matrix_trace, genfmt_path_output_decision,
     genfmt_path_retention, genfmt_path_rotation_tables, genfmt_path_signal_contribution,
@@ -3248,31 +3250,7 @@ fn genfmt_ordinary_path_energy_grid_matches_genfmtsub_spin_loop_reference()
 -> Result<(), Box<dyn std::error::Error>> {
     let data = genfmt_ordinary_path_trace_reference_data()?;
     let grid_data = genfmt_ordinary_energy_grid_reference_data(&data, 3, 2);
-    let grid = genfmt_ordinary_path_energy_grid(GenfmtOrdinaryPathEnergyGridInput {
-        m_indices: data.m_indices.view(),
-        n_indices: data.n_indices.view(),
-        full_lambda_count: 4,
-        initial_lambda_count: 3,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        leg_lengths: grid_data.leg_lengths.view(),
-        complex_momenta: grid_data.complex_momenta.view(),
-        wave_numbers: grid_data.wave_numbers.view(),
-        momentum_zero_epsilon: 1.0e-16,
-        max_m_plus_one: 3,
-        max_n: 1,
-        rotations: data.rotations.view(),
-        rotation_magnetic_offset: 4,
-        xnlm: data.xnlm.view(),
-        eta_angles: data.eta_angles.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-        spin_channel_count: 2,
-    })?;
+    let grid = genfmt_ordinary_path_energy_grid(grid_data.input(&data))?;
 
     let mut expected_active = Array2::<bool>::from_elem((2, 3).f(), false);
     let mut expected_traces = Array2::<Complex>::zeros((2, 3).f());
@@ -3460,47 +3438,13 @@ fn genfmt_ordinary_path_energy_grid_from_driver_setup_threads_spin_momentum_refe
         Complex::new(0.425, 0.07),
         Complex::new(0.525, 0.09),
     ]);
-    let spin_reference_energies =
-        genfmt_reference_energies_for_complex_momenta(&energies, &grid_data.complex_momenta);
-    let atomic_numbers = Array1::from_vec(vec![29, 8]);
-    let potential_labels = ["Cu1", "O"];
-    let driver_setup = genfmt_driver_setup(GenfmtDriverSetupInput {
-        version: " 9.6.4 ",
-        pad_width: 8,
-        core_hole: 4,
-        order: 2,
-        average_norman_radius: 1.25,
-        fermi_level: -0.4,
-        edge_energy: 0.175,
-        spin_selector: 1,
-        available_spin_channels: 2,
-        energies: energies.view(),
-        spin_reference_energies: spin_reference_energies.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        signed_angular_offset: 4,
-        initial_orbital_l: 1,
-        initial_kappa: -2,
-        potential_labels: &potential_labels,
-        atomic_numbers: atomic_numbers.view(),
-    })?;
+    let driver_setup = grid_data.driver_setup(&energies)?;
 
-    let driver_input = genfmt_ordinary_path_energy_grid_from_driver_setup(
-        GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-            driver_setup: &driver_setup,
-            path_setup: &path_setup,
-            path_potential_indices: data.path_potential_indices.view(),
-            angular_limits: grid_data.angular_limits.view(),
-            spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-            signed_angular_offset: 4,
-            momentum_zero_epsilon: 1.0e-16,
-            xnlm: data.xnlm.view(),
-            transition_angular_momenta: data.transition_angular_momenta.view(),
-            spin_radial_factors: grid_data.spin_radial_factors.view(),
-            transition_matrices: grid_data.transition_matrices.view(),
-            transition_magnetic_offset: 4,
-        },
-    )?;
+    let driver_input = genfmt_ordinary_path_energy_grid_from_driver_setup(grid_data.driver_input(
+        &data,
+        &path_setup,
+        &driver_setup,
+    ))?;
     let setup_input =
         genfmt_ordinary_path_energy_grid_from_setup(GenfmtOrdinaryPathEnergyGridFromSetupInput {
             path_setup: &path_setup,
@@ -3595,31 +3539,7 @@ fn genfmt_ordinary_path_energy_grid_finalization_uses_accumulated_grid_signal_re
 -> Result<(), Box<dyn std::error::Error>> {
     let data = genfmt_ordinary_path_trace_reference_data()?;
     let grid_data = genfmt_ordinary_energy_grid_reference_data(&data, 3, 2);
-    let energy_grid = genfmt_ordinary_path_energy_grid(GenfmtOrdinaryPathEnergyGridInput {
-        m_indices: data.m_indices.view(),
-        n_indices: data.n_indices.view(),
-        full_lambda_count: 4,
-        initial_lambda_count: 3,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        leg_lengths: grid_data.leg_lengths.view(),
-        complex_momenta: grid_data.complex_momenta.view(),
-        wave_numbers: grid_data.wave_numbers.view(),
-        momentum_zero_epsilon: 1.0e-16,
-        max_m_plus_one: 3,
-        max_n: 1,
-        rotations: data.rotations.view(),
-        rotation_magnetic_offset: 4,
-        xnlm: data.xnlm.view(),
-        eta_angles: data.eta_angles.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-        spin_channel_count: 2,
-    })?;
+    let energy_grid = genfmt_ordinary_path_energy_grid(grid_data.input(&data))?;
     let momentum_magnitudes = Array1::from_vec(vec![0.10, 0.30, 0.55]);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
     let beta_angles = Array1::from_vec(vec![0.10, 0.20, 0.30]);
@@ -3676,31 +3596,7 @@ fn genfmt_ordinary_path_evaluation_composes_energy_grid_and_finalization()
 -> Result<(), Box<dyn std::error::Error>> {
     let data = genfmt_ordinary_path_trace_reference_data()?;
     let grid_data = genfmt_ordinary_energy_grid_reference_data(&data, 3, 2);
-    let energy_input = GenfmtOrdinaryPathEnergyGridInput {
-        m_indices: data.m_indices.view(),
-        n_indices: data.n_indices.view(),
-        full_lambda_count: 4,
-        initial_lambda_count: 3,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        leg_lengths: grid_data.leg_lengths.view(),
-        complex_momenta: grid_data.complex_momenta.view(),
-        wave_numbers: grid_data.wave_numbers.view(),
-        momentum_zero_epsilon: 1.0e-16,
-        max_m_plus_one: 3,
-        max_n: 1,
-        rotations: data.rotations.view(),
-        rotation_magnetic_offset: 4,
-        xnlm: data.xnlm.view(),
-        eta_angles: data.eta_angles.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-        spin_channel_count: 2,
-    };
+    let energy_input = grid_data.input(&data);
     let momentum_magnitudes = Array1::from_vec(vec![0.10, 0.30, 0.55]);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
     let beta_angles = Array1::from_vec(vec![0.10, 0.20, 0.30]);
@@ -3840,44 +3736,8 @@ fn genfmt_ordinary_path_evaluation_from_driver_setup_matches_manual_driver_wirin
         Complex::new(0.425, 0.07),
         Complex::new(0.525, 0.09),
     ]);
-    let spin_reference_energies =
-        genfmt_reference_energies_for_complex_momenta(&energies, &grid_data.complex_momenta);
-    let atomic_numbers = Array1::from_vec(vec![29, 8]);
-    let potential_labels = ["Cu1", "O"];
-    let driver_setup = genfmt_driver_setup(GenfmtDriverSetupInput {
-        version: " 9.6.4 ",
-        pad_width: 8,
-        core_hole: 4,
-        order: 2,
-        average_norman_radius: 1.25,
-        fermi_level: -0.4,
-        edge_energy: 0.175,
-        spin_selector: 1,
-        available_spin_channels: 2,
-        energies: energies.view(),
-        spin_reference_energies: spin_reference_energies.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        signed_angular_offset: 4,
-        initial_orbital_l: 1,
-        initial_kappa: -2,
-        potential_labels: &potential_labels,
-        atomic_numbers: atomic_numbers.view(),
-    })?;
-    let energy_setup = GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-        driver_setup: &driver_setup,
-        path_setup: &path_setup,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        momentum_zero_epsilon: 1.0e-16,
-        xnlm: data.xnlm.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-    };
+    let driver_setup = grid_data.driver_setup(&energies)?;
+    let energy_setup = grid_data.driver_input(&data, &path_setup, &driver_setup);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
 
     let evaluation = genfmt_ordinary_path_evaluation_from_driver_setup(
@@ -3945,31 +3805,7 @@ fn genfmt_ordinary_path_sequence_threads_normalization_reference()
 -> Result<(), Box<dyn std::error::Error>> {
     let data = genfmt_ordinary_path_trace_reference_data()?;
     let grid_data = genfmt_ordinary_energy_grid_reference_data(&data, 3, 2);
-    let energy_input = GenfmtOrdinaryPathEnergyGridInput {
-        m_indices: data.m_indices.view(),
-        n_indices: data.n_indices.view(),
-        full_lambda_count: 4,
-        initial_lambda_count: 3,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        leg_lengths: grid_data.leg_lengths.view(),
-        complex_momenta: grid_data.complex_momenta.view(),
-        wave_numbers: grid_data.wave_numbers.view(),
-        momentum_zero_epsilon: 1.0e-16,
-        max_m_plus_one: 3,
-        max_n: 1,
-        rotations: data.rotations.view(),
-        rotation_magnetic_offset: 4,
-        xnlm: data.xnlm.view(),
-        eta_angles: data.eta_angles.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-        spin_channel_count: 2,
-    };
+    let energy_input = grid_data.input(&data);
     let momentum_magnitudes = Array1::from_vec(vec![0.10, 0.30, 0.55]);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
     let beta_angles = Array1::from_vec(vec![0.10, 0.20, 0.30]);
@@ -4045,6 +3881,79 @@ fn genfmt_ordinary_path_sequence_threads_normalization_reference()
             .output_decision
             .importance
             .normalization
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn genfmt_ordinary_path_sequence_preserves_filtering_and_error_order_across_workers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = genfmt_ordinary_path_trace_reference_data()?;
+    let grid_data = genfmt_ordinary_energy_grid_reference_data(&data, 3, 2);
+    let momentum_magnitudes = Array1::from_vec(vec![0.10, 0.30, 0.55]);
+    let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
+    let beta_angles = Array1::from_vec(vec![0.10, 0.20, 0.30]);
+    // The first path is discarded at 100%, but still normalizes every batch.
+    let paths = (1..=40)
+        .map(|i| GenfmtOrdinaryPathEvaluationInput {
+            energy_grid: grid_data.input(&data),
+            path_index: 41 - i,
+            print_level: 0,
+            curved_wave_criterion_percent: 180.0,
+            momentum_magnitudes: momentum_magnitudes.view(),
+            edge_start_index: 0,
+            active_energy_count: 3,
+            degeneracy: if i % 2 == 0 { 2.0 } else { 1.0 },
+            current_normalization: Real::NAN,
+            positions: positions.view(),
+            beta_angles: beta_angles.view(),
+            phase_epsilon: 1.0e-16,
+        })
+        .collect::<Vec<_>>();
+
+    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    fn run<'a>(
+        pool: &rayon::ThreadPool,
+        paths: &'a [GenfmtOrdinaryPathEvaluationInput<'a>],
+        initial_normalization: Real,
+    ) -> Result<super::GenfmtOrdinaryPathSequence, GenfmtError> {
+        pool.install(|| {
+            genfmt_ordinary_path_sequence(GenfmtOrdinaryPathSequenceInput {
+                path_inputs: paths,
+                initial_normalization,
+            })
+        })
+    }
+
+    let expected = run(&serial, &paths, -1.0)?;
+    assert_eq!(expected.outputs.retained_path_count, 20);
+    assert!(!expected.outputs.path_summaries[0].retained);
+    assert_eq!(run(&parallel, &paths, -1.0)?, expected);
+
+    let mut paths = paths.clone();
+    paths[0].degeneracy = 0.0;
+    assert_eq!(
+        run(&parallel, &paths, 0.0),
+        Err(GenfmtError::ZeroScalar {
+            field: "path_importance_normalization",
+        })
+    );
+    let seeded = run(&parallel, &paths, 1.0)?;
+    assert_eq!(seeded.outputs.final_normalization, Some(1.0));
+    assert_eq!(seeded, run(&serial, &paths, 1.0)?);
+
+    // An earlier path fails during finalization, a later one at grid setup.
+    let mut paths = paths.clone();
+    paths[2].curved_wave_criterion_percent = -1.0;
+    paths[3].energy_grid.spin_channel_count = 0;
+    assert_eq!(
+        run(&parallel, &paths, 1.0),
+        Err(GenfmtError::NegativeScalar {
+            field: "curved_wave_criterion_percent",
+            value: -1.0,
+        })
     );
     Ok(())
 }
@@ -4159,44 +4068,8 @@ fn genfmt_ordinary_path_sequence_from_driver_setup_threads_normalization_referen
         Complex::new(0.425, 0.07),
         Complex::new(0.525, 0.09),
     ]);
-    let spin_reference_energies =
-        genfmt_reference_energies_for_complex_momenta(&energies, &grid_data.complex_momenta);
-    let atomic_numbers = Array1::from_vec(vec![29, 8]);
-    let potential_labels = ["Cu1", "O"];
-    let driver_setup = genfmt_driver_setup(GenfmtDriverSetupInput {
-        version: " 9.6.4 ",
-        pad_width: 8,
-        core_hole: 4,
-        order: 2,
-        average_norman_radius: 1.25,
-        fermi_level: -0.4,
-        edge_energy: 0.175,
-        spin_selector: 1,
-        available_spin_channels: 2,
-        energies: energies.view(),
-        spin_reference_energies: spin_reference_energies.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        signed_angular_offset: 4,
-        initial_orbital_l: 1,
-        initial_kappa: -2,
-        potential_labels: &potential_labels,
-        atomic_numbers: atomic_numbers.view(),
-    })?;
-    let energy_setup = GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-        driver_setup: &driver_setup,
-        path_setup: &path_setup,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        momentum_zero_epsilon: 1.0e-16,
-        xnlm: data.xnlm.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-    };
+    let driver_setup = grid_data.driver_setup(&energies)?;
+    let energy_setup = grid_data.driver_input(&data, &path_setup, &driver_setup);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
     let path_inputs = [
         GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
@@ -4273,6 +4146,159 @@ fn genfmt_ordinary_path_sequence_from_driver_setup_threads_normalization_referen
 }
 
 #[test]
+fn genfmt_ordinary_path_prefix_matches_full_spin_grids_and_filtering()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = genfmt_ordinary_path_trace_reference_data()?;
+    let energies = Array1::from_shape_fn(5, |i| Complex::new(0.375 + 0.05 * i as Real, 0.05));
+    let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
+    let bits = |z: Complex| (z.re.to_bits(), z.im.to_bits());
+
+    for spins in 1..=2 {
+        let grid = genfmt_ordinary_energy_grid_reference_data(&data, energies.len(), spins);
+        let driver = grid.driver_setup(&energies)?;
+        let setup = genfmt_ordinary_reference_path_setup(&data, &grid);
+        let first = GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
+            energy_grid: grid.driver_input(&data, &setup, &driver),
+            path_index: 19,
+            print_level: 0,
+            curved_wave_criterion_percent: 180.0,
+            edge_start_index: 1,
+            active_energy_count: 3,
+            degeneracy: 1.0,
+            current_normalization: -1.0,
+            positions: positions.view(),
+            phase_epsilon: 1.0e-16,
+        };
+        // The first path sets the normalization even though it falls below 120%.
+        let paths = [
+            first,
+            GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
+                path_index: 20,
+                degeneracy: 2.0,
+                ..first
+            },
+            GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
+                path_index: 21,
+                degeneracy: 0.5,
+                ..first
+            },
+        ];
+        let input = GenfmtOrdinaryPathSequenceFromDriverSetupInput {
+            path_inputs: &paths,
+            initial_normalization: -1.0,
+        };
+        let full = genfmt_ordinary_path_sequence_from_driver_setup(input)?;
+        assert_eq!(full.outputs.retained_path_count, 1);
+        let retained = &full.outputs.retained_paths[0];
+        assert_eq!(retained.path_index, 20);
+
+        for len in first.active_energy_count..=energies.len() {
+            let prefix = genfmt_ordinary_path_sequence_prefix_from_driver_setup(input, len)?;
+            assert_eq!(prefix.outputs.path_summaries, full.outputs.path_summaries);
+            assert_eq!(
+                prefix.outputs.final_normalization,
+                full.outputs.final_normalization
+            );
+            assert_eq!(prefix.outputs.retained_path_count, 1);
+            let output = &prefix.outputs.retained_paths[0];
+            assert_eq!(output.amplitudes.len(), len);
+            assert_eq!(output.phases.len(), len);
+            for i in 0..len {
+                assert_eq!(
+                    output.amplitudes[i].to_bits(),
+                    retained.amplitudes[i].to_bits()
+                );
+                assert_eq!(output.phases[i].to_bits(), retained.phases[i].to_bits());
+            }
+            for (short, long) in prefix.evaluations.iter().zip(&full.evaluations) {
+                let a = &short.finalization.output_decision;
+                let b = &long.finalization.output_decision;
+                assert_eq!(a.importance, b.importance);
+                assert_eq!(a.retention, b.retention);
+                let a = &short.energy_grid;
+                let b = &long.energy_grid;
+                assert_eq!(a.active.dim(), (spins, len));
+                assert_eq!(a.signals.chi.len(), len);
+                for i in 0..len {
+                    assert_eq!(bits(a.signals.chi[i]), bits(b.signals.chi[i]));
+                    for spin in 0..spins {
+                        let idx = (spin, i);
+                        assert_eq!(a.active[idx], b.active[idx]);
+                        assert_eq!(bits(a.path_traces[idx]), bits(b.path_traces[idx]));
+                        assert_eq!(bits(a.path_factors[idx]), bits(b.path_factors[idx]));
+                        assert_eq!(
+                            bits(a.signals.contributions[idx]),
+                            bits(b.signals.contributions[idx])
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn genfmt_ordinary_path_prefix_checks_full_shapes_and_importance_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = genfmt_ordinary_path_trace_reference_data()?;
+    let grid = genfmt_ordinary_energy_grid_reference_data(&data, 3, 1);
+    let energies = Array1::from_shape_fn(3, |i| Complex::new(0.375 + 0.05 * i as Real, 0.05));
+    let driver = grid.driver_setup(&energies)?;
+    let setup = genfmt_ordinary_reference_path_setup(&data, &grid);
+    let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
+    let mut path = GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
+        energy_grid: grid.driver_input(&data, &setup, &driver),
+        path_index: 1,
+        print_level: 1,
+        curved_wave_criterion_percent: 0.0,
+        edge_start_index: 0,
+        active_energy_count: 2,
+        degeneracy: 1.0,
+        current_normalization: 7.0,
+        positions: positions.view(),
+        phase_epsilon: 1.0e-16,
+    };
+    for len in [0, 1, 4, usize::MAX] {
+        assert!(genfmt_ordinary_path_evaluation_prefix_from_driver_setup(path, len).is_err());
+    }
+    let prefix = genfmt_ordinary_path_evaluation_prefix_from_driver_setup(path, 2)?;
+    assert_eq!(
+        prefix.finalization.output_decision.importance.normalization,
+        7.0
+    );
+    // A later path's prefix error must not mask an earlier finalization error.
+    let mut paths = [path; 2];
+    paths[0].curved_wave_criterion_percent = -1.0;
+    paths[1].active_energy_count = 3;
+    let sequence = GenfmtOrdinaryPathSequenceFromDriverSetupInput {
+        path_inputs: &paths,
+        initial_normalization: 7.0,
+    };
+    assert!(matches!(
+        genfmt_ordinary_path_sequence_prefix_from_driver_setup(sequence, 2),
+        Err(GenfmtError::NegativeScalar {
+            field: "curved_wave_criterion_percent",
+            ..
+        })
+    ));
+
+    path.energy_grid
+        .spin_radial_factors
+        .slice_axis_inplace(Axis(0), Slice::from(..2));
+    assert!(matches!(
+        genfmt_ordinary_path_evaluation_prefix_from_driver_setup(path, 2),
+        Err(GenfmtError::TableAxisTooShort {
+            table: "spin_radial_factors",
+            length: 2,
+            required: 3,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn genfmt_ordinary_driver_output_assembles_header_sequence_and_nstar_reference()
 -> Result<(), Box<dyn std::error::Error>> {
     let data = genfmt_ordinary_path_trace_reference_data()?;
@@ -4283,44 +4309,8 @@ fn genfmt_ordinary_driver_output_assembles_header_sequence_and_nstar_reference()
         Complex::new(0.425, 0.07),
         Complex::new(0.525, 0.09),
     ]);
-    let spin_reference_energies =
-        genfmt_reference_energies_for_complex_momenta(&energies, &grid_data.complex_momenta);
-    let atomic_numbers = Array1::from_vec(vec![29, 8]);
-    let potential_labels = ["Cu1", "O"];
-    let driver_setup = genfmt_driver_setup(GenfmtDriverSetupInput {
-        version: " 9.6.4 ",
-        pad_width: 8,
-        core_hole: 4,
-        order: 2,
-        average_norman_radius: 1.25,
-        fermi_level: -0.4,
-        edge_energy: 0.175,
-        spin_selector: 1,
-        available_spin_channels: 2,
-        energies: energies.view(),
-        spin_reference_energies: spin_reference_energies.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        signed_angular_offset: 4,
-        initial_orbital_l: 1,
-        initial_kappa: -2,
-        potential_labels: &potential_labels,
-        atomic_numbers: atomic_numbers.view(),
-    })?;
-    let energy_setup = GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-        driver_setup: &driver_setup,
-        path_setup: &path_setup,
-        path_potential_indices: data.path_potential_indices.view(),
-        angular_limits: grid_data.angular_limits.view(),
-        spin_phase_shifts: grid_data.spin_phase_shifts.view(),
-        signed_angular_offset: 4,
-        momentum_zero_epsilon: 1.0e-16,
-        xnlm: data.xnlm.view(),
-        transition_angular_momenta: data.transition_angular_momenta.view(),
-        spin_radial_factors: grid_data.spin_radial_factors.view(),
-        transition_matrices: grid_data.transition_matrices.view(),
-        transition_magnetic_offset: 4,
-    };
+    let driver_setup = grid_data.driver_setup(&energies)?;
+    let energy_setup = grid_data.driver_input(&data, &path_setup, &driver_setup);
     let positions = arr2(&[[1.0, 0.5, -0.25], [0.4, -0.3, 1.2], [0.0, 0.0, 0.0]]);
     let path_inputs = [
         GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
@@ -9146,6 +9136,12 @@ fn genfmt_ordinary_transition_matrices_match_genfmtsub_spin_loop_reference()
         rotations: data.unpolarized_input().rotations,
     })?;
     let single_expected = energy_independent_transition_matrix(data.unpolarized_input())?;
+    assert_eq!(single.matrices.strides()[0], 1);
+    assert_eq!(&single.matrices.strides()[1..], single_expected.strides());
+    assert_eq!(
+        single.matrices.as_slice_memory_order(),
+        single_expected.as_slice_memory_order()
+    );
     assert_eq!(single.b_matrix_spin_indices, vec![0]);
     assert_complex_close(
         single.matrices[(0, 5, 3, 3, 3)],
@@ -10077,6 +10073,88 @@ struct GenfmtOrdinaryEnergyGridReferenceData {
     leg_lengths: Array1<Real>,
     complex_momenta: Array2<Complex>,
     wave_numbers: Array1<Real>,
+}
+
+impl GenfmtOrdinaryEnergyGridReferenceData {
+    fn driver_setup(&self, energies: &Array1<Complex>) -> Result<GenfmtDriverSetup, GenfmtError> {
+        let spin_reference_energies =
+            genfmt_reference_energies_for_complex_momenta(energies, &self.complex_momenta);
+        let atomic_numbers = Array1::from_vec(vec![29, 8]);
+        let potential_labels = ["Cu1", "O"];
+        genfmt_driver_setup(GenfmtDriverSetupInput {
+            version: " 9.6.4 ",
+            pad_width: 8,
+            core_hole: 4,
+            order: 2,
+            average_norman_radius: 1.25,
+            fermi_level: -0.4,
+            edge_energy: 0.175,
+            spin_selector: 1,
+            available_spin_channels: self.complex_momenta.ncols(),
+            energies: energies.view(),
+            spin_reference_energies: spin_reference_energies.view(),
+            spin_phase_shifts: self.spin_phase_shifts.view(),
+            angular_limits: self.angular_limits.view(),
+            signed_angular_offset: 4,
+            initial_orbital_l: 1,
+            initial_kappa: -2,
+            potential_labels: &potential_labels,
+            atomic_numbers: atomic_numbers.view(),
+        })
+    }
+
+    fn driver_input<'a>(
+        &'a self,
+        data: &'a GenfmtOrdinaryPathTraceReferenceData,
+        path_setup: &'a GenfmtPathSetup,
+        driver_setup: &'a GenfmtDriverSetup,
+    ) -> GenfmtOrdinaryPathEnergyGridFromDriverSetupInput<'a> {
+        GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
+            driver_setup,
+            path_setup,
+            path_potential_indices: data.path_potential_indices.view(),
+            angular_limits: self.angular_limits.view(),
+            spin_phase_shifts: self.spin_phase_shifts.view(),
+            signed_angular_offset: 4,
+            momentum_zero_epsilon: 1.0e-16,
+            xnlm: data.xnlm.view(),
+            transition_angular_momenta: data.transition_angular_momenta.view(),
+            spin_radial_factors: self.spin_radial_factors.view(),
+            transition_matrices: self.transition_matrices.view(),
+            transition_magnetic_offset: 4,
+        }
+    }
+
+    fn input<'a>(
+        &'a self,
+        data: &'a GenfmtOrdinaryPathTraceReferenceData,
+    ) -> GenfmtOrdinaryPathEnergyGridInput<'a> {
+        GenfmtOrdinaryPathEnergyGridInput {
+            m_indices: data.m_indices.view(),
+            n_indices: data.n_indices.view(),
+            full_lambda_count: 4,
+            initial_lambda_count: 3,
+            path_potential_indices: data.path_potential_indices.view(),
+            angular_limits: self.angular_limits.view(),
+            spin_phase_shifts: self.spin_phase_shifts.view(),
+            signed_angular_offset: 4,
+            leg_lengths: self.leg_lengths.view(),
+            complex_momenta: self.complex_momenta.view(),
+            wave_numbers: self.wave_numbers.view(),
+            momentum_zero_epsilon: 1.0e-16,
+            max_m_plus_one: 3,
+            max_n: 1,
+            rotations: data.rotations.view(),
+            rotation_magnetic_offset: 4,
+            xnlm: data.xnlm.view(),
+            eta_angles: data.eta_angles.view(),
+            transition_angular_momenta: data.transition_angular_momenta.view(),
+            spin_radial_factors: self.spin_radial_factors.view(),
+            transition_matrices: self.transition_matrices.view(),
+            transition_magnetic_offset: 4,
+            spin_channel_count: self.complex_momenta.ncols(),
+        }
+    }
 }
 
 fn genfmt_ordinary_energy_grid_reference_data(

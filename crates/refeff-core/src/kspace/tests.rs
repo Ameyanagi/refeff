@@ -549,6 +549,7 @@ fn kspace_direct_lattice_terms_match_feff_straa_reference() -> Result<(), KSpace
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn kspace_direct_lattice_terms_are_exact_across_one_two_four_threads() -> Result<(), KSpaceError> {
     let direct_indices = arr2(&[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [-1, 1, 0]]);
@@ -646,6 +647,42 @@ fn kspace_direct_lattice_terms_rejects_invalid_inputs() {
             len: 1,
         })
     );
+}
+
+#[test]
+fn strcc_radial_orders_preserve_ragged_counts_and_strided_views() -> Result<(), KSpaceError> {
+    let (base, radial) = sample_strcc_tables();
+    let (orders, angular, terms, pairs) = radial.dim();
+    let reversed = Array4::from_shape_fn((pairs, terms, angular, orders), |(q, t, l, j)| {
+        radial[(j, l, t, q)]
+    });
+    let reversed = reversed.view().reversed_axes();
+    assert!(reversed.as_slice().is_none());
+    for counts in [[1, 2], [2, 0], [0, 0]] {
+        let evaluate = |radial_terms| {
+            kspace_energy_dependent_terms(KSpaceEnergyDependentTermsInput {
+                energy: Complex::new(0.2, 0.05),
+                eta: 0.75,
+                lmax: 1,
+                base_direct_terms: base.view(),
+                radial_terms,
+                direct_counts: &counts,
+            })
+        };
+        let terms = evaluate(radial.view())?;
+        let strided = evaluate(reversed)?;
+        assert_eq!(terms.direct_multipliers, strided.direct_multipliers);
+        assert_eq!(terms.direct_terms, strided.direct_terms);
+        for ((l, term, q), &value) in terms.direct_multipliers.indexed_iter() {
+            if term >= counts[q] {
+                assert_eq!(value, Complex::default());
+                for m in l * l..(l + 1).pow(2) {
+                    assert_eq!(terms.direct_terms[(m, term, q)], Complex::default());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -998,7 +1035,8 @@ fn kspace_strbbdd_lattice_sum_matches_feff_reciprocal_direct_reference() -> Resu
     let d1term3 = arr1(&[Complex::new(2.0, 0.0), Complex::new(-1.0, 0.5)]);
     let q_pair_offsets = arr2(&[[99.0, 99.0, 99.0], [0.2, 0.0, -0.1]]);
     let direct_indices = arr2(&[[1, 0, 0], [-1, 1, 0], [0, 0, 1]]);
-    let direct_index_by_pair = arr2(&[[0, 1], [0, 2]]);
+    // The padded index of the shorter list must never be dereferenced.
+    let direct_index_by_pair = arr2(&[[0, 1], [usize::MAX, 2]]);
     let direct_counts = [1, 2];
     let mut direct_terms = Array3::<Complex>::zeros((4, 2, 2));
     for mml in 0..4 {
@@ -1013,7 +1051,7 @@ fn kspace_strbbdd_lattice_sum_matches_feff_reciprocal_direct_reference() -> Resu
     }
     let d300 = Complex::new(0.123, -0.456);
 
-    let actual = kspace_strbbdd_lattice_sum(KSpaceStrbbddInput {
+    let input = KSpaceStrbbddInput {
         k,
         lmax,
         eta,
@@ -1031,7 +1069,8 @@ fn kspace_strbbdd_lattice_sum_matches_feff_reciprocal_direct_reference() -> Resu
         direct_counts: &direct_counts,
         direct_terms: direct_terms.view(),
         d300,
-    })?;
+    };
+    let actual = kspace_strbbdd_lattice_sum(input)?;
 
     let mut expected = Array2::<Complex>::zeros((4, 2));
     let reciprocal_power_base = [
@@ -1100,6 +1139,92 @@ fn kspace_strbbdd_lattice_sum_matches_feff_reciprocal_direct_reference() -> Resu
     expected[(0, 0)] += d300;
 
     assert_complex_matrix_close(actual.view(), expected.view());
+
+    // Contiguous and strided harmonics must see the same addition order.
+    let strided = Array3::from_shape_fn((2, 2, 4), |(q, term, mml)| direct_terms[(mml, term, q)]);
+    let bits = |value: Complex| (value.re.to_bits(), value.im.to_bits());
+    for counts in [[1, 2], [0, 2], [1, 1]] {
+        let dense = KSpaceStrbbddInput {
+            direct_counts: &counts,
+            ..input
+        };
+        let reference = kspace_strbbdd_lattice_sum(KSpaceStrbbddInput {
+            direct_terms: strided.view().reversed_axes(),
+            ..dense
+        })?;
+        assert_eq!(
+            kspace_strbbdd_lattice_sum(dense)?.mapv(bits),
+            reference.mapv(bits)
+        );
+    }
+
+    // Values in the entire cube still have to be finite, even in padding.
+    let mut invalid_terms = direct_terms.clone();
+    invalid_terms[(0, 1, 0)].re = Real::NAN;
+    assert!(matches!(
+        kspace_strbbdd_lattice_sum(KSpaceStrbbddInput {
+            direct_terms: invalid_terms.view(),
+            ..input
+        }),
+        Err(KSpaceError::NonFiniteValue {
+            name: "direct_terms",
+            index: 4,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn reciprocal_blocks_match_ordered_single_vectors_including_zero_and_cutoff()
+-> Result<(), KSpaceError> {
+    use ndarray::{Axis, Slice};
+
+    let vectors = [[1, 0, 1], [0, 0, 0], [0, 0, -2], [20, 0, 0], [2, -1, 0]];
+    let indices = Array2::from_shape_fn((24, 3), |(i, j)| vectors[i % vectors.len()][j]);
+    let phases = Array2::from_shape_fn((24, 3), |(i, j)| {
+        Complex::new((0.1 + i as Real).cos(), (0.2 + (i + j) as Real).sin())
+    });
+    let qjltab = Array2::from_shape_fn((4, 4), |(i, j)| 0.25 * (i + j + 1) as Real);
+    let d1 = arr1(&[
+        Complex::new(0.2, -0.7),
+        Complex::new(0.1, 0.9),
+        Complex::new(-0.8, 0.3),
+        Complex::new(0.5, -1.2),
+    ]);
+    let positions = Array2::zeros((3, 3));
+    let direct = Array2::zeros((0, 3));
+    let references = Array2::zeros((0, 3));
+    let terms = Array3::zeros((16, 0, 3));
+    let input = KSpaceStrbbddInput {
+        k: [0.; 3],
+        lmax: 3,
+        eta: 1.2,
+        energy: Complex::new(0.4, 0.05),
+        gmax_squared: 12.,
+        reciprocal_basis: BASIS,
+        reciprocal_indices: indices.view(),
+        reciprocal_pair_phases: phases.view(),
+        d1term3: d1.view(),
+        qjltab: qjltab.view(),
+        q_pair_offsets: positions.view(),
+        direct_basis: BASIS,
+        direct_indices: direct.view(),
+        direct_index_by_pair: references.view(),
+        direct_counts: &[0; 3],
+        direct_terms: terms.view(),
+        d300: Complex::default(),
+    };
+    let mut expected = Array2::<Complex>::zeros((16, 3));
+    for i in 0..indices.nrows() {
+        let row = Slice::from(i..i + 1);
+        expected += &kspace_strbbdd_lattice_sum(KSpaceStrbbddInput {
+            reciprocal_indices: indices.slice_axis(Axis(0), row),
+            reciprocal_pair_phases: phases.slice_axis(Axis(0), row),
+            ..input
+        })?;
+    }
+    assert_eq!(kspace_strbbdd_lattice_sum(input)?, expected);
     Ok(())
 }
 
@@ -1195,7 +1320,7 @@ fn kspace_strset_non_rel_from_lattice_sum_composes_strbbdd_and_strset() -> Resul
     let gaunt_values = [2.0];
     let cipwl = arr1(&[Complex::new(1.0, 0.0)]);
 
-    let matrices = kspace_strset_non_rel_from_lattice_sum(KSpaceStrsetNonRelFromLatticeSumInput {
+    let mut input = KSpaceStrsetNonRelFromLatticeSumInput {
         lattice_sum: KSpaceStrbbddInput {
             k: [0.0, 0.0, 0.0],
             lmax: 0,
@@ -1225,7 +1350,8 @@ fn kspace_strset_non_rel_from_lattice_sum_composes_strbbdd_and_strset() -> Resul
         gaunt_values: &gaunt_values,
         cipwl: cipwl.view(),
         wave_number: Complex::new(0.5, 0.25),
-    })?;
+    };
+    let matrices = kspace_strset_non_rel_from_lattice_sum(input)?;
 
     assert_complex_matrix_close(
         matrices.dllmmke.view(),
@@ -1235,6 +1361,41 @@ fn kspace_strset_non_rel_from_lattice_sum_composes_strbbdd_and_strset() -> Resul
         matrices.taukinv.view(),
         arr2(&[[Complex::new(-1.75, -1.0)]]).view(),
     );
+    // Repeat a lattice vector at two distinct positions in the sum. Its
+    // phase must be reused only within a point and never across points.
+    let vectors = arr2(&[[1, -1, 0], [-1, 0, 1]]);
+    let indices = arr2(&[[0], [1], [0]]);
+    let terms = array![[
+        [Complex::new(0.2, -0.3)],
+        [Complex::new(-0.1, 0.4)],
+        [Complex::new(0.7, 0.1)]
+    ]];
+    input.lattice_sum.direct_indices = vectors.view();
+    input.lattice_sum.direct_index_by_pair = indices.view();
+    input.lattice_sum.direct_counts = &[3];
+    input.lattice_sum.direct_terms = terms.view();
+    let plan = KSpaceStrsetNonRelPlan::new(input, None)?;
+    for k in [[0.125, -0.25, 0.5], [0.04, 0.12, -0.22]] {
+        let base = k.map(|component| Complex::new(0.0, PI2 * component).exp());
+        let mut expected = Complex::default();
+        for term in 0..3 {
+            let r = vectors.row(indices[(term, 0)]);
+            let phase = base[0].powi(r[0]) * base[1].powi(r[1]) * base[2].powi(r[2]);
+            expected += phase * terms[(0, term, 0)];
+        }
+        expected += input.lattice_sum.d300;
+        let actual = plan.at(0, k)?.dllmmke[(0, 0)];
+        assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+        assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+    }
+    assert!(matches!(
+        plan.at(0, [0.0, Real::NAN, 0.0]),
+        Err(KSpaceError::NonFiniteValue {
+            name: "k",
+            index: 1,
+            ..
+        })
+    ));
     Ok(())
 }
 

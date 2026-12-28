@@ -1,6 +1,31 @@
 use super::{support::*, *};
 
 #[test]
+fn contour_weights_match_direct_integration_across_corner_and_poles() -> Result<(), RhorrpError> {
+    use crate::rhorrp::integration::DensityContour;
+
+    let (mut energies, _) = reference_density_integration_inputs();
+    // Include a sloping horizontal segment so the half-widths are complex.
+    energies[4].im = 0.004;
+    for start in [0, 2] {
+        for end in [6, 8] {
+            let grid = energies.slice_axis(Axis(0), Slice::from(start..end));
+            let contour = DensityContour::new(grid, 6 - start, 0.03, 0.007, Some(0.045))?;
+            let weights = contour.weights(grid.len());
+            for (index, weight) in weights.into_iter().enumerate() {
+                for value in [Complex::new(1., 0.), Complex::new(0., 1.)] {
+                    let mut basis = Array1::zeros(grid.len());
+                    basis[index] = value;
+                    let direct = contour.integrate(basis.view())?;
+                    assert!(((weight * value).im - direct).abs() < 1.0e-15);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn radial_interpolation_location_matches_feff_reference() -> Result<(), RhorrpError> {
     let reference = [
         (0.0, 1, 0.0),

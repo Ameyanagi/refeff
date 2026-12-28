@@ -98,13 +98,13 @@ pub fn feff_bin_string(data: &FeffBinData) -> Result<String> {
 /// Write FEFF v03 `feff.bin` text to a file.
 pub fn write_feff_bin(path: impl AsRef<Path>, data: &FeffBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, feff_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, feff_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF v03 `feff.bin` text from a file.
 pub fn read_feff_bin(path: impl AsRef<Path>) -> Result<FeffBinData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_feff_bin(&text)
 }
 

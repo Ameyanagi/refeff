@@ -1,5 +1,14 @@
 use std::fmt::Write as _;
 
+/// FEFF accepts Fortran D exponents as well as ordinary decimal and E
+/// notation. The common case parses directly from the borrowed input.
+pub(crate) fn parse_fortran_f64(token: &str) -> Result<f64, std::num::ParseFloatError> {
+    match token.parse() {
+        Err(_) if token.contains(['D', 'd']) => token.replace(['D', 'd'], "E").parse(),
+        result => result,
+    }
+}
+
 /// A single fixed-width Fortran column format, as used by FEFF's column
 /// layouts (e.g. `E13.6`, `F11.4`, `G15.6`).
 ///
@@ -104,9 +113,9 @@ pub fn repeated_ints(values: impl IntoIterator<Item = i64>, width: usize) -> Str
 
 /// Format a float using a Fortran-like scientific notation.
 ///
-/// Rust prints exponents as `e+00`; Fortran output in FEFF is generally
-/// accepted with either `e` or `E`, so this keeps lowercase `e` while preserving
-/// explicit sign and exponent width.
+/// This helper uses Rust's lowercase exponent format (for example, `e1`).
+/// Use [`fortran_exp`] for FEFF fields that require an explicit sign and
+/// at least two exponent digits.
 pub fn exp(value: f64, width: usize, precision: usize) -> String {
     format!("{value:>width$.precision$e}")
 }
@@ -126,7 +135,20 @@ pub fn write_fortran_exp(
     width: usize,
     precision: usize,
 ) -> std::fmt::Result {
-    let raw = format!("{value:.precision$E}");
+    // All FEFF field formats fit on the stack. Keep arbitrary precision
+    // available to callers of the public formatter.
+    let mut scratch = [0; 40];
+    let wide;
+    let raw = if precision <= 32 {
+        let mut writer = std::io::Cursor::new(&mut scratch[..]);
+        std::io::Write::write_fmt(&mut writer, format_args!("{value:.precision$E}"))
+            .map_err(|_| std::fmt::Error)?;
+        let len = writer.position() as usize;
+        std::str::from_utf8(&scratch[..len]).map_err(|_| std::fmt::Error)?
+    } else {
+        wide = format!("{value:.precision$E}");
+        &wide
+    };
     let Some((mantissa, exponent)) = raw.split_once('E') else {
         return write!(out, "{raw:>width$}");
     };
@@ -191,21 +213,14 @@ pub fn write_fortran_zero_scaled_exp_with_exponent_width(
     } else {
         value / 10.0_f64.powi(exponent)
     };
-    let mantissa = format!("{mantissa:.precision$}");
     let sign = if exponent < 0 { '-' } else { '+' };
-    let exponent_digits = exponent.abs().to_string();
-    let exponent_width = exponent_digits.len().max(min_exponent_width);
-    let field_width = mantissa.len() + 2 + exponent_width;
-    for _ in 0..width.saturating_sub(field_width) {
-        out.write_char(' ')?;
-    }
-    out.write_str(&mantissa)?;
-    out.write_char('E')?;
-    out.write_char(sign)?;
-    for _ in 0..exponent_width.saturating_sub(exponent_digits.len()) {
-        out.write_char('0')?;
-    }
-    out.write_str(&exponent_digits)
+    let digits = exponent.unsigned_abs();
+    let exponent_width = min_exponent_width.max(digits.checked_ilog10().unwrap_or(0) as usize + 1);
+    let mantissa_width = width.saturating_sub(2 + exponent_width);
+    write!(
+        out,
+        "{mantissa:>mantissa_width$.precision$}E{sign}{digits:0exponent_width$}"
+    )
 }
 
 /// Format a float like a Fortran `Gw.d` field.
@@ -242,15 +257,13 @@ pub fn write_fortran_g(
         } else {
             precision.saturating_sub(digits_before_decimal)
         };
-        let mut fixed = format!("{value:.decimals$}");
-        if decimals == 0 && !fixed.contains('.') {
-            fixed.push('.');
-        }
         let fixed_width = width.saturating_sub(4);
-        for _ in 0..fixed_width.saturating_sub(fixed.len()) {
-            out.write_char(' ')?;
+        if decimals == 0 {
+            let integer_width = fixed_width.saturating_sub(1);
+            write!(out, "{value:>integer_width$.0}.")?;
+        } else {
+            write!(out, "{value:>fixed_width$.decimals$}")?;
         }
-        out.write_str(&fixed)?;
         for _ in 0..width.saturating_sub(fixed_width) {
             out.write_char(' ')?;
         }
@@ -373,6 +386,21 @@ fn fortran_list_directed_g15_exponent(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_and_fortran_exponents_parse_identically() {
+        for token in ["-1.25D+03", "-1.25d3", "-1.25E3", "-1250"] {
+            assert_eq!(parse_fortran_f64(token), Ok(-1250.0));
+        }
+        assert!(parse_fortran_f64("1d2d3").is_err());
+        for precision in [32, 33] {
+            let value = -f64::from_bits(1);
+            assert_eq!(
+                fortran_exp(value, 1, precision),
+                format!("{value:.precision$E}")
+            );
+        }
+    }
 
     #[test]
     fn fortran_field_write_matches_free_functions() {

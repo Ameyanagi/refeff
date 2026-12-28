@@ -1,4 +1,4 @@
-use ndarray::ArrayView3;
+use ndarray::{ArrayView2, ArrayView3};
 
 use crate::angular::{legendre_polynomials_into, spherical_harmonics};
 use crate::{Complex, ComplexMat, ComplexVec, Real, Vector3};
@@ -86,7 +86,23 @@ pub fn rhorrp_effective_temperature_hartree(
 pub fn rhorrp_pair_energy_density(
     input: RhorrpPairEnergyDensityInput<'_>,
 ) -> Result<ComplexVec, RhorrpError> {
-    let energy_count = validate_pair_energy_density_input(input)?;
+    validate_pair_energy_density_input(input)?;
+    pair_energy_density(input, None)
+}
+
+/// Only the central-point grid has invariant, prevalidated phase tables.
+/// The scalar interface still accepts arbitrary pairs of potentials.
+pub(super) struct PairFactors<'a> {
+    pub prefactor: &'a [Complex],
+    pub phases: &'a [Complex],
+    pub column: Option<&'a mut Option<ScatteringColumn>>,
+}
+
+pub(super) fn pair_energy_density(
+    input: RhorrpPairEnergyDensityInput<'_>,
+    mut factors: Option<PairFactors<'_>>,
+) -> Result<ComplexVec, RhorrpError> {
+    let energy_count = input.first_regular_large.dim().0;
     let (first_displacement, first_radius) =
         regularize_density_displacement("first_displacement", input.first_displacement)?;
     let (second_displacement, second_radius) =
@@ -120,7 +136,7 @@ pub fn rhorrp_pair_energy_density(
         }
     }
     if let Some(scattering_matrix) = input.scattering_matrix {
-        let scattering = rhorrp_scattering_green(RhorrpScatteringGreenInput {
+        let scattering = RhorrpScatteringGreenInput {
             first_regular_large: input.first_regular_large,
             first_regular_small: input.first_regular_small,
             second_regular_large: input.second_regular_large,
@@ -132,19 +148,42 @@ pub fn rhorrp_pair_energy_density(
             second_location,
             first_displacement,
             second_displacement,
-        })?;
+        };
+        let scattering = match &mut factors {
+            Some(factors) => match factors.column.as_deref_mut() {
+                Some(column) => {
+                    let column = match column {
+                        Some(ready) => ready,
+                        None => column.insert(ScatteringColumn::new(scattering, factors.phases)?),
+                    };
+                    column.apply(scattering)?
+                }
+                None => scattering_green(scattering, factors.phases)?,
+            },
+            None => rhorrp_scattering_green(scattering)?,
+        };
         for (total, contribution) in green.iter_mut().zip(scattering.iter()) {
             *total += *contribution;
         }
     }
 
-    rhorrp_finish_energy_density(RhorrpEnergyDensityInput {
+    let scale = RhorrpEnergyDensityInput {
         energies_hartree: input.energies_hartree,
         green_function: green.view(),
         reference_energy_hartree: input.reference_energy_hartree,
         radius: first_radius,
         prime_radius: second_radius,
-    })
+    };
+    if let Some(factors) = factors {
+        validate_energy_density_input(scale)?;
+        let denominator = first_radius * second_radius;
+        for (value, &prefactor) in green.iter_mut().zip(factors.prefactor) {
+            *value = *value * prefactor / denominator;
+        }
+        Ok(green)
+    } else {
+        rhorrp_finish_energy_density(scale)
+    }
 }
 
 /// Port of FEFF `rhorrp` after point-pair setup.
@@ -213,7 +252,118 @@ pub fn rhorrp_same_site_green(
 pub fn rhorrp_scattering_green(
     input: RhorrpScatteringGreenInput<'_>,
 ) -> Result<ComplexVec, RhorrpError> {
-    let (energy_count, angular_count, state_count) = validate_scattering_green_input(input)?;
+    validate_scattering_green_input(input)?;
+    let phases = scattering_phases(input.first_phase, input.second_phase);
+    scattering_green(input, &phases)
+}
+
+pub(super) fn scattering_phases(
+    first: ArrayView2<'_, Complex>,
+    second: ArrayView2<'_, Complex>,
+) -> Vec<Complex> {
+    let (energies, angular) = first.dim();
+    let mut phases = Vec::with_capacity(angular * angular * energies);
+    for first_l in 0..angular {
+        for second_l in 0..angular {
+            for energy in 0..energies {
+                phases.push(
+                    (Complex::new(0., 1.)
+                        * (first[(energy, first_l)] + second[(energy, second_l)]))
+                        .exp(),
+                );
+            }
+        }
+    }
+    phases
+}
+
+/// At fixed r', contract G(L,L') with the two regular radial components
+/// and the angular factor of r' once. COMPTON can then sum over L for
+/// each central r along the same line, retaining both spinor components.
+pub(super) struct ScatteringColumn {
+    large: Vec<Complex>,
+    small: Vec<Complex>,
+}
+
+// Interpolation produces a new Fortran-order table. Its energy columns
+// are contiguous, starting at offset zero.
+fn radial_columns(
+    input: ArrayView3<'_, Complex>,
+    location: RhorrpRadialInterpolationLocation,
+) -> Result<Vec<Complex>, RhorrpError> {
+    Ok(interpolate_component(input, location)?
+        .into_raw_vec_and_offset()
+        .0)
+}
+
+impl ScatteringColumn {
+    fn new(input: RhorrpScatteringGreenInput<'_>, phases: &[Complex]) -> Result<Self, RhorrpError> {
+        let (energies, angular) = input.second_phase.dim();
+        let large = radial_columns(input.second_regular_large, input.second_location)?;
+        let small = radial_columns(input.second_regular_small, input.second_location)?;
+        let harmonics = spherical_harmonics(input.second_displacement, angular - 1)?;
+        let mut column = Self {
+            large: vec![Complex::default(); energies * angular * angular],
+            small: vec![Complex::default(); energies * angular * angular],
+        };
+        for (l, phases) in phases.chunks_exact(angular * energies).enumerate() {
+            for state in l * l..(l + 1).pow(2) {
+                let row = input.scattering_matrix.index_axis(ndarray::Axis(1), state);
+                let a = &mut column.large[state * energies..(state + 1) * energies];
+                let b = &mut column.small[state * energies..(state + 1) * energies];
+                for (lp, phase) in phases.chunks_exact(energies).enumerate() {
+                    let p = &large[lp * energies..(lp + 1) * energies];
+                    let q = &small[lp * energies..(lp + 1) * energies];
+                    for source in lp * lp..(lp + 1).pow(2) {
+                        let y = harmonics[source].conj() * negative_imaginary_power(lp);
+                        let gg = row.column(source);
+                        if let Some(values) = gg.as_slice() {
+                            for e in 0..energies {
+                                let factor = y * phase[e] * values[e];
+                                a[e] += p[e] * factor;
+                                b[e] += q[e] * factor;
+                            }
+                        } else {
+                            for (e, &g) in gg.iter().enumerate() {
+                                let factor = y * phase[e] * g;
+                                a[e] += p[e] * factor;
+                                b[e] += q[e] * factor;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(column)
+    }
+
+    fn apply(&self, input: RhorrpScatteringGreenInput<'_>) -> Result<ComplexVec, RhorrpError> {
+        let (energies, angular) = input.first_phase.dim();
+        let large = radial_columns(input.first_regular_large, input.first_location)?;
+        let small = radial_columns(input.first_regular_small, input.first_location)?;
+        let harmonics = spherical_harmonics(input.first_displacement, angular - 1)?;
+        let mut result = vec![Complex::default(); energies];
+        for l in 0..angular {
+            let p = &large[l * energies..(l + 1) * energies];
+            let q = &small[l * energies..(l + 1) * energies];
+            for state in l * l..(l + 1).pow(2) {
+                let y = harmonics[state] * imaginary_power(l);
+                let a = &self.large[state * energies..(state + 1) * energies];
+                let b = &self.small[state * energies..(state + 1) * energies];
+                for e in 0..energies {
+                    result[e] += (p[e] * a[e] + q[e] * b[e]) * y;
+                }
+            }
+        }
+        Ok(ComplexVec::from_vec(result))
+    }
+}
+
+fn scattering_green(
+    input: RhorrpScatteringGreenInput<'_>,
+    phases: &[Complex],
+) -> Result<ComplexVec, RhorrpError> {
+    let (energy_count, angular_count) = input.first_phase.dim();
     let first_large = interpolate_component(input.first_regular_large, input.first_location)?;
     let first_small = interpolate_component(input.first_regular_small, input.first_location)?;
     let second_large = interpolate_component(input.second_regular_large, input.second_location)?;
@@ -222,31 +372,54 @@ pub fn rhorrp_scattering_green(
     let first_harmonics = spherical_harmonics(input.first_displacement, lmax)?;
     let second_harmonics = spherical_harmonics(input.second_displacement, lmax)?;
 
-    let imaginary = Complex::new(0.0, 1.0);
-    let mut green = ComplexVec::zeros(energy_count);
-    for first_state in 0..state_count {
-        let first_l = angular_momentum_for_state_index(first_state);
-        let first_factor = first_harmonics[first_state] * imaginary_power(first_l);
-        for second_state in 0..state_count {
-            let second_l = angular_momentum_for_state_index(second_state);
-            let angular_factor = first_factor
-                * second_harmonics[second_state].conj()
-                * negative_imaginary_power(second_l);
-            for energy in 0..energy_count {
-                let radial = first_large[(energy, first_l)] * second_large[(energy, second_l)]
+    let mut green = vec![Complex::default(); energy_count];
+    // All 2l+1 magnetic states share the same radial and phase terms.
+    // Keep energies adjacent and retain FEFF's state-by-state summation order.
+    let mut terms = vec![Complex::default(); angular_count * energy_count];
+    for (first_l, phases) in phases.chunks_exact(terms.len()).enumerate() {
+        for (second_l, block) in terms.chunks_exact_mut(energy_count).enumerate() {
+            for (energy, radial) in block.iter_mut().enumerate() {
+                *radial = first_large[(energy, first_l)] * second_large[(energy, second_l)]
                     + first_small[(energy, first_l)] * second_small[(energy, second_l)];
-                let phase = (imaginary
-                    * (input.first_phase[(energy, first_l)]
-                        + input.second_phase[(energy, second_l)]))
-                    .exp();
-                green[energy] += radial
-                    * angular_factor
-                    * phase
-                    * input.scattering_matrix[(energy, first_state, second_state)];
+            }
+        }
+        for first_state in first_l.pow(2)..(first_l + 1).pow(2) {
+            let row = input
+                .scattering_matrix
+                .index_axis(ndarray::Axis(1), first_state);
+            let first_factor = first_harmonics[first_state] * imaginary_power(first_l);
+            for (second_l, (radial, phase)) in terms
+                .chunks_exact(energy_count)
+                .zip(phases.chunks_exact(energy_count))
+                .enumerate()
+            {
+                for second_state in second_l.pow(2)..(second_l + 1).pow(2) {
+                    let angular_factor = first_factor
+                        * second_harmonics[second_state].conj()
+                        * negative_imaginary_power(second_l);
+                    let column = row.index_axis(ndarray::Axis(1), second_state);
+                    if let Some(values) = column.as_slice() {
+                        accumulate_scattering(&mut green, radial, angular_factor, phase, values);
+                    } else {
+                        accumulate_scattering(&mut green, radial, angular_factor, phase, column);
+                    }
+                }
             }
         }
     }
-    Ok(green)
+    Ok(ComplexVec::from_vec(green))
+}
+
+fn accumulate_scattering<'a>(
+    green: &mut [Complex],
+    radial: &[Complex],
+    angular: Complex,
+    phase: &[Complex],
+    column: impl IntoIterator<Item = &'a Complex>,
+) {
+    for (((total, &r), &p), &g) in green.iter_mut().zip(radial).zip(phase).zip(column) {
+        *total += r * angular * p * g;
+    }
 }
 
 fn ordered_radial_locations(
@@ -305,17 +478,6 @@ fn cosine_between_vectors(first: Vector3, second: Vector3) -> Result<Real, Rhorr
     let cosine = dot / (first_norm * second_norm);
     validate_scalar("cosine_between", 0, cosine)?;
     Ok(cosine)
-}
-
-fn angular_momentum_for_state_index(state: usize) -> usize {
-    let mut angular = 0usize;
-    while (angular + 1)
-        .checked_mul(angular + 1)
-        .is_some_and(|limit| limit <= state)
-    {
-        angular += 1;
-    }
-    angular
 }
 
 fn imaginary_power(exponent: usize) -> Complex {

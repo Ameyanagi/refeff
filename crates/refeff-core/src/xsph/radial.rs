@@ -4,8 +4,8 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ShapeBuilder};
 use refeff_linalg::{complex_lu_factor, complex_lu_solve};
 
 use crate::{
-    Complex, Real, besjh, csomm, csomm2, csommjas, fovrg_dirac_solver, fovrg_initial_photoelectron,
-    somm, somm2, wigner_3j,
+    Complex, Real, bessel::dirac_hankel, csomm, csomm2, csommjas, fovrg_dirac_solver,
+    fovrg_initial_photoelectron, somm, somm2, wigner_3j,
 };
 
 use super::{
@@ -950,14 +950,11 @@ pub fn xsph_xsect_phiscf_irregular_seed(
 
     let channels = xsph_xsect_phiscf_angular_channels(input.final_kappa)?;
     let scales = xsph_xsect_relativistic_scales(input.wave_number, input.final_kappa)?;
-    let max_l = channels.large_l.max(channels.small_l);
-    let hankel = besjh(input.wave_number * input.match_radius, max_l)?;
-    let large_coefficient =
-        hankel.h[channels.large_l] * input.match_radius * scales.relativistic_scale;
-    let small_coefficient = hankel.h[channels.small_l]
-        * input.match_radius
-        * scales.relativistic_scale
-        * scales.small_component_factor;
+    let orders = [channels.large_l, channels.small_l];
+    let [large, small] = dirac_hankel(input.wave_number * input.match_radius, orders)?;
+    let large_coefficient = large.h * input.match_radius * scales.relativistic_scale;
+    let small_coefficient =
+        small.h * input.match_radius * scales.relativistic_scale * scales.small_component_factor;
 
     validate_finite_complex("xsect_phiscf_irregular_seed_large", 0, large_coefficient)?;
     validate_finite_complex("xsect_phiscf_irregular_seed_small", 0, small_coefficient)?;
@@ -982,7 +979,7 @@ pub fn xsph_xsect_phiscf_field_assembly(
     validate_xsect_phiscf_field_assembly_input(&input)?;
 
     let channels = xsph_xsect_phiscf_angular_channels(input.final_kappa)?;
-    let max_l = channels.large_l.max(channels.small_l);
+    let orders = [channels.large_l, channels.small_l];
     let match_index = input.match_index_1based - 1;
     let match_radius = input.radii[match_index];
     let match_argument = input.wave_number * match_radius;
@@ -991,9 +988,9 @@ pub fn xsph_xsect_phiscf_field_assembly(
         match_argument,
     )?;
 
-    let match_hankel = besjh(match_argument, max_l)?;
-    let hankel_large_at_match = match_hankel.h[channels.large_l];
-    let hankel_small_at_match = match_hankel.h[channels.small_l];
+    let [match_large, match_small] = dirac_hankel(match_argument, orders)?;
+    let hankel_large_at_match = match_large.h;
+    let hankel_small_at_match = match_small.h;
     validate_xsect_phiscf_nonzero_complex_result(
         "xsect_phiscf_hankel_large_at_match",
         hankel_large_at_match,
@@ -1033,28 +1030,21 @@ pub fn xsph_xsect_phiscf_field_assembly(
         "xsect_phiscf_tail_denominator",
         tail_denominator,
     )?;
-    let tail_coefficient = (regular_large[match_index] / tail_denominator
-        - match_hankel.j[channels.large_l])
-        / hankel_large_at_match;
+    let tail_coefficient =
+        (regular_large[match_index] / tail_denominator - match_large.j) / hankel_large_at_match;
     validate_finite_complex("xsect_phiscf_tail_coefficient", 0, tail_coefficient)?;
 
     for index in (match_index + 1)..input.active_len {
         let argument = input.wave_number * input.radii[index];
         validate_xsect_phiscf_nonzero_complex_result("xsect_phiscf_argument_grid", argument)?;
-        let hankel = besjh(argument, max_l)?;
+        let [large, small] = dirac_hankel(argument, orders)?;
         let radius_ratio = input.radii[index] / match_radius;
         irregular_large[index] =
-            input.irregular_large[match_index] * radius_ratio * hankel.h[channels.large_l]
-                / hankel_large_at_match;
+            input.irregular_large[match_index] * radius_ratio * large.h / hankel_large_at_match;
         irregular_small[index] =
-            input.irregular_small[match_index] * radius_ratio * hankel.h[channels.small_l]
-                / hankel_small_at_match;
-        regular_large[index] = 2.0
-            * argument
-            * (hankel.j[channels.large_l] + tail_coefficient * hankel.h[channels.large_l]);
-        regular_small[index] = 2.0
-            * argument
-            * (hankel.j[channels.small_l] + tail_coefficient * hankel.h[channels.small_l]);
+            input.irregular_small[match_index] * radius_ratio * small.h / hankel_small_at_match;
+        regular_large[index] = 2.0 * argument * (large.j + tail_coefficient * large.h);
+        regular_small[index] = 2.0 * argument * (small.j + tail_coefficient * small.h);
     }
 
     for index in 0..input.active_len {

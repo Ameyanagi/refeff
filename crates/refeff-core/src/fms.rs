@@ -22,14 +22,19 @@ use crate::{
 const FMS_ROTATION_LMAX: usize = 24;
 
 mod cluster;
+mod compact;
 mod driver;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod gpu;
 mod internals;
 mod mkgtr;
 mod pairs;
 mod polynomial;
 mod reciprocal;
 mod rotation;
+mod schur;
 mod solvers;
+mod symmetry;
 mod t_matrix;
 mod types;
 mod xgllm;
@@ -38,8 +43,9 @@ pub use cluster::{
     fms_yprep_cluster, pair_polar_angles, sort_atoms_by_radius, sort_representative_atoms,
 };
 pub use driver::{
-    fms_driver_setup, fms_real_space_energy, fms_real_space_energy_with_plan, fms_real_space_plan,
-    fms_real_space_spectrum, fms_real_space_spectrum_batched, fms_scattering_method_selection,
+    FmsBackend, FmsSolver, fms_driver_setup, fms_real_space_energy,
+    fms_real_space_energy_with_plan, fms_real_space_plan, fms_real_space_spectrum,
+    fms_real_space_spectrum_batched, fms_scattering_method_selection,
 };
 use internals::*;
 pub use mkgtr::{

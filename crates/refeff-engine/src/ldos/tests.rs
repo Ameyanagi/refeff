@@ -155,6 +155,25 @@ fn ldos_module_skips_fms_source_when_ldos_mesh_differs_from_phase_grid() -> Resu
 }
 
 #[test]
+fn generated_ldos_trace_matches_binary_handoff_with_padding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut generated = sample_ldos_gtr_bin();
+    // FMSDOS computes in single precision and widens the final trace.
+    generated.values.mapv_inplace(|v| {
+        let z = Complex32::new(v.re as f32, v.im as f32);
+        Complex64::new(z.re.into(), z.im.into())
+    });
+    let direct = super::ldos_source_scattering_trace(dir.path(), 1, 2, 5, Some(&generated))?
+        .context("fresh trace should be available before file creation")?;
+    assert_eq!(direct.row(4), Array1::<Complex64>::zeros(2));
+    write_gtr_bin(dir.path().join("gtr00.bin"), &generated)?;
+    let fallback = super::ldos_source_scattering_trace(dir.path(), 1, 2, 5, None)?
+        .context("fallback trace should be available from gtr00.bin")?;
+    assert_eq!(direct, fallback);
+    Ok(())
+}
+
+#[test]
 fn ldos_module_regenerates_stale_fms_gtr_on_ldos_mesh() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write_ldos_wavefunction_source_input_with_neldos(temp.path(), 1, 3)?;
@@ -957,6 +976,10 @@ fn ldos_preserves_internal_hubbard_magnetic_traces_across_spectrum_operation() -
     const ORIGINAL_MAGNETIC: &[u8] = b"101-point LDOS magnetic trace";
     const ORIGINAL_OFFDIAG: &[u8] = b"101-point LDOS off-diagonal trace";
     let temp = tempfile::tempdir()?;
+    super::with_preserved_active_hubbard_ldos_magnetic_sources(temp.path(), |trace| {
+        assert!(trace == crate::fms::HubbardTrace::Publish);
+        Ok(())
+    })?;
     write_ldos_input(temp.path(), true)?;
     write_hubbard_input(temp.path(), 2)?;
     let magnetic_path = temp.path().join("gtr_m00.bin");
@@ -967,7 +990,8 @@ fn ldos_preserves_internal_hubbard_magnetic_traces_across_spectrum_operation() -
 
     let value = super::with_preserved_active_hubbard_ldos_magnetic_sources(
         temp.path(),
-        || -> Result<_> {
+        |trace| -> Result<_> {
+            assert!(trace == crate::fms::HubbardTrace::PreserveLdos);
             std::fs::write(&magnetic_path, b"83-point spectrum trace")?;
             std::fs::write(&offdiag_path, b"83-point spectrum off-diagonal trace")?;
             std::fs::write(&new_specific_path, b"transient spectrum trace")?;
@@ -976,6 +1000,22 @@ fn ldos_preserves_internal_hubbard_magnetic_traces_across_spectrum_operation() -
     )?;
 
     assert_eq!(value, 11);
+    assert_eq!(std::fs::read(&magnetic_path)?, ORIGINAL_MAGNETIC);
+    assert_eq!(std::fs::read(&offdiag_path)?, ORIGINAL_OFFDIAG);
+    assert!(!new_specific_path.exists());
+    let failure = super::with_preserved_active_hubbard_ldos_magnetic_sources(
+        temp.path(),
+        |trace| -> Result<()> {
+            assert!(trace == crate::fms::HubbardTrace::PreserveLdos);
+            std::fs::remove_file(&magnetic_path)?;
+            std::fs::write(&new_specific_path, b"partial")?;
+            Err(anyhow::anyhow!("failed spectrum"))
+        },
+    );
+    assert_eq!(
+        failure.expect_err("spectrum failure").to_string(),
+        "failed spectrum"
+    );
     assert_eq!(std::fs::read(&magnetic_path)?, ORIGINAL_MAGNETIC);
     assert_eq!(std::fs::read(&offdiag_path)?, ORIGINAL_OFFDIAG);
     assert!(!new_specific_path.exists());
@@ -2476,6 +2516,58 @@ fn ldos_module_matches_ordinary_spin_fms_reference_from_source_handoffs() -> Res
             &reference_rhoc,
             "XANES/Cu ordinary-spin FMS",
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn ldos_bn_independent_centers_match_fortran_on_the_ldos_mesh() -> Result<()> {
+    let reference = workspace_root()?.join("reference-work/golden/XANES/BN");
+    if !reference_ldos_expected_present(&reference, 3)
+        || !reference_ldos_source_grid_present(&reference)
+    {
+        crate::require_fixture!("XANES/BN LDOS source handoffs and reference tables not found");
+    }
+    let temp = tempfile::tempdir()?;
+    for name in [
+        "pot.bin",
+        "config.dat",
+        "phase.bin",
+        "pot.inp",
+        "fms.inp",
+        "global.inp",
+        "geom.dat",
+        ".dimensions.dat",
+    ] {
+        std::fs::copy(reference.join(name), temp.path().join(name))?;
+    }
+    // Keep the full 87-atom clusters. Two energies from the native mesh
+    // expose the radial-vs-scattering momentum error without 303 LU solves.
+    let mut input = super::read_input(&reference)?;
+    input.control.neldos = 2;
+    input.mesh.emin = -0.5;
+    input.mesh.emax = 5.2;
+    std::fs::write(temp.path().join("ldos.inp"), ldos_input_string(&input)?)?;
+    assert_eq!(run_in_dir(temp.path())?, 6);
+
+    for center in 0..3 {
+        let name = format!("ldos{center:02}.dat");
+        let expected = read_ldos_dat(reference.join(&name))?;
+        let actual = read_ldos_dat(temp.path().join(&name))?;
+        assert_eq!(actual.atom_count, expected.atom_count);
+        assert_eq!(actual.density.dim(), (2, 3));
+        for (row, reference_row) in [65, 84].into_iter().enumerate() {
+            assert_eq!(actual.energy_ev[row], expected.energy_ev[reference_row]);
+            for l in 0..3 {
+                let value = actual.density[(row, l)];
+                let native = expected.density[(reference_row, l)];
+                assert!(
+                    (value - native).abs() < 3.0e-6,
+                    "{name} at {} eV, l={l}: {value} vs Fortran {native}",
+                    actual.energy_ev[row]
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -24,36 +25,51 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
     run_in_dir(work_dir_for_input(input))
 }
 
-/// Whether cached outputs or RHORRP handoffs can satisfy the requested work.
-pub(crate) fn has_supported_outputs(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("compton.inp").is_file() {
-        return Ok(false);
+/// Keep the validated handoffs shared between discovery, the diagnostic
+/// slice and the profile. Building a source solves the radial equations.
+pub(crate) struct ComptonRun {
+    input: ComptonInput,
+    source: Option<rhorrp::TableDensitySource>,
+}
+
+impl ComptonRun {
+    fn read(work_dir: &Path) -> Result<Self> {
+        let input = read_input(work_dir)?;
+        let source = if input.run && (input.switches.jpq || input.switches.rhozzp) {
+            rhorrp::density_callback_source(work_dir)?
+        } else {
+            None
+        };
+        Ok(Self { input, source })
     }
 
-    let Ok(input) = read_input(work_dir) else {
-        return Ok(false);
-    };
-    if !input.run {
-        return Ok(false);
+    pub(crate) fn supported(work_dir: &Path) -> Option<Self> {
+        if !work_dir.join("compton.inp").is_artifact() {
+            return None;
+        }
+        // An explicit invocation via run_in_dir reports malformed inputs.
+        let run = Self::read(work_dir).ok()?;
+        let input = &run.input;
+        if !input.run || !(input.switches.jpq || input.switches.rhozzp) {
+            return None;
+        }
+        if run.source.is_none() {
+            if input.switches.jpq
+                && (input.switches.force_recalc_jzzp || !has_compatible_jzzp_cache(work_dir, input))
+            {
+                return None;
+            }
+            if input.switches.rhozzp && !has_parseable_rhozzp_cache(work_dir) {
+                return None;
+            }
+        }
+        Some(run)
     }
-    if (input.switches.jpq || input.switches.rhozzp)
-        && rhorrp::validate_declared_rhorrp_density_callback_source(work_dir).is_err()
-    {
-        return Ok(false);
-    }
-
-    let has_density_callback = rhorrp::has_rhorrp_density_callback_source(work_dir);
-    let has_profile_source = !input.switches.jpq
-        || has_density_callback
-        || (!input.switches.force_recalc_jzzp && has_compatible_jzzp_cache(work_dir, &input));
-    let has_rhozzp_source =
-        !input.switches.rhozzp || has_density_callback || has_parseable_rhozzp_cache(work_dir);
-    Ok(has_profile_source && has_rhozzp_source && (input.switches.jpq || input.switches.rhozzp))
 }
 
 fn has_compatible_jzzp_cache(work_dir: &Path, input: &ComptonInput) -> bool {
     let path = work_dir.join("jzzp.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return false;
     }
     match read_jzzp_dat(&path) {
@@ -64,7 +80,7 @@ fn has_compatible_jzzp_cache(work_dir: &Path, input: &ComptonInput) -> bool {
 
 fn has_parseable_rhozzp_cache(work_dir: &Path) -> bool {
     let path = work_dir.join("rhozzp.dat");
-    path.is_file() && read_rhozzp_dat(&path).is_ok()
+    path.is_artifact() && read_rhozzp_dat(&path).is_ok()
 }
 
 /// Run the FEFF COMPTON output path from caches or RHORRP handoff files.
@@ -76,70 +92,66 @@ fn has_parseable_rhozzp_cache(work_dir: &Path) -> bool {
 /// the ported RHORRP density callback when the required handoff files are
 /// present.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
-    let input = read_input(work_dir)?;
-    if !input.run {
-        return Ok(0);
-    }
-    if input.switches.jpq || input.switches.rhozzp {
-        rhorrp::validate_declared_rhorrp_density_callback_source(work_dir)?;
-    }
-    let mut rhorrp_source = None;
-    let mut jzzp_log_mode = JzzpLogMode::None;
+    ComptonRun::read(work_dir)?.execute(work_dir)
+}
 
-    let rhozzp_rows = if input.switches.rhozzp {
-        let rhozzp = if work_dir.join("rhozzp.dat").is_file() {
-            match read_cached_rhozzp(work_dir) {
-                Ok(rhozzp) => regenerate_stale_rhozzp_from_source_handoff(
-                    work_dir,
-                    &input,
-                    &mut rhorrp_source,
-                    rhozzp,
-                )?,
-                Err(error) => recover_malformed_rhozzp_from_source_handoff(
-                    work_dir,
-                    &input,
-                    &mut rhorrp_source,
-                    error,
-                )?,
-            }
-        } else if rhorrp::has_rhorrp_density_callback_source(work_dir) {
-            let source = load_rhorrp_source(work_dir, &mut rhorrp_source)?;
-            generate_rhozzp(&input, source)?
+impl ComptonRun {
+    pub(crate) fn execute(self, work_dir: &Path) -> Result<usize> {
+        let Self { input, source } = self;
+        if !input.run {
+            return Ok(0);
+        }
+        let source = source.as_ref();
+        let mut jzzp_log_mode = JzzpLogMode::None;
+        let rhozzp_rows = if input.switches.rhozzp {
+            let rhozzp = match source {
+                None => read_cached_rhozzp(work_dir)?,
+                Some(source) if !work_dir.join("rhozzp.dat").is_artifact() => {
+                    generate_rhozzp(&input, source)?
+                }
+                Some(source) => {
+                    let (data, _) = refresh_output(
+                        "rhozzp.dat",
+                        read_cached_rhozzp(work_dir),
+                        generate_rhozzp(&input, source),
+                        rhozzp_dat_string,
+                    )?;
+                    data
+                }
+            };
+            let point_count = rhozzp.point_count();
+            write_cached_rhozzp(work_dir, &rhozzp)?;
+            point_count
         } else {
-            read_cached_rhozzp(work_dir)?
+            0
         };
-        let point_count = rhozzp.point_count();
-        write_cached_rhozzp(work_dir, &rhozzp)?;
-        point_count
-    } else {
-        0
-    };
 
-    let row_count = if input.switches.jpq {
-        let (cache, generated) = read_or_generate_jzzp(work_dir, &input, &mut rhorrp_source)?;
-        jzzp_log_mode = if generated {
-            JzzpLogMode::Saved
+        let row_count = if input.switches.jpq {
+            let (cache, generated) = read_or_generate_jzzp(work_dir, &input, source)?;
+            jzzp_log_mode = if generated {
+                JzzpLogMode::Saved
+            } else {
+                JzzpLogMode::Reused
+            };
+            let profile = calculate_profile(&input, &cache)?;
+            write_cached_jzzp(work_dir, &cache)?;
+            let point_count = profile.point_count();
+            let output_path = work_dir.join("compton.dat");
+            write_compton_dat(&output_path, &profile)
+                .with_context(|| format!("failed to write {}", output_path.display()))?;
+            point_count + rhozzp_rows
         } else {
-            JzzpLogMode::Reused
+            rhozzp_rows
         };
-        let profile = calculate_profile(&input, &cache)?;
-        write_cached_jzzp(work_dir, &cache)?;
-        let point_count = profile.point_count();
-        let output_path = work_dir.join("compton.dat");
-        write_compton_dat(&output_path, &profile)
-            .with_context(|| format!("failed to write {}", output_path.display()))?;
-        point_count + rhozzp_rows
-    } else {
-        rhozzp_rows
-    };
 
-    write_or_generate_module_log(&work_dir.join("logcompton.dat"), &input, jzzp_log_mode)?;
-    Ok(row_count)
+        write_or_generate_module_log(&work_dir.join("logcompton.dat"), &input, jzzp_log_mode)?;
+        Ok(row_count)
+    }
 }
 
 fn read_input(work_dir: &Path) -> Result<ComptonInput> {
     let input_path = work_dir.join("compton.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     ComptonInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -184,101 +196,56 @@ fn calculate_profile(input: &ComptonInput, cache: &JzzpDatData) -> Result<Compto
     })
 }
 
+// Compare the actual FEFF representations. Keep a valid cache if optional
+// regeneration fails, but require a successful repair for an invalid cache.
+fn refresh_output<T>(
+    name: &str,
+    cached: Result<T>,
+    generated: Result<T>,
+    render: fn(&T) -> refeff_io::Result<String>,
+) -> Result<(T, bool)> {
+    match cached {
+        Err(error) => {
+            let data = generated.with_context(|| format!(
+                "failed to recover malformed {name} from RHORRP source handoff after cache read failed: {error:#}"
+            ))?;
+            Ok((data, true))
+        }
+        Ok(cache) => match generated {
+            Ok(data) if render(&cache)? != render(&data)? => Ok((data, true)),
+            _ => Ok((cache, false)),
+        },
+    }
+}
+
 fn read_or_generate_jzzp(
     work_dir: &Path,
     input: &ComptonInput,
-    rhorrp_source: &mut Option<rhorrp::TableDensitySource>,
+    source: Option<&rhorrp::TableDensitySource>,
 ) -> Result<(JzzpDatData, bool)> {
-    let cache_path = work_dir.join("jzzp.dat");
-    if !input.switches.force_recalc_jzzp && cache_path.is_file() {
-        let cache = match read_cached_jzzp(work_dir) {
-            Ok(cache) => cache,
-            Err(error) => {
-                return Ok((
-                    recover_malformed_jzzp_from_source_handoff(
-                        work_dir,
-                        input,
-                        rhorrp_source,
-                        error,
-                    )?,
-                    true,
-                ));
-            }
-        };
-        match validate_cache_matches_input(input, &cache) {
-            Ok(()) => {
-                return regenerate_stale_jzzp_from_source_handoff(
-                    work_dir,
-                    input,
-                    rhorrp_source,
-                    cache,
-                );
-            }
-            Err(_) if rhorrp::has_rhorrp_density_callback_source(work_dir) => {
-                let source = load_rhorrp_source(work_dir, rhorrp_source)?;
-                return Ok((generate_jzzp(input, source)?, true));
-            }
-            Err(error) => return Err(error),
+    if input.switches.force_recalc_jzzp || !work_dir.join("jzzp.dat").is_artifact() {
+        if let Some(source) = source {
+            return Ok((generate_jzzp(input, source)?, true));
+        }
+        if input.switches.force_recalc_jzzp {
+            bail!(
+                "COMPTON forced jzzp.dat recalculation requires RHORRP density callback handoff files"
+            );
         }
     }
-
-    if rhorrp::has_rhorrp_density_callback_source(work_dir) {
-        let source = load_rhorrp_source(work_dir, rhorrp_source)?;
-        Ok((generate_jzzp(input, source)?, true))
-    } else if input.switches.force_recalc_jzzp {
-        bail!(
-            "COMPTON forced jzzp.dat recalculation requires RHORRP density callback handoff files"
-        )
-    } else {
-        Ok((read_cached_jzzp(work_dir)?, false))
+    let cache = read_cached_jzzp(work_dir).and_then(|cache| {
+        validate_cache_matches_input(input, &cache)?;
+        Ok(cache)
+    });
+    match source {
+        None => Ok((cache?, false)),
+        Some(source) => refresh_output(
+            "jzzp.dat",
+            cache,
+            generate_jzzp(input, source),
+            jzzp_dat_string,
+        ),
     }
-}
-
-fn regenerate_stale_jzzp_from_source_handoff(
-    work_dir: &Path,
-    input: &ComptonInput,
-    rhorrp_source: &mut Option<rhorrp::TableDensitySource>,
-    cache: JzzpDatData,
-) -> Result<(JzzpDatData, bool)> {
-    if !rhorrp::has_rhorrp_density_callback_source(work_dir) {
-        return Ok((cache, false));
-    }
-
-    let source = match load_rhorrp_source(work_dir, rhorrp_source) {
-        Ok(source) => source,
-        Err(_) => return Ok((cache, false)),
-    };
-    let generated = match generate_jzzp(input, source) {
-        Ok(generated) => generated,
-        Err(_) => return Ok((cache, false)),
-    };
-    if jzzp_dat_string(&cache)? == jzzp_dat_string(&generated)? {
-        Ok((cache, false))
-    } else {
-        Ok((generated, true))
-    }
-}
-
-fn recover_malformed_jzzp_from_source_handoff(
-    work_dir: &Path,
-    input: &ComptonInput,
-    rhorrp_source: &mut Option<rhorrp::TableDensitySource>,
-    cache_error: anyhow::Error,
-) -> Result<JzzpDatData> {
-    if !rhorrp::has_rhorrp_density_callback_source(work_dir) {
-        return Err(cache_error);
-    }
-
-    let source = load_rhorrp_source(work_dir, rhorrp_source).with_context(|| {
-        format!(
-            "failed to recover malformed jzzp.dat from RHORRP source handoff after cache read failed: {cache_error:#}"
-        )
-    })?;
-    generate_jzzp(input, source).with_context(|| {
-        format!(
-            "failed to recover malformed jzzp.dat from RHORRP source handoff after cache read failed: {cache_error:#}"
-        )
-    })
 }
 
 fn generate_jzzp(input: &ComptonInput, source: &rhorrp::TableDensitySource) -> Result<JzzpDatData> {
@@ -321,53 +288,6 @@ fn generate_rhozzp(
         header_lines: Vec::new(),
         z_prime: slice.z_prime,
         density: slice.rho,
-    })
-}
-
-fn regenerate_stale_rhozzp_from_source_handoff(
-    work_dir: &Path,
-    input: &ComptonInput,
-    rhorrp_source: &mut Option<rhorrp::TableDensitySource>,
-    cache: RhozzpDatData,
-) -> Result<RhozzpDatData> {
-    if !rhorrp::has_rhorrp_density_callback_source(work_dir) {
-        return Ok(cache);
-    }
-
-    let source = match load_rhorrp_source(work_dir, rhorrp_source) {
-        Ok(source) => source,
-        Err(_) => return Ok(cache),
-    };
-    let generated = match generate_rhozzp(input, source) {
-        Ok(generated) => generated,
-        Err(_) => return Ok(cache),
-    };
-    if rhozzp_dat_string(&cache)? == rhozzp_dat_string(&generated)? {
-        Ok(cache)
-    } else {
-        Ok(generated)
-    }
-}
-
-fn recover_malformed_rhozzp_from_source_handoff(
-    work_dir: &Path,
-    input: &ComptonInput,
-    rhorrp_source: &mut Option<rhorrp::TableDensitySource>,
-    cache_error: anyhow::Error,
-) -> Result<RhozzpDatData> {
-    if !rhorrp::has_rhorrp_density_callback_source(work_dir) {
-        return Err(cache_error);
-    }
-
-    let source = load_rhorrp_source(work_dir, rhorrp_source).with_context(|| {
-        format!(
-            "failed to recover malformed rhozzp.dat from RHORRP source handoff after cache read failed: {cache_error:#}"
-        )
-    })?;
-    generate_rhozzp(input, source).with_context(|| {
-        format!(
-            "failed to recover malformed rhozzp.dat from RHORRP source handoff after cache read failed: {cache_error:#}"
-        )
     })
 }
 
@@ -431,18 +351,6 @@ fn native_compton_grid(input: CoreComptonGridInput) -> Result<CoreComptonGrid> {
     Ok(grid)
 }
 
-fn load_rhorrp_source<'a>(
-    work_dir: &Path,
-    source: &'a mut Option<rhorrp::TableDensitySource>,
-) -> Result<&'a rhorrp::TableDensitySource> {
-    if source.is_none() {
-        *source = Some(rhorrp::read_rhorrp_density_callback_source(work_dir)?);
-    }
-    source
-        .as_ref()
-        .context("missing RHORRP density callback source after loading")
-}
-
 fn chemical_potential_override_hartree(input: &ComptonInput) -> Result<Option<f64>> {
     if !input.chemical_potential.enabled {
         return Ok(None);
@@ -489,7 +397,7 @@ fn write_or_generate_module_log(
     input: &ComptonInput,
     jzzp_log_mode: JzzpLogMode,
 ) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_module_log(path, &generated_compton_module_log(input, jzzp_log_mode))

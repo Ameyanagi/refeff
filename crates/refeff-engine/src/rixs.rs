@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -67,7 +68,7 @@ pub(crate) fn prepare_two_edge_handoffs(input_path: &Path, work_dir: &Path) -> R
     if !rixs_enabled(&input) || input.switches.skip_calc {
         return Ok(0);
     }
-    if work_dir.join("rixsET.dat").is_file() {
+    if work_dir.join("rixsET.dat").is_artifact() {
         return Ok(0);
     }
 
@@ -76,7 +77,10 @@ pub(crate) fn prepare_two_edge_handoffs(input_path: &Path, work_dir: &Path) -> R
         .flat_map(|(_, first, second)| [work_dir.join(first), work_dir.join(second)])
         .chain(std::iter::once(work_dir.join("xsect_2.dat")))
         .collect::<Vec<_>>();
-    let explicit_count = explicit_paths.iter().filter(|path| path.is_file()).count();
+    let explicit_count = explicit_paths
+        .iter()
+        .filter(|path| path.is_artifact())
+        .count();
     if explicit_count == explicit_paths.len() {
         return Ok(0);
     }
@@ -89,7 +93,7 @@ pub(crate) fn prepare_two_edge_handoffs(input_path: &Path, work_dir: &Path) -> R
         return Ok(0);
     }
 
-    let source = std::fs::read_to_string(input_path)
+    let source = refeff_io::fs::read_to_string(input_path)
         .with_context(|| format!("failed to read RIXS source input {}", input_path.display()))?;
     let incident_edge = &input.edges[0];
     let final_edge = &input.edges[1];
@@ -105,18 +109,18 @@ pub(crate) fn prepare_two_edge_handoffs(input_path: &Path, work_dir: &Path) -> R
 
     for (source_name, _, _) in RIXS_EXPLICIT_EDGE_HANDOFFS {
         ensure!(
-            first_dir.join(source_name).is_file(),
+            first_dir.join(source_name).is_artifact(),
             "RIXS incident-edge calculation did not produce {}",
             first_dir.join(source_name).display()
         );
         ensure!(
-            second_dir.join(source_name).is_file(),
+            second_dir.join(source_name).is_artifact(),
             "RIXS final-edge calculation did not produce {}",
             second_dir.join(source_name).display()
         );
     }
     ensure!(
-        second_dir.join("xsect.dat").is_file(),
+        second_dir.join("xsect.dat").is_artifact(),
         "RIXS final-edge calculation did not produce {}",
         second_dir.join("xsect.dat").display()
     );
@@ -144,7 +148,7 @@ pub(crate) fn prepare_two_edge_handoffs(input_path: &Path, work_dir: &Path) -> R
         &mut staged,
     )?;
     for (staged_path, destination) in &staged {
-        std::fs::rename(staged_path, destination).with_context(|| {
+        refeff_io::fs::rename(staged_path, destination).with_context(|| {
             format!(
                 "failed to publish RIXS handoff {} as {}",
                 staged_path.display(),
@@ -162,7 +166,7 @@ fn write_rixs_edges_if_needed(
     second_dir: &Path,
 ) -> Result<()> {
     let path = work_dir.join("edges.dat");
-    if !input.switches.read_poles || path.is_file() {
+    if !input.switches.read_poles || path.is_artifact() {
         return Ok(());
     }
     let incident_path = first_dir.join("xsect.dat");
@@ -214,7 +218,7 @@ fn write_rixs_edges_if_needed(
 }
 
 fn recover_edge_wscrn_if_needed(edge_dir: &Path, zero_grid_source: Option<&Path>) -> Result<()> {
-    if edge_dir.join("wscrn.dat").is_file() {
+    if edge_dir.join("wscrn.dat").is_artifact() {
         return Ok(());
     }
     screen::recover_wscrn_from_vtot_and_apot_in_dir(edge_dir).with_context(|| {
@@ -223,7 +227,7 @@ fn recover_edge_wscrn_if_needed(edge_dir: &Path, zero_grid_source: Option<&Path>
             edge_dir.display()
         )
     })?;
-    if edge_dir.join("wscrn.dat").is_file() {
+    if edge_dir.join("wscrn.dat").is_artifact() {
         return Ok(());
     }
     let Some(zero_grid_source) = zero_grid_source else {
@@ -250,11 +254,11 @@ fn run_rixs_edge_pipeline(
     calculation_edge: &str,
     output_dir: &Path,
 ) -> Result<()> {
-    std::fs::create_dir_all(output_dir)
+    refeff_io::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let derived_input = rixs_edge_input_string(source, incident_edge, calculation_edge)?;
     let derived_path = output_dir.join("feff.inp");
-    std::fs::write(&derived_path, derived_input)
+    refeff_io::fs::write(&derived_path, derived_input)
         .with_context(|| format!("failed to write {}", derived_path.display()))?;
     crate::execute_rixs_edge_pipeline(&derived_path, output_dir).with_context(|| {
         format!(
@@ -338,7 +342,7 @@ fn stage_rixs_handoff_copy(
 ) -> Result<()> {
     let destination = work_dir.join(destination_name);
     let temporary = work_dir.join(format!(".{destination_name}.rixs-tmp"));
-    std::fs::copy(source, &temporary).with_context(|| {
+    refeff_io::fs::copy(source, &temporary).with_context(|| {
         format!(
             "failed to stage RIXS handoff {} as {}",
             source.display(),
@@ -355,15 +359,15 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
     if has_cached_rixs_output(work_dir)? {
         return run_in_dir(work_dir);
     }
-    if has_supported_solver_handoff(work_dir)? {
-        return run_supported_solver_handoff_in_dir(work_dir);
+    if let Some(solver) = prepare_solver_handoff(work_dir)? {
+        return Ok(solver.publish(work_dir)?.0);
     }
     run_in_dir(work_dir)
 }
 
 /// Whether a FEFF RIXS run can be satisfied from existing spectrum caches.
 pub(crate) fn has_cached_rixs_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("rixs.inp").is_file() {
+    if !work_dir.join("rixs.inp").is_artifact() {
         return Ok(false);
     }
     let outputs = cached_output_paths(work_dir)?;
@@ -379,7 +383,7 @@ pub(crate) fn has_cached_rixs_output(work_dir: &Path) -> Result<bool> {
     if input.switches.skip_calc {
         return can_run_skip_calc_from_cached_map(work_dir, &input);
     }
-    if validate_declared_rixs_solver_handoffs(work_dir, &input).is_err() {
+    if declared_rixs_solver_handoffs(work_dir, &input).is_err() {
         return Ok(false);
     }
     Ok(can_use_cached_rixs_output(work_dir, &input, &outputs))
@@ -387,7 +391,7 @@ pub(crate) fn has_cached_rixs_output(work_dir: &Path) -> Result<bool> {
 
 fn can_run_skip_calc_from_cached_map(work_dir: &Path, input: &RixsInput) -> Result<bool> {
     let map_path = work_dir.join("rixsET.dat");
-    if !map_path.is_file() {
+    if !map_path.is_artifact() {
         return Ok(false);
     }
 
@@ -421,7 +425,7 @@ fn skip_calc_satellite_source_is_usable(
     input: &RixsInput,
     edges: RixsSkipCalcEdgeOffsets,
 ) -> bool {
-    if !input.switches.mbconv || !work_dir.join("XES").join("xmu.dat").is_file() {
+    if !input.switches.mbconv || !work_dir.join("XES").join("xmu.dat").is_artifact() {
         return true;
     }
     skip_calc_satellite_outputs(work_dir, map, input.energy_window, edges, input.xmu).is_ok()
@@ -462,62 +466,22 @@ fn prepare_cached_rixs_output(
     prepare_module_log_cache(work_dir)
 }
 
-/// Whether partial RIXS source state can be parsed and validated before full
-/// spectrum generation is available.
-pub(crate) fn has_supported_solver_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("rixs.inp").is_file() {
-        return Ok(false);
+/// Called after cache discovery. Building the handoff also evaluates
+/// the spectrum when all sources are present. Retain that result until
+/// publication instead of repeating the calculation to check readiness.
+pub(crate) fn prepare_solver_handoff(work_dir: &Path) -> Result<Option<RixsSolverHandoffBundle>> {
+    if !work_dir.join("rixs.inp").is_artifact() || !has_rixs_solver_handoff_files(work_dir) {
+        return Ok(None);
     }
-    if !has_rixs_solver_handoff_files(work_dir) {
-        return Ok(false);
-    }
-    if has_cached_rixs_output(work_dir)? {
-        return Ok(false);
-    }
-
     let Ok(input) = read_input(work_dir) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !rixs_enabled(&input) || input.switches.skip_calc {
-        return Ok(false);
+        return Ok(None);
     }
-
-    let bundle = match build_optional_rixs_solver_handoffs(work_dir, &input) {
-        Ok(bundle) => bundle,
-        Err(_) => return Ok(false),
-    };
-    let _raw_solver_ready = bundle.has_raw_solver_inputs();
-    Ok(true)
-}
-
-/// Validate or write Rust-backed RIXS solver handoff outputs.
-///
-/// Complete source-backed handoff bundles write the RIXS map/line outputs,
-/// including optional satellite outputs. Partial bundles still stop before the
-/// remaining solver boundary, preserving validation-only handoff reporting for
-/// incomplete source state.
-pub(crate) fn run_supported_solver_handoff_in_dir(work_dir: &Path) -> Result<usize> {
-    let input = read_input(work_dir)?;
-    if !rixs_enabled(&input) || input.switches.skip_calc {
-        return Ok(0);
-    }
-    if !has_rixs_solver_handoff_files(work_dir) {
-        return Ok(0);
-    }
-    if has_cached_rixs_output(work_dir)? {
-        return Ok(0);
-    }
-
-    let bundle = match build_optional_rixs_solver_handoffs(work_dir, &input) {
-        Ok(bundle) => bundle,
-        Err(_) => return Ok(0),
-    };
-    match write_optional_rixs_source_outputs(work_dir, &bundle) {
-        Ok(Some(written)) => return Ok(written),
-        Ok(None) => {}
-        Err(_) => return Ok(0),
-    }
-    Ok(rixs_solver_handoff_file_count(work_dir))
+    // Discovery can decline a malformed optional handoff. An explicit
+    // RIXS invocation reports the underlying error through run_in_dir.
+    Ok(build_optional_rixs_solver_handoffs(work_dir, &input).ok())
 }
 
 /// Run the FEFF RIXS path from cached spectra or complete source handoffs.
@@ -540,25 +504,28 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let outputs = if input.switches.skip_calc {
         run_skip_calc_from_cached_map(work_dir)?
     } else {
-        validate_declared_rixs_solver_handoffs(work_dir, &input)?;
+        // Reading the declared solver inputs can compute a complete
+        // spectrum. Keep it for publication if the cache needs filling.
+        let declared = declared_rixs_solver_handoffs(work_dir, &input)?;
         let outputs = cached_output_paths(work_dir)?;
-        let cached_output_usable =
-            !outputs.is_empty() && can_use_cached_rixs_output(work_dir, &input, &outputs);
-        let source_outputs_preferred =
-            cached_output_usable && source_outputs_should_fill_partial_cache(work_dir, &input);
-        if source_outputs_preferred
-            && let Ok(bundle) = build_optional_rixs_solver_handoffs(work_dir, &input)
-            && let Some(written) = write_optional_rixs_source_outputs(work_dir, &bundle)?
+        if outputs.is_empty()
+            || declared.is_some()
+            || has_recoverable_shared_wscrn_handoff(work_dir)
         {
-            return Ok(written);
-        }
-        if outputs.is_empty() || (!cached_output_usable && has_rixs_solver_handoff_files(work_dir))
-        {
-            let bundle = build_optional_rixs_solver_handoffs(work_dir, &input)?;
-            if let Some(written) = write_optional_rixs_source_outputs(work_dir, &bundle)? {
+            let handoffs = || match declared {
+                Some(bundle) => Ok(bundle),
+                None => build_optional_rixs_solver_handoffs(work_dir, &input),
+            };
+            if outputs.is_empty() || !can_use_cached_rixs_output(work_dir, &input, &outputs) {
+                return write_optional_rixs_source_outputs(work_dir, &handoffs()?)?
+                    .context(RIXS_SOURCE_REQUIREMENT_ERROR);
+            }
+            if source_outputs_should_fill_partial_cache(work_dir, &input)
+                && let Ok(bundle) = handoffs()
+                && let Some(written) = write_optional_rixs_source_outputs(work_dir, &bundle)?
+            {
                 return Ok(written);
             }
-            bail!(RIXS_SOURCE_REQUIREMENT_ERROR);
         }
         let source_outputs_written =
             write_missing_final_outputs_from_cached_rixs_maps(work_dir, &input)?
@@ -580,13 +547,9 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 }
 
 fn source_outputs_should_fill_partial_cache(work_dir: &Path, input: &RixsInput) -> bool {
-    if !has_rixs_solver_handoff_files(work_dir) {
-        return false;
-    }
-
     !source_final_outputs_are_usable(work_dir, regular_final_output_names())
         || (input.switches.mbconv
-            && work_dir.join("XES").join("xmu.dat").is_file()
+            && work_dir.join("XES").join("xmu.dat").is_artifact()
             && !source_final_outputs_are_usable(work_dir, satellite_final_output_names()))
 }
 
@@ -602,24 +565,24 @@ fn has_rixs_solver_handoff_files(work_dir: &Path) -> bool {
 fn has_declared_rixs_solver_handoff_files(work_dir: &Path) -> bool {
     RIXS_SOLVER_HANDOFF_FILES
         .iter()
-        .any(|name| work_dir.join(name).is_file())
+        .any(|name| work_dir.join(name).is_artifact())
 }
 
 fn has_recoverable_shared_wscrn_handoff(work_dir: &Path) -> bool {
-    !work_dir.join("wscrn_1.dat").is_file()
+    !work_dir.join("wscrn_1.dat").is_artifact()
         && screen::has_recoverable_wscrn_from_vtot_and_apot_in_dir(work_dir)
 }
 
 fn rixs_solver_handoff_file_count(work_dir: &Path) -> usize {
     RIXS_SOLVER_HANDOFF_FILES
         .iter()
-        .filter(|name| work_dir.join(name).is_file())
+        .filter(|name| work_dir.join(name).is_artifact())
         .count()
 }
 
 fn read_input(work_dir: &Path) -> Result<RixsInput> {
     let input_path = work_dir.join("rixs.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     RixsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -848,15 +811,17 @@ fn resolve_rixs_edge_pair<T: Clone>(
     }
 }
 
-fn validate_declared_rixs_solver_handoffs(work_dir: &Path, input: &RixsInput) -> Result<()> {
-    if has_declared_rixs_solver_handoff_files(work_dir) {
-        build_optional_rixs_solver_handoffs(work_dir, input)?;
-    }
-    Ok(())
+fn declared_rixs_solver_handoffs(
+    work_dir: &Path,
+    input: &RixsInput,
+) -> Result<Option<RixsSolverHandoffBundle>> {
+    has_declared_rixs_solver_handoff_files(work_dir)
+        .then(|| build_optional_rixs_solver_handoffs(work_dir, input))
+        .transpose()
 }
 
 #[derive(Debug)]
-struct RixsSolverHandoffBundle {
+pub(crate) struct RixsSolverHandoffBundle {
     global: Option<GlobalInput>,
     incident_phase: Option<PhaseBinRixsHandoff>,
     final_phase: Option<PhaseBinRixsHandoff>,
@@ -883,6 +848,14 @@ struct RixsSolverHandoffBundle {
 }
 
 impl RixsSolverHandoffBundle {
+    /// Report completion only for a full solver run with published spectra.
+    pub(crate) fn publish(&self, work_dir: &Path) -> Result<(usize, bool)> {
+        if let Some(count) = write_optional_rixs_source_outputs(work_dir, self)? {
+            return Ok((count, self.has_raw_solver_inputs()));
+        }
+        Ok((rixs_solver_handoff_file_count(work_dir), false))
+    }
+
     fn has_raw_solver_inputs(&self) -> bool {
         self.global.is_some()
             && self.incident_phase.is_some()
@@ -910,12 +883,12 @@ impl RixsSolverHandoffBundle {
 }
 
 fn recover_shared_wscrn_handoff_if_needed(work_dir: &Path) -> Result<()> {
-    if work_dir.join("wscrn_1.dat").is_file() {
+    if work_dir.join("wscrn_1.dat").is_artifact() {
         return Ok(());
     }
 
     let shared_path = work_dir.join("wscrn.dat");
-    if shared_path.is_file()
+    if shared_path.is_artifact()
         && let Ok(cached) = read_wscrn_dat(&shared_path)
     {
         if let Ok(Some(generated)) = screen::generated_wscrn_from_vtot_and_apot_in_dir(work_dir)
@@ -964,7 +937,7 @@ fn read_optional_rixs_phase_handoff(
     name: &str,
 ) -> Result<Option<PhaseBinRixsHandoff>> {
     let path = work_dir.join(name);
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -977,11 +950,11 @@ fn read_optional_rixs_phase_handoff(
 
 fn read_optional_rixs_global_input(work_dir: &Path) -> Result<Option<GlobalInput>> {
     let path = work_dir.join("global.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let global = GlobalInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1050,7 +1023,7 @@ fn read_optional_rixs_rl_handoff(
     name: &'static str,
 ) -> Result<Option<RixsRlHandoffSource>> {
     let path = work_dir.join(name);
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -1490,7 +1463,7 @@ fn read_optional_rixs_poles(
         return Ok(Some(default_poles));
     }
     let path = work_dir.join("edges.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -1659,7 +1632,7 @@ fn build_optional_rixs_satellite_outputs(
         return Ok(None);
     }
     let xes_path = work_dir.join("XES").join("xmu.dat");
-    if !xes_path.is_file() {
+    if !xes_path.is_artifact() {
         return Ok(None);
     }
     let (Some(xsect), Some(post_raw), Some(poles)) = (xsect, post_raw, poles) else {
@@ -1775,7 +1748,7 @@ fn read_optional_rixs_wscrn_handoff(
     name: &'static str,
 ) -> Result<Option<RixsWscrnHandoffSource>> {
     let path = work_dir.join(name);
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -1839,7 +1812,7 @@ fn read_optional_rixs_green_handoff(
     name: &'static str,
 ) -> Result<Option<RixsGreenHandoffSource>> {
     let path = work_dir.join(name);
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -1959,7 +1932,7 @@ fn read_optional_rixs_xsect_handoff(
     name: &'static str,
 ) -> Result<Option<RixsXsectHandoffSource>> {
     let path = work_dir.join(name);
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -2113,7 +2086,7 @@ fn can_generate_any_rixs_output_from_sources(work_dir: &Path, input: &RixsInput)
 
 fn can_derive_diagonal_line(work_dir: &Path, map_name: &str) -> Result<bool> {
     let map_path = work_dir.join(map_name);
-    if !map_path.is_file() {
+    if !map_path.is_artifact() {
         return Ok(false);
     }
     let map = read_rixs_map(&map_path)
@@ -2127,7 +2100,7 @@ fn can_derive_final_outputs(
     names: RixsFinalOutputNames,
 ) -> Result<bool> {
     let map_path = work_dir.join(names.map);
-    if !map_path.is_file() {
+    if !map_path.is_artifact() {
         return Ok(false);
     }
     let Some(edges) = read_skip_calc_edge_offsets(work_dir, input)? else {
@@ -2157,7 +2130,7 @@ fn prepare_missing_diagonal_line_output(
 ) -> Result<()> {
     let map_path = work_dir.join(map_name);
     let line_path = work_dir.join(line_name);
-    if !diagonal_line_output_needs_generation(&line_path) || !map_path.is_file() {
+    if !diagonal_line_output_needs_generation(&line_path) || !map_path.is_artifact() {
         return Ok(());
     }
 
@@ -2193,7 +2166,7 @@ fn write_missing_diagonal_line_output(
 ) -> Result<usize> {
     let map_path = work_dir.join(map_name);
     let line_path = work_dir.join(line_name);
-    if !diagonal_line_output_needs_generation(&line_path) || !map_path.is_file() {
+    if !diagonal_line_output_needs_generation(&line_path) || !map_path.is_artifact() {
         return Ok(0);
     }
 
@@ -2211,7 +2184,7 @@ fn write_missing_diagonal_line_output(
 }
 
 fn diagonal_line_output_needs_generation(path: &Path) -> bool {
-    !path.is_file() || read_rixs_line(path).is_err()
+    !path.is_artifact() || read_rixs_line(path).is_err()
 }
 
 fn write_missing_final_outputs_from_cached_rixs_maps(
@@ -2307,7 +2280,7 @@ fn prepare_missing_final_outputs_from_cached_map(
     names: RixsFinalOutputNames,
 ) -> Result<()> {
     let map_path = work_dir.join(names.map);
-    if !map_path.is_file() || final_outputs_are_usable(work_dir, names) {
+    if !map_path.is_artifact() || final_outputs_are_usable(work_dir, names) {
         return Ok(());
     }
 
@@ -2333,7 +2306,7 @@ fn write_missing_final_outputs_from_cached_map(
     names: RixsFinalOutputNames,
 ) -> Result<usize> {
     let map_path = work_dir.join(names.map);
-    if !map_path.is_file() || final_outputs_are_usable(work_dir, names) {
+    if !map_path.is_artifact() || final_outputs_are_usable(work_dir, names) {
         return Ok(0);
     }
 
@@ -2371,11 +2344,11 @@ fn source_final_outputs_are_usable(work_dir: &Path, names: RixsFinalOutputNames)
 }
 
 fn final_line_output_is_usable(path: &Path) -> bool {
-    path.is_file() && read_rixs_line(path).is_ok()
+    path.is_artifact() && read_rixs_line(path).is_ok()
 }
 
 fn final_map_output_is_usable(path: &Path) -> bool {
-    path.is_file() && read_rixs_map(path).is_ok()
+    path.is_artifact() && read_rixs_map(path).is_ok()
 }
 
 fn write_missing_final_line_output(
@@ -2407,7 +2380,7 @@ fn write_missing_final_map_output(
 fn run_skip_calc_from_cached_map(work_dir: &Path) -> Result<Vec<CachedOutputPath>> {
     let input = read_input(work_dir)?;
     let map_path = work_dir.join("rixsET.dat");
-    if !map_path.is_file() {
+    if !map_path.is_artifact() {
         bail!("RIXS SkipCalc requires cached rixsET.dat");
     }
 
@@ -2455,7 +2428,7 @@ fn read_skip_calc_edge_offsets(
         return Ok(None);
     }
     let path = work_dir.join("edges.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
 
@@ -2475,7 +2448,7 @@ fn skip_calc_satellite_outputs(
     chemical_potential_hartree: f64,
 ) -> Result<Option<refeff_io::RixsDatFromFinalSpectrum>> {
     let xes_path = work_dir.join("XES").join("xmu.dat");
-    if !xes_path.is_file() {
+    if !xes_path.is_artifact() {
         return Ok(None);
     }
 
@@ -2495,7 +2468,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 
 fn prepare_module_log_cache(work_dir: &Path) -> Result<()> {
     let path = work_dir.join("logrixs.dat");
-    if path.is_file() {
+    if path.is_artifact() {
         read_module_log_dat(&path).with_context(|| format!("failed to read {}", path.display()))?;
     }
     Ok(())
@@ -2503,11 +2476,11 @@ fn prepare_module_log_cache(work_dir: &Path) -> Result<()> {
 
 fn module_log_is_recoverable(work_dir: &Path, source_outputs_written: bool) -> bool {
     let path = work_dir.join("logrixs.dat");
-    source_outputs_written && path.is_file() && read_module_log_dat(&path).is_err()
+    source_outputs_written && path.is_artifact() && read_module_log_dat(&path).is_err()
 }
 
 fn write_or_generate_module_log(path: &Path, outputs: &[CachedOutputPath]) -> Result<usize> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_module_log(path, outputs)
@@ -2518,7 +2491,7 @@ fn write_or_recover_module_log(
     outputs: &[CachedOutputPath],
     source_outputs_written: bool,
 ) -> Result<usize> {
-    if source_outputs_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_outputs_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_module_log(path, outputs);
     }
     write_or_generate_module_log(path, outputs)
@@ -2586,15 +2559,15 @@ struct CachedOutputPath {
 
 fn cached_output_paths(work_dir: &Path) -> Result<Vec<CachedOutputPath>> {
     let mut outputs = Vec::new();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry =
             entry.with_context(|| format!("failed to read entry in {}", work_dir.display()))?;
-        let file_type = entry
-            .file_type()
+        let is_file = entry
+            .is_file()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if !file_type.is_file() {
+        if !is_file {
             continue;
         }
 
@@ -2653,10 +2626,10 @@ fn is_rixs_line_name(name: &str) -> bool {
 mod tests {
     use super::{
         RIXS_SOURCE_REQUIREMENT_ERROR, build_optional_rixs_solver_handoffs,
-        generated_rixs_module_log, has_cached_rixs_output, has_supported_solver_handoff,
+        generated_rixs_module_log, has_cached_rixs_output, prepare_solver_handoff,
         project_rixs_solver_energy_grid_from_phase, read_input, resolve_rixs_edge_pair,
         rixs_edge_input_string, rixs_solver_input, run_for_input, run_in_dir,
-        run_supported_solver_handoff_in_dir, write_rixs_edges_if_needed,
+        write_rixs_edges_if_needed,
     };
     use anyhow::{Context, Result};
     use ndarray::{Array1, Array2, Array3, Array4};
@@ -2780,7 +2753,7 @@ mod tests {
         write_wscrn_dat(temp.path().join("wscrn.dat"), &sample_rixs_wscrn_dat(4))?;
 
         assert!(!has_cached_rixs_output(temp.path())?);
-        assert!(!has_supported_solver_handoff(temp.path())?);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
         Ok(())
     }
 
@@ -2794,7 +2767,7 @@ mod tests {
         std::fs::write(temp.path().join("rixs.inp"), "not a rixs.inp handoff\n")?;
 
         assert!(!has_cached_rixs_output(temp.path())?);
-        assert!(!has_supported_solver_handoff(temp.path())?);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
 
         let error = run_in_dir(temp.path())
             .err()
@@ -2814,7 +2787,7 @@ mod tests {
         write_rixs_map(temp.path().join("rixsET.dat"), &map)?;
 
         assert!(!has_cached_rixs_output(temp.path())?);
-        assert!(!has_supported_solver_handoff(temp.path())?);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
         assert_eq!(read_rixs_map(temp.path().join("rixsET.dat"))?, map);
         assert!(!temp.path().join("herfd.dat").exists());
         assert!(!temp.path().join("logrixs.dat").exists());
@@ -2848,8 +2821,8 @@ mod tests {
             &sample_rixs_xsect_dat(3, 3),
         )?;
 
-        assert!(has_supported_solver_handoff(temp.path())?);
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 6);
         assert!(!temp.path().join("rixsET.dat").exists());
@@ -3556,8 +3529,7 @@ mod tests {
         write_phase_bin(temp.path().join("phase.bin"), &sample_rixs_phase_bin(8))?;
         std::fs::write(temp.path().join("global.inp"), "not a global input\n")?;
 
-        assert!(!has_supported_solver_handoff(temp.path())?);
-        assert_eq!(run_supported_solver_handoff_in_dir(temp.path())?, 0);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
 
         let error = run_in_dir(temp.path())
             .err()
@@ -3586,8 +3558,8 @@ mod tests {
             &sample_rixs_xsect_dat(3, 3),
         )?;
 
-        assert!(has_supported_solver_handoff(temp.path())?);
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 8);
         assert!(!temp.path().join("rixsET.dat").exists());
@@ -3615,8 +3587,8 @@ mod tests {
             &sample_zero_core_hole_apot_bin(),
         )?;
 
-        assert!(has_supported_solver_handoff(temp.path())?);
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 6);
         assert!(!temp.path().join("wscrn.dat").exists());
@@ -3645,8 +3617,8 @@ mod tests {
             &sample_rixs_xsect_dat(3, 3),
         )?;
 
-        assert!(has_supported_solver_handoff(temp.path())?);
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 11);
         assert!(read_phase_bin(temp.path().join("phase.bin")).is_err());
@@ -3661,8 +3633,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         write_rixs_input(temp.path(), true)?;
 
-        assert!(!has_supported_solver_handoff(temp.path())?);
-        assert_eq!(run_supported_solver_handoff_in_dir(temp.path())?, 0);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
         Ok(())
     }
 
@@ -3678,10 +3649,10 @@ mod tests {
         )?;
 
         assert!(!temp.path().join("wscrn.dat").exists());
-        assert!(has_supported_solver_handoff(temp.path())?);
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
         assert!(temp.path().join("wscrn.dat").exists());
 
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 1);
         let wscrn = read_wscrn_dat(temp.path().join("wscrn.dat"))?;
@@ -3717,8 +3688,7 @@ mod tests {
             &sample_zero_core_hole_apot_bin(),
         )?;
 
-        assert!(!has_supported_solver_handoff(temp.path())?);
-        assert_eq!(run_supported_solver_handoff_in_dir(temp.path())?, 0);
+        assert!(prepare_solver_handoff(temp.path())?.is_none());
         assert!(!temp.path().join("wscrn.dat").exists());
         assert!(!temp.path().join("rixsET.dat").exists());
         assert!(!temp.path().join("logrixs.dat").exists());
@@ -3933,7 +3903,8 @@ mod tests {
         )?;
 
         assert!(!temp.path().join("wscrn.dat").exists());
-        let count = run_supported_solver_handoff_in_dir(temp.path())?;
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        let count = solver.publish(temp.path())?.0;
 
         assert_eq!(count, 3);
         let wscrn = read_wscrn_dat(temp.path().join("wscrn.dat"))?;
@@ -4860,8 +4831,8 @@ mod tests {
         std::fs::write(temp.path().join("herfd.dat"), "not a RIXS line\n")?;
 
         assert!(!has_cached_rixs_output(temp.path())?);
-        assert!(has_supported_solver_handoff(temp.path())?);
-        assert_eq!(run_supported_solver_handoff_in_dir(temp.path())?, 1);
+        let solver = prepare_solver_handoff(temp.path())?.context("expected RIXS handoff")?;
+        assert_eq!(solver.publish(temp.path())?, (1, false));
 
         let error = run_in_dir(temp.path())
             .err()

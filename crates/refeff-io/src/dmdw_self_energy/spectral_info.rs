@@ -99,13 +99,13 @@ pub fn dmdw_spectral_info_string(data: &DmdwSpectralInfoData) -> Result<String> 
 /// Read FEFF `dmdw_spectral.info` from disk.
 pub fn read_dmdw_spectral_info(path: impl AsRef<Path>) -> Result<DmdwSpectralInfoData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_spectral_info(&text)
 }
 
 /// Write FEFF `dmdw_spectral.info` text to disk.
 pub fn write_dmdw_spectral_info(path: impl AsRef<Path>, data: &DmdwSpectralInfoData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_spectral_info_string(data)?)
+    crate::fs::write(path, dmdw_spectral_info_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }

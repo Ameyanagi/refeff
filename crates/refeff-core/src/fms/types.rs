@@ -1,9 +1,13 @@
 use ndarray::{
     Array2, Array3, Array4, Array5, Array6, ArrayView2, ArrayView3, ArrayView4, ArrayView5,
-    ArrayView6,
+    ArrayView6, CowArray, Ix2, Ix6,
 };
 use num_complex::Complex32;
 use refeff_linalg::LinalgError;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 use thiserror::Error;
 
 use crate::{
@@ -168,14 +172,14 @@ pub struct FmsRealSpacePlan<'a> {
     pub(super) minv: i32,
     pub(super) spin_channels: usize,
     pub(super) spin_selector: i32,
-    pub(super) atoms: &'a [FmsAtom],
+    pub(super) atoms: Cow<'a, [FmsAtom]>,
     pub(super) global_lmax: usize,
-    pub(super) spin_orbit: &'a SpinOrbitCouplingTables,
+    pub(super) spin_orbit: Cow<'a, SpinOrbitCouplingTables>,
     pub(super) direct_cutoff: f32,
-    pub(super) mean_square_displacements: ArrayView2<'a, f32>,
-    pub(super) xnlm: ArrayView2<'a, Real>,
-    pub(super) rotations: ArrayView6<'a, Complex32>,
-    pub(super) calculated_l: &'a [bool],
+    pub(super) mean_square_displacements: CowArray<'a, f32, Ix2>,
+    pub(super) xnlm: CowArray<'a, Real, Ix2>,
+    pub(super) rotations: CowArray<'a, Complex32, Ix6>,
+    pub(super) calculated_l: Cow<'a, [bool]>,
     pub(super) convergence_tolerance: f32,
     pub(super) zero_tolerance: f32,
     pub(super) full_scattering_matrix_requested: bool,
@@ -184,6 +188,75 @@ pub struct FmsRealSpacePlan<'a> {
     pub(super) retain_free_propagator: bool,
     pub(super) retain_t_matrix: bool,
     pub(super) retain_system_matrix: bool,
+    // These indices depend only on the immutable geometry, never on an
+    // energy, a phase shift, or the results of a previous calculation.
+    pub(super) repeated: Arc<super::pairs::RepeatedBlocks>,
+    pub(super) symmetry: Arc<OnceLock<Option<super::symmetry::SymmetryPlan>>>,
+}
+
+impl FmsRealSpacePlan<'_> {
+    /// Detach from borrowed geometry so the plan can be reused across
+    /// adaptive sweeps whose input views have shorter lifetimes.
+    pub fn into_owned(self) -> FmsRealSpacePlan<'static> {
+        FmsRealSpacePlan {
+            setup: self.setup,
+            minv: self.minv,
+            spin_channels: self.spin_channels,
+            spin_selector: self.spin_selector,
+            atoms: Cow::Owned(self.atoms.into_owned()),
+            global_lmax: self.global_lmax,
+            spin_orbit: Cow::Owned(self.spin_orbit.into_owned()),
+            direct_cutoff: self.direct_cutoff,
+            mean_square_displacements: self.mean_square_displacements.into_owned().into(),
+            xnlm: self.xnlm.into_owned().into(),
+            rotations: self.rotations.into_owned().into(),
+            calculated_l: Cow::Owned(self.calculated_l.into_owned()),
+            convergence_tolerance: self.convergence_tolerance,
+            zero_tolerance: self.zero_tolerance,
+            full_scattering_matrix_requested: self.full_scattering_matrix_requested,
+            retain_setup: self.retain_setup,
+            retain_pair_tables: self.retain_pair_tables,
+            retain_free_propagator: self.retain_free_propagator,
+            retain_t_matrix: self.retain_t_matrix,
+            retain_system_matrix: self.retain_system_matrix,
+            repeated: self.repeated,
+            symmetry: self.symmetry,
+        }
+    }
+
+    /// The state order and potential blocks shared by this plan's energies.
+    pub fn setup(&self) -> &FmsDriverSetup {
+        &self.setup
+    }
+
+    /// Assemble G0 without building a compact T matrix or solving a system.
+    /// Full-potential solvers can reuse the same geometry and state ordering.
+    /// Supply one wave number per spin, in the same units as the plan.
+    pub fn free_propagator(
+        &self,
+        wave_numbers: &[Complex32],
+    ) -> Result<Array2<Complex32>, FmsError> {
+        crate::execution::checkpoint()?;
+        if wave_numbers.len() != self.spin_channels {
+            return Err(FmsError::SpinChannelCountMismatch {
+                table: "ck",
+                expected: self.spin_channels,
+                actual: wave_numbers.len(),
+            });
+        }
+        let (matrix, _) = super::pairs::fms_plan_free_propagator(
+            self,
+            wave_numbers,
+            Array2::zeros((0, 0)),
+            (self.spin_channels == 1).then_some(&self.repeated),
+        )?;
+        Ok(matrix)
+    }
+
+    /// Number of wave functions in the site and angular-momentum basis.
+    pub fn state_count(&self) -> usize {
+        self.setup.state_kets.states.len()
+    }
 }
 
 /// Per-energy inputs consumed against a shared [`FmsRealSpacePlan`].

@@ -151,14 +151,14 @@ pub fn parse_axafs_dat(text: &str) -> Result<AxafsDatData> {
 /// Read FEFF `axafs.dat` text from a file.
 pub fn read_axafs_dat(path: impl AsRef<Path>) -> Result<AxafsDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_axafs_dat(&text)
 }
 
 /// Write FEFF `axafs.dat` text to a file.
 pub fn write_axafs_dat(path: impl AsRef<Path>, data: &AxafsDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, axafs_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, axafs_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn validate_axafs_dat(data: &AxafsDatData) -> Result<()> {
@@ -235,14 +235,11 @@ fn validate_finite(field: &'static str, row: usize, value: f64) -> Result<()> {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::AxafsDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::AxafsDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn default_axafs_header_lines() -> Vec<String> {

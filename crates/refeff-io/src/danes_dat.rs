@@ -133,13 +133,13 @@ pub fn parse_danes_dat(text: &str) -> Result<DanesDatData> {
 /// Write FEFF `danes.dat` text to a file.
 pub fn write_danes_dat(path: impl AsRef<Path>, data: &DanesDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, danes_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, danes_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `danes.dat` text from a file.
 pub fn read_danes_dat(path: impl AsRef<Path>) -> Result<DanesDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_danes_dat(&text)
 }
 
@@ -194,14 +194,11 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::DanesDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::DanesDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite_row(field: &'static str, value: f64, row: usize) -> Result<()> {
@@ -223,7 +220,7 @@ fn invalid_danes_dat(field: &'static str, message: impl Into<String>) -> IoError
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

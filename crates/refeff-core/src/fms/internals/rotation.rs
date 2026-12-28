@@ -79,7 +79,7 @@ pub(in crate::fms) fn copy_rotxan_small_d(
     lmax: usize,
     mmax: usize,
     dri0: &ArrayView3<'_, f32>,
-    drix: &mut Array3<Complex32>,
+    drix: &mut ndarray::ArrayViewMut3<'_, Complex32>,
 ) -> Result<(), FmsError> {
     for il in 1..=lmax + 1 {
         let mmx = (il - 1).min(mmax);
@@ -101,7 +101,7 @@ pub(in crate::fms) fn apply_rotxan_phase(
     lmax: usize,
     phi: f32,
     direction: FmsRotationDirection,
-    drix: &mut Array3<Complex32>,
+    drix: &mut ndarray::ArrayViewMut3<'_, Complex32>,
 ) -> Result<(), FmsError> {
     for il in 0..=lmax {
         for m1 in -(il as isize)..=(il as isize) {
@@ -190,31 +190,4 @@ pub(in crate::fms) fn validate_rotation_limits(lmax: usize, mmax: usize) -> Resu
         });
     }
     Ok(())
-}
-
-pub(in crate::fms) fn copy_rotation_table(
-    source: &ArrayView3<'_, Complex32>,
-    target: &mut Array6<Complex32>,
-    atom2: usize,
-    atom1: usize,
-    direction: FmsRotationDirection,
-) {
-    let branch = match direction {
-        FmsRotationDirection::Forward => 0,
-        FmsRotationDirection::Backward => 1,
-    };
-    for angular_momentum in 0..source.shape()[2] {
-        for magnetic_one in 0..source.shape()[1] {
-            for magnetic_two in 0..source.shape()[0] {
-                target[(
-                    magnetic_two,
-                    magnetic_one,
-                    angular_momentum,
-                    branch,
-                    atom2,
-                    atom1,
-                )] = source[(magnetic_two, magnetic_one, angular_momentum)];
-            }
-        }
-    }
 }

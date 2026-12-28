@@ -73,14 +73,14 @@ pub fn gtr_dat_string(data: &GtrDatData) -> Result<String> {
 /// Read FEFF `gtr.dat` text from a file.
 pub fn read_gtr_dat(path: impl AsRef<Path>) -> Result<GtrDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_gtr_dat(&text)
 }
 
 /// Write FEFF `gtr.dat` text to a file.
 pub fn write_gtr_dat(path: impl AsRef<Path>, data: &GtrDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, gtr_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, gtr_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_numeric_row(line_number: usize, line: &str) -> Result<[f64; 4]> {
@@ -136,9 +136,7 @@ fn validate_finite(field: &'static str, value: f64, row: usize) -> Result<()> {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 

@@ -1,4 +1,9 @@
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
 use super::*;
+use crate::grid::LoucksOverlapTerms;
 
 /// Overlap one FEFF potential's free-atom Coulomb potential and densities.
 ///
@@ -20,31 +25,54 @@ pub fn overlap_potential_density(
     let mut valence_density = table_column_prefix(input.valence_density, potential);
 
     let neighbors = overlap_neighbors(input)?;
-    for neighbor in neighbors {
-        let source_coulomb =
-            table_column_prefix(input.coulomb_potential, neighbor.source_potential);
-        let source_density = table_column_prefix(input.electron_density, neighbor.source_potential);
-        coulomb_potential = sum_loucks_spherical_overlap(LoucksSphericalOverlapInput {
-            neighbor_distance: neighbor.distance,
-            multiplicity: neighbor.multiplicity,
-            source: source_coulomb.view(),
-            accumulated: coulomb_potential.view(),
-        })?
-        .accumulated;
-        electron_density = sum_loucks_spherical_overlap(LoucksSphericalOverlapInput {
-            neighbor_distance: neighbor.distance,
-            multiplicity: neighbor.multiplicity,
-            source: source_density.view(),
-            accumulated: electron_density.view(),
-        })?
-        .accumulated;
-        valence_density = sum_loucks_spherical_overlap(LoucksSphericalOverlapInput {
-            neighbor_distance: neighbor.distance,
-            multiplicity: neighbor.multiplicity,
-            source: source_density.view(),
-            accumulated: valence_density.view(),
-        })?
-        .accumulated;
+    // SUMAX depends only on the free-atom source and the exact shell
+    // parameters. Bound temporary storage even for disordered geometries.
+    for batch in neighbors.chunks(256) {
+        let mut shells = Vec::new();
+        let mut indices = HashMap::new();
+        let order = batch
+            .iter()
+            .map(|&neighbor| {
+                let key = (
+                    neighbor.source_potential,
+                    neighbor.distance.to_bits(),
+                    neighbor.multiplicity.to_bits(),
+                );
+                *indices.entry(key).or_insert_with(|| {
+                    shells.push(neighbor);
+                    shells.len() - 1
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let terms = shells
+            .par_iter()
+            .map(|neighbor| {
+                let integrate = |values: ArrayView2<'_, Real>| {
+                    LoucksOverlapTerms::new(
+                        values.column(neighbor.source_potential).slice_axis(
+                            ndarray::Axis(0),
+                            ndarray::Slice::from(..OVRLP_DENSITY_POINTS),
+                        ),
+                        neighbor.distance,
+                        neighbor.multiplicity,
+                    )
+                };
+                Ok::<_, GridError>((
+                    integrate(input.coulomb_potential)?,
+                    integrate(input.electron_density)?,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        // Keep FEFF's addition order, including repeated atoms. Both edens
+        // and edenvl receive the same rho term from different starting values.
+        for index in order {
+            let (coulomb, density) = terms[index].as_ref().map_err(|&error| error)?;
+            coulomb.add_to(&mut coulomb_potential)?;
+            density.add_to(&mut electron_density)?;
+            density.add_to(&mut valence_density)?;
+        }
     }
 
     let norman_atomic_number = input.atomic_numbers[potential].max(1);

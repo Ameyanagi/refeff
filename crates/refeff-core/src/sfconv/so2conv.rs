@@ -1,5 +1,7 @@
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2, Array3, ArrayView1, Axis};
+use rayon::prelude::*;
 
+use super::plasma::validated_poles;
 use super::support::*;
 use super::*;
 
@@ -550,31 +552,28 @@ pub fn sfconv_so2conv_unbroadened_self_energy_sample(
 ) -> Result<Real, SfconvError> {
     validate_so2conv_self_energy_sample_input(input)?;
 
-    let pole_sum = (1..=input.pole_count).try_fold(0.0, |accumulator, pole_index| {
-        let pole = sfconv_select_pole(
-            pole_index,
-            input.pole_energy,
-            input.pole_weight,
-            input.pole_broadening,
-        )?;
-        let context = SfconvSelfEnergyContext {
-            fermi_energy: input.material.fermi_energy,
-            fermi_momentum: input.material.fermi_momentum,
-            plasma_frequency: input.material.plasma_frequency,
-            pole_energy: pole.energy,
-            quasiparticle_energy: input.quasiparticle_energy,
-            photoelectron_momentum: input.photoelectron_momentum,
-            accuracy: input.material.accuracy,
-            pole_broadening: pole.broadening,
-            dispersion_parameter: input.material.dispersion_parameter,
-            include_below_fermi: input.include_below_fermi,
-        };
-        let self_energy = sfconv_real_self_energy(input.energy, context)?.value;
-        finite_result(
-            "so2conv weighted self energy",
-            accumulator + pole.weight * self_energy,
-        )
-    })?;
+    let poles = validated_poles(input.pole_energy, input.pole_weight, input.pole_broadening)?;
+    let pole_sum = poles
+        .take(input.pole_count)
+        .try_fold(0.0, |accumulator, pole| {
+            let context = SfconvSelfEnergyContext {
+                fermi_energy: input.material.fermi_energy,
+                fermi_momentum: input.material.fermi_momentum,
+                plasma_frequency: input.material.plasma_frequency,
+                pole_energy: pole.energy,
+                quasiparticle_energy: input.quasiparticle_energy,
+                photoelectron_momentum: input.photoelectron_momentum,
+                accuracy: input.material.accuracy,
+                pole_broadening: pole.broadening,
+                dispersion_parameter: input.material.dispersion_parameter,
+                include_below_fermi: input.include_below_fermi,
+            };
+            let self_energy = sfconv_real_self_energy(input.energy, context)?.value;
+            finite_result(
+                "so2conv weighted self energy",
+                accumulator + pole.weight * self_energy,
+            )
+        })?;
     let exchange =
         sfconv_free_electron_exchange(input.photoelectron_momentum, input.material.fermi_momentum)?;
     finite_result("so2conv unbroadened self energy", pole_sum + exchange)
@@ -604,31 +603,28 @@ pub fn sfconv_so2conv_broadened_self_energy_sample(
 ) -> Result<Real, SfconvError> {
     validate_so2conv_self_energy_sample_input(input)?;
 
-    let pole_sum = (1..=input.pole_count).try_fold(0.0, |accumulator, pole_index| {
-        let pole = sfconv_select_pole(
-            pole_index,
-            input.pole_energy,
-            input.pole_weight,
-            input.pole_broadening,
-        )?;
-        let context = SfconvSelfEnergyContext {
-            fermi_energy: input.material.fermi_energy,
-            fermi_momentum: input.material.fermi_momentum,
-            plasma_frequency: input.material.plasma_frequency,
-            pole_energy: pole.energy,
-            quasiparticle_energy: input.quasiparticle_energy,
-            photoelectron_momentum: input.photoelectron_momentum,
-            accuracy: input.material.accuracy,
-            pole_broadening: pole.broadening,
-            dispersion_parameter: input.material.dispersion_parameter,
-            include_below_fermi: input.include_below_fermi,
-        };
-        let self_energy = sfconv_broadened_self_energy(input.energy, context)?.real;
-        finite_result(
-            "so2conv broadened weighted self energy",
-            accumulator + pole.weight * self_energy,
-        )
-    })?;
+    let poles = validated_poles(input.pole_energy, input.pole_weight, input.pole_broadening)?;
+    let pole_sum = poles
+        .take(input.pole_count)
+        .try_fold(0.0, |accumulator, pole| {
+            let context = SfconvSelfEnergyContext {
+                fermi_energy: input.material.fermi_energy,
+                fermi_momentum: input.material.fermi_momentum,
+                plasma_frequency: input.material.plasma_frequency,
+                pole_energy: pole.energy,
+                quasiparticle_energy: input.quasiparticle_energy,
+                photoelectron_momentum: input.photoelectron_momentum,
+                accuracy: input.material.accuracy,
+                pole_broadening: pole.broadening,
+                dispersion_parameter: input.material.dispersion_parameter,
+                include_below_fermi: input.include_below_fermi,
+            };
+            let self_energy = sfconv_broadened_self_energy(input.energy, context)?.real;
+            finite_result(
+                "so2conv broadened weighted self energy",
+                accumulator + pole.weight * self_energy,
+            )
+        })?;
     let exchange =
         sfconv_free_electron_exchange(input.photoelectron_momentum, input.material.fermi_momentum)?;
     finite_result("so2conv broadened self energy", pole_sum + exchange)
@@ -674,19 +670,23 @@ pub fn sfconv_so2conv_specfunct_grid(
     )?
     .real;
 
-    for (momentum_index, &momentum) in input.momentum_grid.iter().enumerate() {
-        let row = so2conv_specfunct_row(input, momentum, fermi_self_energy)?;
-        for column in 0..8 {
-            spectral_info[(momentum_index, column)] = row.spectral_info[column];
-            weights[(momentum_index, column)] = row.weights[column];
-            for point in 0..SFCONV_MKSPECTF_GRID_LEN {
-                spectral_function[(momentum_index, column, point)] =
-                    row.spectral_function[(column, point)];
-            }
-        }
-        for point in 0..SFCONV_MKSPECTF_GRID_LEN {
-            energy_grid[(momentum_index, point)] = row.energy[point];
-        }
+    // Momentum rows share only the Fermi energy. Keep the pole sums
+    // and adaptive quadrature serial within a row and publish results
+    // (including the first error) in input order.
+    let rows = (0..momentum_count)
+        .into_par_iter()
+        .map(|i| so2conv_specfunct_row(input, input.momentum_grid[i], fermi_self_energy))
+        .collect::<Vec<_>>();
+    for (i, row) in rows.into_iter().enumerate() {
+        let row = row?;
+        spectral_info
+            .row_mut(i)
+            .assign(&ArrayView1::from(&row.spectral_info));
+        weights.row_mut(i).assign(&row.weights);
+        spectral_function
+            .index_axis_mut(Axis(0), i)
+            .assign(&row.spectral_function);
+        energy_grid.row_mut(i).assign(&row.energy);
     }
 
     Ok(SfconvSo2convSpecfunctGrid {
@@ -885,13 +885,8 @@ fn so2conv_weighted_broadened_self_energy(
     let mut real_derivative = 0.0;
     let mut imaginary_derivative = 0.0;
 
-    for pole_index in 1..=input.pole_count {
-        let pole = sfconv_select_pole(
-            pole_index,
-            input.pole_energy,
-            input.pole_weight,
-            input.pole_broadening,
-        )?;
+    let poles = validated_poles(input.pole_energy, input.pole_weight, input.pole_broadening)?;
+    for pole in poles.take(input.pole_count) {
         let context = SfconvSelfEnergyContext {
             fermi_energy: input.material.fermi_energy,
             fermi_momentum: input.material.fermi_momentum,
@@ -966,11 +961,11 @@ fn so2conv_beta_zero(
 
 fn build_so2conv_self_energy_grid(
     input: SfconvSo2convSelfEnergyGridInput<'_>,
-    sample: impl Fn(SfconvSo2convSelfEnergySampleInput<'_>) -> Result<Real, SfconvError>,
+    sample: impl Fn(SfconvSo2convSelfEnergySampleInput<'_>) -> Result<Real, SfconvError> + Sync,
 ) -> Result<SfconvSo2convSelfEnergyGrid, SfconvError> {
     validate_so2conv_self_energy_grid_input(input)?;
 
-    let fermi_self_energy = sample(SfconvSo2convSelfEnergySampleInput {
+    let reference = SfconvSo2convSelfEnergySampleInput {
         material: input.material,
         energy: 0.0,
         quasiparticle_energy: input.material.fermi_energy,
@@ -980,47 +975,46 @@ fn build_so2conv_self_energy_grid(
         pole_weight: input.pole_weight,
         pole_broadening: input.pole_broadening,
         include_below_fermi: input.include_below_fermi,
-    })?;
+    };
+    let fermi_self_energy = sample(reference)?;
 
+    // The pole sum and adaptive integrations stay in FEFF order per row.
+    // Publish results in momentum order, including the first failing row.
     let len = input.momentum.len();
-    let mut kinetic_energy = Array1::<Real>::zeros(len);
-    let mut zero_order_momentum = Array1::<Real>::zeros(len);
-    let mut self_energy = Array1::<Real>::zeros(len);
-
-    for row in 0..len {
-        let momentum = input.momentum[row];
-        let energy = if momentum >= 0.0 {
-            momentum.powi(2) / 2.0 + input.chemical_potential
-        } else {
-            -momentum.powi(2) / 2.0 + input.chemical_potential
-        };
-        kinetic_energy[row] = finite_result("so2conv self-energy kinetic energy", energy)?;
-        if energy >= 0.0 {
+    let rows = (0..len)
+        .into_par_iter()
+        .map(|row| -> Result<_, SfconvError> {
+            let momentum = input.momentum[row];
+            let energy = if momentum >= 0.0 {
+                momentum.powi(2) / 2.0 + input.chemical_potential
+            } else {
+                -momentum.powi(2) / 2.0 + input.chemical_potential
+            };
+            finite_result("so2conv self-energy kinetic energy", energy)?;
+            if energy < 0.0 {
+                return Ok((energy, 0.0, 0.0));
+            }
             let row_momentum = checked_sqrt(
                 "so2conv self-energy zero-order momentum",
                 input.material.fermi_momentum.powi(2) + 2.0 * (energy - input.fermi_level),
             )?;
-            zero_order_momentum[row] = row_momentum;
-            self_energy[row] = sample(SfconvSo2convSelfEnergySampleInput {
-                material: input.material,
-                energy: 0.0,
-                quasiparticle_energy: energy,
-                photoelectron_momentum: row_momentum,
-                pole_count: input.pole_count,
-                pole_energy: input.pole_energy,
-                pole_weight: input.pole_weight,
-                pole_broadening: input.pole_broadening,
-                include_below_fermi: input.include_below_fermi,
-            })?;
-        }
+            let mut point = reference;
+            point.quasiparticle_energy = energy;
+            point.photoelectron_momentum = row_momentum;
+            let value = sample(point)?;
+            Ok((energy, row_momentum, value))
+        })
+        .collect::<Vec<_>>();
+    let mut kinetic_energy = Array1::zeros(len);
+    let mut zero_order_momentum = Array1::zeros(len);
+    let mut self_energy = Array1::zeros(len);
+    for (index, row) in rows.into_iter().enumerate() {
+        (
+            kinetic_energy[index],
+            zero_order_momentum[index],
+            self_energy[index],
+        ) = row?;
     }
-
-    validate_finite_array("so2conv self-energy kinetic energy", kinetic_energy.view())?;
-    validate_finite_array(
-        "so2conv self-energy zero-order momentum",
-        zero_order_momentum.view(),
-    )?;
-    validate_finite_array("so2conv self-energy", self_energy.view())?;
     Ok(SfconvSo2convSelfEnergyGrid {
         kinetic_energy,
         zero_order_momentum,

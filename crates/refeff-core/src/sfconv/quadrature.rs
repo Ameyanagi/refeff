@@ -59,18 +59,19 @@ pub fn sfconv_grater_integrate(
         singularities,
     )?;
 
-    let mut xleft = vec![0.0; SFCONV_GRATER_MAX_REGIONS];
-    let mut fval = vec![[0.0; 3]; SFCONV_GRATER_MAX_REGIONS];
+    // Most adaptive stacks fit inline. Grow only on deeper subdivision,
+    // retaining FEFF's region limit and traversal order.
+    let mut xleft = smallvec::SmallVec::<[Real; 32]>::new();
+    let mut fval = smallvec::SmallVec::<[[Real; 3]; 32]>::new();
     let mut nstack = singularities.len() + 1;
     let mut max_regions = nstack;
     let mut estimated_error = 0.0;
     let mut value_total = 0.0;
 
-    xleft[0] = lower;
-    xleft[singularities.len() + 1] = upper;
-    for (index, &singularity) in singularities.iter().enumerate() {
-        xleft[index + 1] = singularity;
-    }
+    xleft.push(lower);
+    xleft.extend_from_slice(singularities);
+    xleft.push(upper);
+    fval.resize(nstack, [0.0; 3]);
 
     for region in 0..nstack {
         let delta = xleft[region + 1] - xleft[region];
@@ -92,6 +93,10 @@ pub fn sfconv_grater_integrate(
             });
         }
 
+        if xleft.len() < nstack + 3 {
+            xleft.resize(nstack + 3, 0.0);
+            fval.resize(nstack + 2, [0.0; 3]);
+        }
         let region = nstack - 1;
         let delta = xleft[region + 1] - xleft[region];
         xleft[region + 3] = xleft[region + 1];

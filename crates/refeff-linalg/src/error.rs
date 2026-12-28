@@ -36,7 +36,7 @@ pub enum LinalgError {
         cols: usize,
         len: usize,
     },
-    /// FEFF-compatible LU factors are expected to use contiguous row-major storage.
-    #[error("LU factor storage is not contiguous")]
+    /// LU storage must be contiguous in the order required by the factorization.
+    #[error("LU factor storage is not contiguous in the required order")]
     NonContiguousLuFactors,
 }

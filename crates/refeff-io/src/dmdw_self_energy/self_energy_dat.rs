@@ -78,7 +78,7 @@ pub fn dmdw_self_energy_dat_string(data: &DmdwSelfEnergyDatData) -> Result<Strin
 /// Read FEFF `dmdw_reSE_a2F.dat` or `dmdw_imSE_a2F.dat` text from disk.
 pub fn read_dmdw_self_energy_dat(path: impl AsRef<Path>) -> Result<DmdwSelfEnergyDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_self_energy_dat(&text)
 }
 
@@ -88,6 +88,6 @@ pub fn write_dmdw_self_energy_dat(
     data: &DmdwSelfEnergyDatData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_self_energy_dat_string(data)?)
+    crate::fs::write(path, dmdw_self_energy_dat_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }

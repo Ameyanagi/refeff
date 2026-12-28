@@ -26,10 +26,12 @@ use std::sync::Arc;
 
 pub use refeff_core as core;
 pub use refeff_core::execution::{CancellationToken, Interrupted};
+pub use refeff_core::fms::FmsBackend;
 pub use refeff_io as io;
 pub use refeff_io::codec::{
     FeffCodec, FileFormat, FormatDescriptor, NumericTolerance, Representation, identify_format,
 };
+use refeff_io::fs::{Workspace, WorkspacePath as _};
 
 /// Result alias for facade operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -335,7 +337,7 @@ impl MemoryRunRequest {
 /// Result of an in-memory run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryRunResult {
-    /// Typed final spectra, retained directly where possible.
+    /// Spectra generated or validated by this run, retained directly where possible.
     pub spectra: Spectra,
     /// Typed scattering paths, retained from PATH when that stage runs.
     pub paths: Option<io::PathsDatData>,
@@ -456,13 +458,18 @@ pub trait ProgressSink: Send + Sync {
     fn event(&self, event: ProgressEvent<'_>);
 }
 
-/// Configurable FEFF pipeline runner.
+/// Configurable FEFF pipeline runner. Reuse a runner to keep its native
+/// worker pool between calculations. Each run has a fresh workspace when
+/// using `run_in_memory`.
 #[derive(Default)]
 pub struct Runner {
+    workers: refeff_engine::execution::WorkerPool,
+    fms_backend: FmsBackend,
     threads: Option<NonZeroUsize>,
     progress: Option<Arc<dyn ProgressSink>>,
     control: refeff_core::execution::Control,
     artifact_selection: ArtifactSelection,
+    stage_in_memory: bool,
 }
 
 impl Runner {
@@ -471,11 +478,28 @@ impl Runner {
         Self::default()
     }
 
-    /// Bound the calculation's owned worker pool. ReFEFF faer calculations are serialized.
+    /// Bound this calculation's worker pool. Independent runners can overlap.
     /// WebAssembly runs on one thread regardless of this bound.
     #[must_use]
     pub fn with_threads(mut self, threads: NonZeroUsize) -> Self {
         self.threads = Some(threads);
+        self
+    }
+
+    /// Select a real-space FMS solver. Auto uses verified symmetry reductions.
+    /// GPU requires a native build with the `gpu` feature and a suitable device.
+    #[must_use]
+    pub fn with_fms_backend(mut self, backend: FmsBackend) -> Self {
+        self.fms_backend = backend;
+        self
+    }
+
+    /// For a fresh file run, stage intermediate handoffs in RAM and publish
+    /// them once the solver succeeds. Runs reusing files or maintaining
+    /// persistent provenance continue to use the file-backed scheduler.
+    #[must_use]
+    pub fn with_memory_staging(mut self) -> Self {
+        self.stage_in_memory = true;
         self
     }
 
@@ -551,9 +575,8 @@ impl Runner {
     /// Execute the same FEFF-compatible scheduler against an owned in-memory
     /// workspace.
     ///
-    /// A private temporary directory is used only as the compatibility
-    /// transport for legacy FEFF file formats. Callers neither manage that
-    /// directory nor receive ephemeral paths in the result.
+    /// FEFF-format payloads and comparison scratch space stay in the
+    /// calculation's private workspace. Only selected outputs are returned.
     pub fn run_in_memory(&self, request: MemoryRunRequest) -> Result<MemoryRunResult> {
         self.finish(self.run_in_memory_inner(request))
     }
@@ -563,34 +586,32 @@ impl Runner {
             sink.event(ProgressEvent::MemoryRunStarted(&request));
         }
 
-        let workspace = refeff_engine::execution::temporary_workspace("refeff-")
-            .map_err(|source| io_error(Path::new("."), source))?;
-        materialize_artifacts(&request.artifacts, workspace.path())?;
-        let input = workspace.path().join(&request.input);
-        let retained = Arc::new(std::sync::Mutex::new(RetainedOutputs::default()));
-        let mut report =
-            self.run_engine_capture(&input, workspace.path(), Some(retained.clone()))?;
-        report.input = request.input.clone();
-        report.output = PathBuf::from(".");
-        let mut artifacts = ArtifactSet::new();
-        // Reuse the report inventory; select before allocating payload buffers.
-        for path in &report.artifacts {
-            if self.artifact_selection.includes(path) {
-                let full = workspace.path().join(path);
-                artifacts.insert(
-                    path,
-                    fs::read(&full).map_err(|source| io_error(&full, source))?,
-                )?;
-            }
-        }
-        for artifact in request.artifacts.iter() {
-            if self.artifact_selection.includes(artifact.path) && !artifacts.contains(artifact.path)
-            {
-                artifacts.insert(artifact.path, artifact.bytes)?;
-            }
-        }
-        report.artifacts = artifacts.files.keys().cloned().collect();
+        Workspace::run(|workspace| self.run_memory_workspace(request, workspace))
+    }
 
+    fn run_memory_workspace(
+        &self,
+        request: MemoryRunRequest,
+        files: &Workspace,
+    ) -> Result<MemoryRunResult> {
+        let workspace = files.path();
+        materialize_artifacts(&request.artifacts, workspace)?;
+        drop(request.artifacts);
+        let input = workspace.join(&request.input);
+        let retained = Arc::new(std::sync::Mutex::new(RetainedOutputs::default()));
+        let mut report = self.run_engine_capture(&input, workspace, Some(retained.clone()))?;
+        report.input = request.input;
+        report.output = PathBuf::from(".");
+        // Return the final workspace, including unchanged inputs but excluding
+        // files intentionally removed by the calculation, such as .feff.error.
+        let artifacts = ArtifactSet {
+            files: files
+                .snapshot()
+                .into_iter()
+                .filter(|(path, _)| self.artifact_selection.includes(path))
+                .map(|(path, bytes)| (path, bytes.to_vec()))
+                .collect(),
+        };
         let retained = std::mem::take(
             &mut *retained
                 .lock()
@@ -600,10 +621,10 @@ impl Runner {
         let mut paths = retained.paths;
         if paths.is_none()
             && report.stages.iter().any(|stage| stage.name == "path")
-            && workspace.path().join("paths.dat").is_file()
+            && workspace.join("paths.dat").is_artifact()
         {
             paths = Some(
-                io::read_paths_dat(workspace.path().join("paths.dat")).map_err(|source| {
+                io::read_paths_dat(workspace.join("paths.dat")).map_err(|source| {
                     Error::Pipeline {
                         code: "output",
                         module: Some("path".into()),
@@ -617,9 +638,12 @@ impl Runner {
         if report.stages.iter().any(|stage| stage.name == "sfconv") {
             spectra = Spectra::default();
         }
-        if spectra.chi.is_none() && workspace.path().join("chi.dat").is_file() {
+        // Only decode files the engine generated or validated. The selected
+        // workspace may also contain unrelated spectra supplied by the caller.
+        let produced = |name: &str| report.artifacts.iter().any(|path| path == Path::new(name));
+        if spectra.chi.is_none() && produced("chi.dat") {
             spectra.chi = Some(
-                io::chi_dat::read_chi_dat(workspace.path().join("chi.dat")).map_err(|source| {
+                io::chi_dat::read_chi_dat(workspace.join("chi.dat")).map_err(|source| {
                     Error::Pipeline {
                         code: "output",
                         module: Some("ff2x".into()),
@@ -629,9 +653,9 @@ impl Runner {
                 })?,
             );
         }
-        if spectra.xmu.is_none() && workspace.path().join("xmu.dat").is_file() {
+        if spectra.xmu.is_none() && produced("xmu.dat") {
             spectra.xmu = Some(
-                io::xmu_dat::read_xmu_dat(workspace.path().join("xmu.dat")).map_err(|source| {
+                io::xmu_dat::read_xmu_dat(workspace.join("xmu.dat")).map_err(|source| {
                     Error::Pipeline {
                         code: "output",
                         module: Some("ff2x".into()),
@@ -641,6 +665,7 @@ impl Runner {
                 })?,
             );
         }
+        report.artifacts = artifacts.files.keys().cloned().collect();
         if let Some(sink) = &self.progress {
             sink.event(ProgressEvent::RunCompleted(&report));
         }
@@ -675,7 +700,31 @@ impl Runner {
 
 impl Runner {
     fn run_engine(&self, input: &Path, output: &Path) -> Result<RunReport> {
-        self.run_engine_capture(input, output, None)
+        if !self.stage_in_memory
+            || std::env::var("REFEFF_CACHE").as_deref() == Ok("provenance")
+            || fs::read_dir(output)
+                .map_err(|source| io_error(output, source))?
+                .next()
+                .is_some()
+        {
+            return self.run_engine_capture(input, output, None);
+        }
+        Workspace::run(|workspace| {
+            // A leading "." component keeps relative host inputs and their
+            // includes distinct from the RAM root, even on relative WASI mounts.
+            let host_input = Path::new(".").join(input);
+            let mut report = self.run_engine_capture(&host_input, workspace.path(), None)?;
+            for (name, data) in workspace.snapshot() {
+                let destination = output.join(&name);
+                if let Some(parent) = destination.parent().filter(|p| *p != output) {
+                    fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
+                }
+                fs::write(&destination, &data).map_err(|source| io_error(&destination, source))?;
+            }
+            report.input = input.to_owned();
+            report.output = output.to_owned();
+            Ok(report)
+        })
     }
     fn run_engine_capture(
         &self,
@@ -711,6 +760,7 @@ impl Runner {
             spectrum_root: capture.then(|| output.to_path_buf()),
             omit_final_spectra,
             threads: self.threads.map(NonZeroUsize::get),
+            fms_backend: self.fms_backend,
             control: self.control.clone(),
             observer: Some(Arc::new(move |event| match event {
                 refeff_engine::execution::Event::Artifacts { root, paths } => {
@@ -732,6 +782,7 @@ impl Runner {
                         .push(Diagnostic {
                             code: code.into(),
                             module: match module {
+                                "fms" => Some(Module::Fms),
                                 "path" => Some(Module::Path),
                                 "genfmt" => Some(Module::Genfmt),
                                 "ff2x" => Some(Module::Ff2x),
@@ -796,7 +847,9 @@ impl Runner {
                 }
             })),
         };
-        let engine = refeff_engine::execution::execute_with_options(input, output, &options)
+        let engine = self
+            .workers
+            .execute(input, output, &options)
             .map_err(|error| {
                 let code = if error
                     .chain()
@@ -956,9 +1009,9 @@ fn materialize_artifacts(artifacts: &ArtifactSet, root: &Path) -> Result<()> {
     for artifact in artifacts.iter() {
         let path = root.join(artifact.path);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
+            io::fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
         }
-        fs::write(&path, artifact.bytes).map_err(|source| io_error(&path, source))?;
+        io::fs::write(&path, artifact.bytes).map_err(|source| io_error(&path, source))?;
     }
     Ok(())
 }
@@ -991,7 +1044,21 @@ fn ensure_empty_output(output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inventory(root: &Path) -> Result<BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>> {
+#[derive(PartialEq)]
+enum Stamp {
+    Disk(u64, Option<std::time::SystemTime>),
+    Memory(Arc<[u8]>),
+}
+
+fn inventory(root: &Path) -> Result<BTreeMap<PathBuf, Stamp>> {
+    if let Some(workspace) = Workspace::current().filter(|ws| ws.path() == root) {
+        return Ok(workspace
+            .snapshot()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with(".refeff-cache"))
+            .map(|(name, bytes)| (name, Stamp::Memory(bytes)))
+            .collect());
+    }
     if !root.exists() {
         return Ok(BTreeMap::new());
     }
@@ -1000,7 +1067,7 @@ fn inventory(root: &Path) -> Result<BTreeMap<PathBuf, (u64, Option<std::time::Sy
         .map(|path| {
             let full = root.join(&path);
             let metadata = fs::symlink_metadata(&full).map_err(|source| io_error(&full, source))?;
-            Ok((path, (metadata.len(), metadata.modified().ok())))
+            Ok((path, Stamp::Disk(metadata.len(), metadata.modified().ok())))
         })
         .collect()
 }
@@ -1087,8 +1154,8 @@ fn io_error(path: &Path, source: std::io::Error) -> Error {
 pub mod prelude {
     pub use crate::{
         ArtifactRef, ArtifactSelection, ArtifactSet, CancellationToken, ExistingOutputPolicy,
-        FileRunRequest, MemoryRunRequest, MemoryRunResult, Module, ProgressEvent, ProgressSink,
-        RunReport, Runner, Spectra, StageAction, StageReport,
+        FileRunRequest, FmsBackend, MemoryRunRequest, MemoryRunResult, Module, ProgressEvent,
+        ProgressSink, RunReport, Runner, Spectra, StageAction, StageReport,
     };
 }
 
@@ -1199,7 +1266,23 @@ ATOMS
 END
 "#;
 
-        let result = Runner::new().run_in_memory(MemoryRunRequest::new(input.to_vec()))?;
+        let mut request = MemoryRunRequest::new(input.to_vec());
+        request.insert_artifact(".feff.error", b"previous failure".to_vec())?;
+        request.insert_artifact("aux/data.txt", b"unchanged".to_vec())?;
+        request.insert_artifact("chi.dat", b"1.0 0.1 0.2 0.3\n".to_vec())?;
+        request.insert_artifact("xmu.dat", b"unrelated data".to_vec())?;
+        let result = Runner::new().run_in_memory(request)?;
+        assert_eq!(result.spectra, Spectra::default());
+        assert!(result.artifacts.contains("chi.dat"));
+        assert_eq!(
+            result.artifacts.get("xmu.dat"),
+            Some(&b"unrelated data"[..])
+        );
+        assert!(!result.artifacts.contains(".feff.error"));
+        assert_eq!(
+            result.artifacts.get("aux/data.txt"),
+            Some(&b"unchanged"[..])
+        );
 
         assert_eq!(result.report.input, Path::new("feff.inp"));
         assert_eq!(result.report.output, Path::new("."));
@@ -1212,6 +1295,20 @@ END
                 .iter()
                 .all(|path| path.is_relative())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_run_retains_validated_cached_spectrum_without_files() -> Result<()> {
+        let mut request = MemoryRunRequest::new(
+            "CONTROL 0 0 0 0 0 1\nPOTENTIALS\n0 29 Cu\nATOMS\n0 0 0 0 Cu\nEND\n",
+        );
+        request.insert_artifact("chi.dat", b"1.0 0.1 0.2 0.3\n".to_vec())?;
+        let result = Runner::new()
+            .with_artifacts(ArtifactSelection::None)
+            .run_in_memory(request)?;
+        assert!(result.artifacts.is_empty());
+        assert_eq!(result.spectra.chi.unwrap().point_count(), 1);
         Ok(())
     }
 }

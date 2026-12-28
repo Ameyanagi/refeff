@@ -134,14 +134,14 @@ pub fn run_stdout_string(data: &RunStdoutData) -> Result<String> {
 /// Read FEFF stdout text from a file.
 pub fn read_run_stdout(path: impl AsRef<Path>) -> Result<RunStdoutData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_run_stdout(&text)
 }
 
 /// Write FEFF stdout text to a file.
 pub fn write_run_stdout(path: impl AsRef<Path>, data: &RunStdoutData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, run_stdout_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, run_stdout_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Parse FEFF `fort.11` scratch/progress text.
@@ -178,14 +178,14 @@ pub fn run_stderr_string(data: &RunStderrData) -> Result<String> {
 /// Read FEFF stderr text from a file.
 pub fn read_run_stderr(path: impl AsRef<Path>) -> Result<RunStderrData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_run_stderr(&text)
 }
 
 /// Write FEFF stderr text to a file.
 pub fn write_run_stderr(path: impl AsRef<Path>, data: &RunStderrData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, run_stderr_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, run_stderr_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_module_event(line_number: usize, line: &str) -> Option<RunModuleEvent> {

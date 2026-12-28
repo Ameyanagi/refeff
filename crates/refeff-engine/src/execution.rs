@@ -1,6 +1,7 @@
 //! Run-scoped worker pools, progress, and cooperative interruption.
 use crate::{Result, RunReport, SupportedModuleReport};
 pub use refeff_core::execution::{CancellationToken, Control, Interrupted};
+use refeff_core::fms::{FmsBackend, FmsSolver};
 use std::{cell::RefCell, sync::Arc};
 
 /// Create a calculation workspace, honoring WASI's explicitly mounted scratch root.
@@ -52,6 +53,8 @@ pub type Observer = Arc<dyn Fn(Event) + Send + Sync>;
 /// Per-calculation controls. No global Rayon initialization is performed.
 #[derive(Clone, Default)]
 pub struct ExecutionOptions {
+    /// Compact real-space scattering strategy for all stages on this pool.
+    pub fms_backend: FmsBackend,
     pub threads: Option<usize>,
     pub control: Control,
     pub observer: Option<Observer>,
@@ -59,6 +62,12 @@ pub struct ExecutionOptions {
     pub spectrum_root: Option<std::path::PathBuf>,
     /// Omit final chi/xmu text only when no later stage consumes it.
     pub omit_final_spectra: bool,
+}
+thread_local! {
+    static FMS_SOLVER: RefCell<FmsSolver> = RefCell::new(FmsSolver::default());
+}
+pub(crate) fn fms_solver() -> FmsSolver {
+    FMS_SOLVER.with(|solver| solver.borrow().clone())
 }
 thread_local! { static OBSERVER: RefCell<Option<Observer>> = RefCell::new(None); }
 pub(crate) fn start(name: &'static str) -> Result<()> {
@@ -130,25 +139,87 @@ pub fn with_execution<T: Send>(
     options: &ExecutionOptions,
     run: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {
-    options.control.check()?;
+    WorkerPool::default().run(options, run)
+}
+
+/// Retain at most one idle pool per runner. Concurrent or recursive calls
+/// can acquire their own workers without waiting for another run to finish.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WorkerPool {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let control = options.control.clone();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.threads.unwrap_or(0))
-            .start_handler(move |_| refeff_core::execution::install_worker(control.clone()))
-            .build()?;
-        refeff_linalg::with_parallelism(pool.current_num_threads(), || {
-            pool.install(|| with_settings(options, run))
-        })
+    idle: std::sync::Mutex<Option<(Option<usize>, rayon::ThreadPool)>>,
+}
+
+impl WorkerPool {
+    pub fn execute(
+        &self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+        options: &ExecutionOptions,
+    ) -> Result<RunReport> {
+        self.run(options, || crate::execute_feff(input, output))
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        refeff_linalg::with_parallelism(1, || {
+
+    fn run<T: Send>(
+        &self,
+        options: &ExecutionOptions,
+        run: impl FnOnce() -> Result<T> + Send,
+    ) -> Result<T> {
+        options.control.check()?;
+        let solver = FmsSolver::new(options.fms_backend).map_err(anyhow::Error::msg)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use refeff_io::fs::Workspace;
+            let idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let pool = match idle {
+                Some((threads, pool)) if threads == options.threads => pool,
+                _ => rayon::ThreadPoolBuilder::new()
+                    .num_threads(options.threads.unwrap_or(0))
+                    .start_handler(|_| refeff_linalg::install_worker())
+                    .build()?,
+            };
+            let workspace = Workspace::current();
+            pool.broadcast(|_| {
+                refeff_core::execution::install_worker(options.control.clone());
+                FMS_SOLVER.set(solver.clone());
+                Workspace::install_on_worker(workspace.clone());
+            });
+            let result = pool.install(|| with_settings(options, run));
+            // Release the complete workspace and all per-run state before
+            // returning the workers. On unwind the local pool is dropped.
+            pool.broadcast(|_| {
+                Workspace::install_on_worker(None);
+                refeff_core::execution::install_worker(Control::default());
+                FMS_SOLVER.set(FmsSolver::default());
+                ACTIONS.with_borrow_mut(|actions| actions.clear());
+            });
+            let mut idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if idle.is_none() {
+                *idle = Some((options.threads, pool));
+            }
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            struct Restore(FmsSolver);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    FMS_SOLVER.with(|current| current.replace(std::mem::take(&mut self.0)));
+                }
+            }
+            let _solver = Restore(FMS_SOLVER.with(|current| current.replace(solver)));
             refeff_core::execution::with_control(options.control.clone(), || {
                 with_settings(options, run)
             })
-        })
+        }
     }
 }
 
@@ -170,7 +241,47 @@ fn with_settings<T>(options: &ExecutionOptions, run: impl FnOnce() -> Result<T>)
         settings.replace((options.spectrum_root.clone(), options.omit_final_spectra))
     }));
     options.control.check()?;
-    run()
+    let result = run()?;
+    options.control.check()?;
+    let solver = fms_solver();
+    let (accepted, retried) = solver.symmetry_counts();
+    if accepted != 0 || retried != 0 {
+        emit(Event::Diagnostic {
+            code: "fms_symmetry",
+            module: "fms",
+            message: format!(
+                "FMS symmetry accepted {accepted} reduced systems and retried {retried} with full CPU LU"
+            ),
+        });
+    }
+    let (accepted, retried) = solver.schur_counts();
+    if accepted != 0 || retried != 0 {
+        emit(Event::Diagnostic {
+            code: "fms_schur",
+            module: "fms",
+            message: format!(
+                "FMS accepted {accepted} Schur complement systems and retried {retried} with full-size LU"
+            ),
+        });
+    }
+    let (accepted, retried) = solver.blocked_counts();
+    if accepted != 0 || retried != 0 {
+        emit(Event::Diagnostic {
+            code: "fms_blocked_lu",
+            module: "fms",
+            message: format!(
+                "FMS accepted {accepted} full-size blocked LU systems and retried {retried} with ordinary CPU LU"
+            ),
+        });
+    }
+    if let Some(message) = solver.gpu_summary() {
+        emit(Event::Diagnostic {
+            code: "fms_gpu",
+            module: "fms",
+            message,
+        });
+    }
+    Ok(result)
 }
 /// Execute the scheduler using isolated settings and live events.
 pub fn execute_with_options(
@@ -178,7 +289,7 @@ pub fn execute_with_options(
     output: &std::path::Path,
     options: &ExecutionOptions,
 ) -> Result<RunReport> {
-    with_execution(options, || crate::execute_feff(input, output))
+    WorkerPool::default().execute(input, output, options)
 }
 
 thread_local! { static ACTIONS: RefCell<std::collections::BTreeMap<&'static str, crate::StageStatus>> = const { RefCell::new(std::collections::BTreeMap::new()) }; }
@@ -235,4 +346,83 @@ fn retain_spectrum(
         return omit;
     }
     false
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn independent_calculations_share_no_execution_lock() {
+    use std::{sync::mpsc::channel, time::Duration};
+
+    let (entered, ready) = channel();
+    let (release, wait) = channel();
+    let timeout = Duration::from_secs(10);
+    let pool = &WorkerPool::default();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let options = ExecutionOptions {
+                threads: Some(1),
+                ..Default::default()
+            };
+            pool.run(&options, move || {
+                entered.send(())?;
+                wait.recv_timeout(timeout)?;
+                assert_eq!(rayon::current_num_threads(), 1);
+                Ok(())
+            })
+            .unwrap();
+        });
+        ready.recv_timeout(timeout).unwrap();
+        let options = ExecutionOptions {
+            threads: Some(2),
+            ..Default::default()
+        };
+        pool.run(&options, || {
+            assert_eq!(rayon::current_num_threads(), 2);
+            release.send(())?;
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn reused_worker_has_no_prior_workspace_cancellation_or_actions() {
+    use refeff_io::fs::Workspace;
+    let pool = WorkerPool::default();
+    let mut options = ExecutionOptions {
+        threads: Some(1),
+        fms_backend: FmsBackend::Dense,
+        ..Default::default()
+    };
+    let mut worker = None;
+    let cancelled = Workspace::run(|workspace| {
+        pool.run(&options, || {
+            assert_eq!(Workspace::current().unwrap().path(), workspace.path());
+            worker = Some(std::thread::current().id());
+            options.control.cancellation.cancel();
+            record_action("fms", crate::StageStatus::Cached);
+            assert_eq!(
+                refeff_core::execution::checkpoint(),
+                Err(Interrupted::Cancelled)
+            );
+            Ok(())
+        })
+        .unwrap_err()
+    });
+    assert_eq!(
+        cancelled.downcast_ref::<Interrupted>(),
+        Some(&Interrupted::Cancelled)
+    );
+    options.control = Control::default();
+    options.fms_backend = FmsBackend::Auto;
+    pool.run(&options, || {
+        assert_eq!(worker, Some(std::thread::current().id()));
+        assert!(Workspace::current().is_none());
+        assert_eq!(fms_solver().backend(), FmsBackend::Auto);
+        assert_eq!(take_action("fms"), None);
+        refeff_core::execution::checkpoint()?;
+        Ok(())
+    })
+    .unwrap();
 }

@@ -98,12 +98,13 @@ pub fn dmdw_egrid_info_string(data: &DmdwEnergyGridInfo) -> Result<String> {
 /// Read FEFF `dmdw_Egrid.info` from disk.
 pub fn read_dmdw_egrid_info(path: impl AsRef<Path>) -> Result<DmdwEnergyGridInfo> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_egrid_info(&text)
 }
 
 /// Write FEFF `dmdw_Egrid.info` text to disk.
 pub fn write_dmdw_egrid_info(path: impl AsRef<Path>, data: &DmdwEnergyGridInfo) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_egrid_info_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dmdw_egrid_info_string(data)?)
+        .map_err(|source| IoError::io(path, source))
 }

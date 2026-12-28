@@ -115,13 +115,13 @@ pub fn parse_eels_magic_dat(text: &str) -> Result<EelsMagicDatData> {
 /// Write FEFF `magic.dat` text to a file.
 pub fn write_eels_magic_dat(path: impl AsRef<Path>, data: &EelsMagicDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, eels_magic_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, eels_magic_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `magic.dat` text from a file.
 pub fn read_eels_magic_dat(path: impl AsRef<Path>) -> Result<EelsMagicDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_eels_magic_dat(&text)
 }
 
@@ -178,14 +178,11 @@ fn is_numeric_token(token: &str) -> bool {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|source| IoError::Parse {
-            path: "magic.dat".into(),
-            line,
-            message: format!("could not parse {field} from {token:?}: {source}"),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|source| IoError::Parse {
+        path: "magic.dat".into(),
+        line,
+        message: format!("could not parse {field} from {token:?}: {source}"),
+    })
 }
 
 fn parse_usize(line: usize, field: &'static str, token: &str) -> Result<usize> {

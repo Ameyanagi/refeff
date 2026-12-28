@@ -146,41 +146,42 @@ pub fn fort16_string(data: &Fort16Data) -> Result<String> {
 /// Read FEFF `convergence.scf` text from a file.
 pub fn read_convergence_scf(path: impl AsRef<Path>) -> Result<ScfConvergenceData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_convergence_scf(&text)
 }
 
 /// Read FEFF `convergence.scf.fine` text from a file.
 pub fn read_convergence_scf_fine(path: impl AsRef<Path>) -> Result<ScfConvergenceData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_convergence_scf_fine(&text)
 }
 
 /// Read FEFF `fort.16` text from a file.
 pub fn read_fort16(path: impl AsRef<Path>) -> Result<Fort16Data> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_fort16(&text)
 }
 
 /// Write FEFF `convergence.scf` text to a file.
 pub fn write_convergence_scf(path: impl AsRef<Path>, data: &ScfConvergenceData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, convergence_scf_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, convergence_scf_string(data)?)
+        .map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `convergence.scf.fine` text to a file.
 pub fn write_convergence_scf_fine(path: impl AsRef<Path>, data: &ScfConvergenceData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, convergence_scf_fine_string(data)?)
+    crate::fs::write(path, convergence_scf_fine_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `fort.16` text to a file.
 pub fn write_fort16(path: impl AsRef<Path>, data: &Fort16Data) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, fort16_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, fort16_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_scf_convergence(text: &str, path: &'static str) -> Result<ScfConvergenceData> {
@@ -271,9 +272,9 @@ fn write_scf_convergence_row(out: &mut String, row: &ScfConvergenceRow) -> std::
 fn is_convergence_row(tokens: &[&str]) -> bool {
     tokens.len() == 5
         && tokens[0].parse::<usize>().is_ok()
-        && tokens[1].replace(['D', 'd'], "E").parse::<f64>().is_ok()
-        && tokens[2].replace(['D', 'd'], "E").parse::<f64>().is_ok()
-        && tokens[3].replace(['D', 'd'], "E").parse::<f64>().is_ok()
+        && crate::format::parse_fortran_f64(tokens[1]).is_ok()
+        && crate::format::parse_fortran_f64(tokens[2]).is_ok()
+        && crate::format::parse_fortran_f64(tokens[3]).is_ok()
         && matches!(tokens[4], "0" | "1")
 }
 
@@ -334,7 +335,7 @@ fn parse_converged_flag(path: &'static str, line: usize, token: &str) -> Result<
 }
 
 fn parse_f64(path: &'static str, line: usize, field: &'static str, token: &str) -> Result<f64> {
-    let value = token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    let value = crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error_value(
             path,
             line,

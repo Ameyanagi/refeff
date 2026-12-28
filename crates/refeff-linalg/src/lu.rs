@@ -1,11 +1,16 @@
-use faer::MatMut;
-use faer::linalg::solvers::{PartialPivLu, Solve};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::{factor, solve};
+use faer::perm::{Perm, PermRef};
+use faer::{Mat, MatMut, MatRef};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2};
 use num_complex::{Complex32, Complex64};
 
 use crate::convert::{column_major_slice_mut, complex32_to_faer, complex32_view};
 use crate::error::LinalgError;
 use crate::validation::{ensure_complex_square, ensure_complex32_square, ensure_square};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod accelerate;
 
 /// LU factors for a real square matrix, matching FEFF's `dgetrf` layout.
 ///
@@ -86,15 +91,15 @@ impl Complex32Lu {
 /// packed LAPACK-compatible LU storage or one-based pivot list.
 #[derive(Debug, Clone)]
 pub struct Complex32FaerLu {
-    lu: PartialPivLu<Complex32>,
-    order: usize,
+    factors: Mat<Complex32>,
+    permutation: Perm<usize>,
 }
 
 impl Complex32FaerLu {
     /// Return the matrix order factored by `faer`.
     #[must_use]
     pub fn order(&self) -> usize {
-        self.order
+        self.factors.nrows()
     }
 }
 
@@ -396,13 +401,196 @@ pub fn complex32_faer_lu_factor(
 ) -> Result<Complex32FaerLu, LinalgError> {
     ensure_complex32_square(matrix)?;
     let order = matrix.nrows();
-    let lu = complex32_view(matrix).as_ref().partial_piv_lu();
+    // Keep L and U packed in one buffer. The triangular solves read disjoint
+    // halves, so splitting them into two dense matrices only adds copies.
+    let mut factors = match complex32_view(matrix) {
+        crate::convert::FaerView::Borrowed(view) => view.to_owned(),
+        crate::convert::FaerView::Owned(matrix) => matrix,
+    };
+    let mut forward = vec![0usize; order];
+    let mut inverse = vec![0usize; order];
+    let par = crate::parallelism();
+    let scratch =
+        factor::lu_in_place_scratch::<usize, Complex32>(order, order, par, Default::default());
+    factor::lu_in_place(
+        factors.as_mut(),
+        &mut forward,
+        &mut inverse,
+        par,
+        MemStack::new(&mut MemBuffer::new(scratch)),
+        Default::default(),
+    );
     for pivot in 0..order {
-        if lu.U()[(pivot, pivot)] == Complex32::new(0.0, 0.0) {
+        if factors[(pivot, pivot)] == Complex32::new(0.0, 0.0) {
             return Err(LinalgError::SingularMatrix { pivot });
         }
     }
-    Ok(Complex32FaerLu { lu, order })
+    let permutation = Perm::new_checked(
+        forward.into_boxed_slice(),
+        inverse.into_boxed_slice(),
+        order,
+    );
+    Ok(Complex32FaerLu {
+        factors,
+        permutation,
+    })
+}
+
+/// Solve a disposable single-complex system, overwriting the right-hand
+/// sides. Contiguous column-major inputs let the caller reuse both buffers.
+/// Use one CPU thread per small block inside a parallel energy sweep.
+pub fn complex32_solve_disposable(
+    system: ArrayViewMut2<'_, Complex32>,
+    rhs: ArrayViewMut2<'_, Complex32>,
+) -> Result<(), LinalgError> {
+    solve_disposable(system, rhs, false)
+}
+
+fn panel_width(n: usize) -> Option<usize> {
+    // For short systems panel packing costs more than the trailing update.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && n >= 192 {
+        Some(if n < 1024 { 48 } else { 64 })
+    } else {
+        None
+    }
+}
+
+/// Extra single-complex elements for packing the panel and applying row
+/// permutations. Zero means the ordinary in-place factorization will run.
+pub fn complex32_blocked_lu_workspace(order: usize) -> usize {
+    panel_width(order).map_or(0, |width| order * (2 * width + 3))
+}
+
+/// Solve a disposable system with native blocked updates when available.
+/// The caller checks the result in the original basis before accepting it.
+pub fn complex32_solve_blocked(
+    system: ArrayViewMut2<'_, Complex32>,
+    rhs: ArrayViewMut2<'_, Complex32>,
+) -> Result<(), LinalgError> {
+    solve_disposable(system, rhs, true)
+}
+
+fn solve_disposable(
+    mut system: ArrayViewMut2<'_, Complex32>,
+    mut rhs: ArrayViewMut2<'_, Complex32>,
+    blocked: bool,
+) -> Result<(), LinalgError> {
+    ensure_complex32_square(system.view())?;
+    let (n, cols) = rhs.dim();
+    if n != system.nrows() {
+        return Err(LinalgError::LengthMismatch {
+            left_name: "right hand side rows",
+            left: n,
+            right_name: "system rows",
+            right: system.nrows(),
+        });
+    }
+    let (Some(a), Some(b)) = (
+        column_major_slice_mut(system.view_mut()),
+        column_major_slice_mut(rhs.view_mut()),
+    ) else {
+        let lu = complex32_faer_lu_factor(system.view())?;
+        return complex32_faer_lu_solve_in_place(&lu, rhs);
+    };
+
+    let mut permutation = vec![0usize; 2 * n];
+    let (forward, inverse) = permutation.split_at_mut(n);
+    let par = faer::Par::Seq;
+    let scratch = factor::lu_in_place_scratch::<usize, Complex32>(n, n, par, Default::default())
+        .or(solve::solve_in_place_scratch::<usize, Complex32>(
+            n, cols, par,
+        ));
+    let mut scratch = MemBuffer::new(scratch);
+    let perm = factor_columns(a, forward, inverse, blocked, &mut scratch)?;
+    let factors = MatRef::from_column_major_slice(a, n, n);
+    solve::solve_in_place(
+        factors,
+        factors,
+        perm,
+        MatMut::from_column_major_slice_mut(b, n, cols),
+        par,
+        MemStack::new(&mut scratch),
+    );
+    Ok(())
+}
+
+fn factor_columns<'a>(
+    a: &mut [Complex32],
+    forward: &'a mut [usize],
+    inverse: &'a mut [usize],
+    blocked: bool,
+    scratch: &mut MemBuffer,
+) -> Result<PermRef<'a, usize>, LinalgError> {
+    let n = forward.len();
+    let perm = match (blocked, panel_width(n)) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        (true, Some(width)) => accelerate::factor(a, forward, inverse, scratch, width),
+        _ => {
+            factor::lu_in_place(
+                MatMut::from_column_major_slice_mut(a, n, n),
+                forward,
+                inverse,
+                faer::Par::Seq,
+                MemStack::new(scratch),
+                Default::default(),
+            )
+            .1
+        }
+    };
+    let factors = MatRef::from_column_major_slice(a, n, n);
+    for pivot in 0..n {
+        if factors[(pivot, pivot)] == Complex32::default() {
+            return Err(LinalgError::SingularMatrix { pivot });
+        }
+    }
+    Ok(perm)
+}
+
+/// Single-threaded LU factors that borrow the input matrix. Successive
+/// solves can reuse the same pivots and triangular factors without storing
+/// another copy of the coefficient matrix.
+pub struct Complex32InPlaceLu<'a> {
+    factors: MatRef<'a, Complex32>,
+    permutation: Perm<usize>,
+}
+
+impl<'a> Complex32InPlaceLu<'a> {
+    /// Factor a contiguous column-major matrix, overwriting its contents.
+    /// Uses the same updates as [`complex32_solve_blocked`]. Check the
+    /// original residual before accepting a result.
+    pub fn factor_blocked(system: ArrayViewMut2<'a, Complex32>) -> Result<Self, LinalgError> {
+        ensure_complex32_square(system.view())?;
+        let n = system.nrows();
+        let a = column_major_slice_mut(system).ok_or(LinalgError::NonContiguousLuFactors)?;
+        let scratch = factor::lu_in_place_scratch::<usize, Complex32>(
+            n,
+            n,
+            faer::Par::Seq,
+            Default::default(),
+        );
+        let mut forward = vec![0usize; n];
+        let mut inverse = vec![0usize; n];
+        factor_columns(
+            a,
+            &mut forward,
+            &mut inverse,
+            true,
+            &mut MemBuffer::new(scratch),
+        )?;
+        Ok(Self {
+            factors: MatRef::from_column_major_slice(a, n, n),
+            permutation: Perm::new_checked(
+                forward.into_boxed_slice(),
+                inverse.into_boxed_slice(),
+                n,
+            ),
+        })
+    }
+
+    /// Solve one or more columns, overwriting the right-hand sides.
+    pub fn solve_in_place(&self, rhs: ArrayViewMut2<'_, Complex32>) -> Result<(), LinalgError> {
+        solve_pivoted(self.factors, self.permutation.as_ref(), rhs, faer::Par::Seq)
+    }
 }
 
 /// Solve `A * X = B` from FEFF-compatible single-complex LU factors.
@@ -484,12 +672,12 @@ pub fn complex32_faer_lu_solve(
     lu: &Complex32FaerLu,
     right_hand_side: ArrayView2<'_, Complex32>,
 ) -> Result<Array2<Complex32>, LinalgError> {
-    if right_hand_side.nrows() != lu.order {
+    if right_hand_side.nrows() != lu.order() {
         return Err(LinalgError::LengthMismatch {
             left_name: "right hand side rows",
             left: right_hand_side.nrows(),
             right_name: "factor rows",
-            right: lu.order,
+            right: lu.order(),
         });
     }
 
@@ -508,27 +696,51 @@ pub fn complex32_faer_lu_solve(
 /// matching [`complex32_faer_lu_solve`]'s result exactly.
 pub fn complex32_faer_lu_solve_in_place(
     lu: &Complex32FaerLu,
-    mut right_hand_side: ArrayViewMut2<'_, Complex32>,
+    right_hand_side: ArrayViewMut2<'_, Complex32>,
 ) -> Result<(), LinalgError> {
-    if right_hand_side.nrows() != lu.order {
+    solve_pivoted(
+        lu.factors.as_ref(),
+        lu.permutation.as_ref(),
+        right_hand_side,
+        crate::parallelism(),
+    )
+}
+
+fn solve_pivoted(
+    factors: MatRef<'_, Complex32>,
+    permutation: PermRef<'_, usize>,
+    mut right_hand_side: ArrayViewMut2<'_, Complex32>,
+    par: faer::Par,
+) -> Result<(), LinalgError> {
+    if right_hand_side.nrows() != factors.nrows() {
         return Err(LinalgError::LengthMismatch {
             left_name: "right hand side rows",
             left: right_hand_side.nrows(),
             right_name: "factor rows",
-            right: lu.order,
+            right: factors.nrows(),
         });
     }
 
     let rows = right_hand_side.nrows();
     let cols = right_hand_side.ncols();
+    let solve = |rhs: MatMut<'_, Complex32>| {
+        let scratch = solve::solve_in_place_scratch::<usize, Complex32>(rows, cols, par);
+        solve::solve_in_place(
+            factors,
+            factors,
+            permutation,
+            rhs,
+            par,
+            MemStack::new(&mut MemBuffer::new(scratch)),
+        );
+    };
     if let Some(slice) = column_major_slice_mut(right_hand_side.view_mut()) {
-        lu.lu
-            .solve_in_place(MatMut::from_column_major_slice_mut(slice, rows, cols));
+        solve(MatMut::from_column_major_slice_mut(slice, rows, cols));
         return Ok(());
     }
 
-    let rhs = complex32_to_faer(right_hand_side.view());
-    let solution = lu.lu.solve(rhs.as_ref());
+    let mut solution = complex32_to_faer(right_hand_side.view());
+    solve(solution.as_mut());
     for row in 0..rows {
         for col in 0..cols {
             right_hand_side[(row, col)] = solution[(row, col)];

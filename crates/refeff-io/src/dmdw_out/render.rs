@@ -64,14 +64,14 @@ pub fn dmdw_out_string(data: &DmdwOutData) -> Result<String> {
 /// Read FEFF `dmdw.out` text from a file.
 pub fn read_dmdw_out(path: impl AsRef<Path>) -> Result<DmdwOutData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_dmdw_out(&text)
 }
 
 /// Write FEFF `dmdw.out` text to a file.
 pub fn write_dmdw_out(path: impl AsRef<Path>, data: &DmdwOutData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, dmdw_out_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, dmdw_out_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn write_subject(out: &mut String, subject: &DmdwOutSubject) -> Result<()> {

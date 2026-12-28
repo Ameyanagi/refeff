@@ -60,14 +60,14 @@ pub fn highz_out_string(data: &HighZOut) -> Result<String> {
 /// Read and parse a FEFF `HighZ.out` file.
 pub fn read_highz_out(path: impl AsRef<Path>) -> Result<HighZOut> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_highz_out_with_source(path.to_path_buf(), &text)
 }
 
 /// Write FEFF-compatible `HighZ.out` text to a file.
 pub fn write_highz_out(path: impl AsRef<Path>, data: &HighZOut) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, highz_out_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, highz_out_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn parse_highz_out_with_source(source: PathBuf, text: &str) -> Result<HighZOut> {
@@ -284,7 +284,7 @@ fn parse_highz_row(source: &Path, line_number: usize, line: &str) -> Result<High
 }
 
 fn parse_f64(source: &Path, line_number: usize, token: &str) -> Result<f64> {
-    let value = token.replace(['D', 'd'], "E").parse::<f64>().map_err(|_| {
+    let value = crate::format::parse_fortran_f64(token).map_err(|_| {
         parse_error(
             source,
             line_number,

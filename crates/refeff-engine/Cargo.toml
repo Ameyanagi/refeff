@@ -15,6 +15,7 @@ license.workspace = true
 workspace = true
 
 [features]
+gpu = ["refeff-core/gpu"]
 default = ["full"]
 # The smallest complete path-expansion pipeline. Shared FMS and SCREEN
 # implementation support remains available internally because ATOMIC/POT and
@@ -28,7 +29,7 @@ sfconv = ["exafs"]
 full = ["exafs", "sfconv"]
 
 [dependencies]
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 anyhow.workspace = true
 ndarray.workspace = true
 num-complex.workspace = true

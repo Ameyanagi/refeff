@@ -199,7 +199,7 @@ pub fn parse_xsecl_bin(
 /// Write FEFF `xsecl.bin` text to a file.
 pub fn write_xsecl_bin(path: impl AsRef<Path>, data: &XseclBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, xsecl_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, xsecl_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `xsecl.bin` text from a file.
@@ -209,7 +209,7 @@ pub fn read_xsecl_bin(
     energy_count: usize,
 ) -> Result<XseclBinData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_xsecl_bin(&text, pad_width, energy_count)
 }
 

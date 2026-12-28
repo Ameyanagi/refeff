@@ -295,6 +295,17 @@ pub struct PathfinderReduction {
     pub reduction: PathDegeneracyReduction,
 }
 
+/// Reduced paths and absorber-normalized geometry needed for `paths.dat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathfinderOutput {
+    /// Single-precision positions with the absorber in row zero.
+    pub atom_positions: Array2<Real>,
+    /// Potential indices in the same atom order.
+    pub atom_potentials: Vec<usize>,
+    /// Retained groups from FEFF's `pathsd` reduction.
+    pub reduction: PathDegeneracyReduction,
+}
+
 /// Result of FEFF `outcrt` output-path importance recalculation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathOutputImportance {

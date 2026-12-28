@@ -1,8 +1,97 @@
 use super::*;
 use crate::fms::{
-    FmsRealSpaceEnergyPoint, FmsRealSpacePlanInput, fms_real_space_plan, fms_real_space_spectrum,
-    fms_real_space_spectrum_batched,
+    FmsRealSpaceEnergyPoint, FmsRealSpacePlanInput, FmsSolver, fms_real_space_plan,
+    fms_real_space_spectrum, fms_real_space_spectrum_batched,
 };
+
+#[test]
+fn compact_lu_sweep_preserves_mixed_shells_and_error_order() -> Result<(), Box<dyn Error>> {
+    let atoms = [
+        FmsAtom {
+            position: [0., 0., 0.],
+            potential: 0,
+        },
+        FmsAtom {
+            position: [1., 0., 0.],
+            potential: 1,
+        },
+        FmsAtom {
+            position: [2., 0., 0.],
+            potential: 1,
+        },
+    ];
+    let geometry = fms_yprep_geometry(2, 2, &atoms)?;
+    let spin_orbit = spin_orbit_coupling_tables(2)?;
+    let xnlm = legendre_normalization_table(2)?;
+    let damping = Array2::zeros((3, 3));
+    let plan = fms_real_space_plan(FmsRealSpacePlanInput {
+        lfms: 1,
+        minv: 0,
+        spin_channels: 1,
+        spin_selector: 0,
+        atoms: &atoms,
+        max_potential: 1,
+        global_lmax: 2,
+        raw_potential_lmax: &[1, 2],
+        state_capacity: None,
+        spin_orbit: &spin_orbit,
+        direct_cutoff: 1.5,
+        mean_square_displacements: damping.view(),
+        xnlm: xnlm.view(),
+        rotations: geometry.rotations.view(),
+        calculated_l: &[true; 3],
+        convergence_tolerance: 0.,
+        zero_tolerance: 0.,
+        full_scattering_matrix_requested: false,
+        retain_setup: false,
+        retain_pair_tables: false,
+        retain_free_propagator: false,
+        retain_t_matrix: false,
+        retain_system_matrix: false,
+    })?;
+    let phases = Array3::from_shape_fn((1, 5, 2), |(_, l, p)| {
+        Complex32::new(0.02 * (p + 1) as f32 / (l + 1) as f32, 0.001)
+    });
+    let mut waves = (0..15)
+        .map(|i| [Complex32::new(1.3 + i as f32 * 0.15, 0.12)])
+        .collect::<Vec<_>>();
+    waves[4][0].im = f32::NAN;
+    let points = waves
+        .iter()
+        .map(|wave| FmsRealSpaceEnergyPoint {
+            wave_numbers: wave,
+            phase_shifts: phases.view(),
+        })
+        .collect::<Vec<_>>();
+    let reference = fms_real_space_spectrum(&plan, &points);
+    assert!(matches!(reference[4], Err(FmsError::NonFiniteWaveNumber)));
+    let solver = FmsSolver::default();
+    for budget in [Some(1), Some(5 * 8 * plan.state_count().pow(2)), None] {
+        let result = solver
+            .spectrum_batched(&plan, &points, budget)
+            .collect::<Vec<_>>();
+        assert_eq!(result.len(), reference.len());
+        for (i, (actual, expected)) in result.into_iter().zip(&reference).enumerate() {
+            if i == 4 {
+                assert!(matches!(actual, Err(FmsError::NonFiniteWaveNumber)));
+                continue;
+            }
+            let actual = actual?;
+            let expected = expected.as_ref().unwrap();
+            assert!(actual.free_propagator.is_none());
+            assert!(actual.scattering.system_matrix.is_none());
+            for (a, b) in actual
+                .scattering
+                .scattering
+                .iter()
+                .zip(&expected.scattering.scattering)
+            {
+                assert!((*a - *b).norm() < 2e-6 * (1. + b.norm()));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn fms_driver_setup_matches_feff_fmspack_prelude() -> Result<(), FmsError> {

@@ -151,13 +151,13 @@ pub fn parse_list_dat(text: &str) -> Result<ListDatData> {
 /// Write FEFF `list.dat` text to a file.
 pub fn write_list_dat(path: impl AsRef<Path>, data: &ListDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, list_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, list_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `list.dat` text from a file.
 pub fn read_list_dat(path: impl AsRef<Path>) -> Result<ListDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_list_dat(&text)
 }
 

@@ -3,7 +3,7 @@
 use ndarray::{Array1, Array2, Array3, Axis};
 
 use crate::{
-    Complex, FovrgDiracSolution, XsphRegularPhaseInput, besjh, besjn, fovrg_dirac_solver,
+    Complex, FovrgDiracSolution, XsphRegularPhaseInput, bessel::besjnh, fovrg_dirac_solver,
     xsph_regular_phase,
 };
 
@@ -335,16 +335,15 @@ pub fn screen_exact_radial_continuation_tail(
         validate_positive("radius", radius)?;
         let argument = input.wave_number * radius;
         validate_result_finite_complex("exact_continuation_argument", argument)?;
-        let bessel = besjn(argument, max_l)?;
-        let hankel = besjh(argument, max_l)?;
+        let (hankel, neumann) = besjnh(argument, max_l)?;
         rows[index] = screen_exact_radial_continuation(ScreenExactRadialContinuationInput {
             radius,
             phase_shift: input.phase_shift,
             wave_number: input.wave_number,
-            bessel_j_l: bessel.j[input.angular_momentum],
-            neumann_l: bessel.y[input.angular_momentum],
-            bessel_j_l_plus_1: bessel.j[max_l],
-            neumann_l_plus_1: bessel.y[max_l],
+            bessel_j_l: hankel.j[input.angular_momentum],
+            neumann_l: neumann[input.angular_momentum],
+            bessel_j_l_plus_1: hankel.j[max_l],
+            neumann_l_plus_1: neumann[max_l],
             hankel_l: hankel.h[input.angular_momentum],
             hankel_l_plus_1: hankel.h[max_l],
         })?;
@@ -553,17 +552,16 @@ fn screen_fovrg_channel_assembly_with_regular(
             })?;
     let muffin_tin_argument = input.wave_number * input.regular_solver.muffin_tin_radius;
     validate_result_finite_complex("fovrg_channel_muffin_tin_argument", muffin_tin_argument)?;
-    let bessel = besjn(muffin_tin_argument, bessel_order)?;
-    let hankel = besjh(muffin_tin_argument, bessel_order)?;
+    let (hankel, neumann) = besjnh(muffin_tin_argument, bessel_order)?;
     let irregular_initial_condition =
         screen_irregular_initial_condition(ScreenIrregularInitialConditionInput {
             muffin_tin_radius: input.regular_solver.muffin_tin_radius,
             phase_shift: input.phase_shift,
             wave_number: input.wave_number,
-            bessel_j_l: bessel.j[input.angular_momentum],
-            neumann_l: bessel.y[input.angular_momentum],
-            bessel_j_l_plus_1: bessel.j[bessel_order],
-            neumann_l_plus_1: bessel.y[bessel_order],
+            bessel_j_l: hankel.j[input.angular_momentum],
+            neumann_l: neumann[input.angular_momentum],
+            bessel_j_l_plus_1: hankel.j[bessel_order],
+            neumann_l_plus_1: neumann[bessel_order],
             hankel_l: hankel.h[input.angular_momentum],
             hankel_l_plus_1: hankel.h[bessel_order],
             use_hankel_boundary: input.use_hankel_boundary,

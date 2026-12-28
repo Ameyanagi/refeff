@@ -707,8 +707,11 @@ pub struct PotRholieDensityGrid {
 }
 
 /// Inputs for building FEFF `POT/scmt.f90` source rows from radial/FMS work arrays.
+///
+/// Use `()` for `Trace` when solving the scattering problem concurrently
+/// with [radial integration](PotScfContourSourceRowsInput::radial_rows).
 #[derive(Debug, Clone, Copy)]
-pub struct PotScfContourSourceRowsInput<'a> {
+pub struct PotScfContourSourceRowsInput<'a, Trace = ArrayView3<'a, Complex32>> {
     /// Complex energy for each source row in FEFF loop order.
     pub source_energies: ArrayView1<'a, Complex>,
     /// Source Loucks radial grid `ri`.
@@ -726,7 +729,7 @@ pub struct PotScfContourSourceRowsInput<'a> {
     /// Active angular-momentum channel count, FEFF `lx + 1`.
     pub angular_count: usize,
     /// Single-precision FMS scattering trace, indexed as `(source_point, l, potential)`.
-    pub scattering_trace: ArrayView3<'a, Complex32>,
+    pub scattering_trace: Trace,
     /// Regular large Dirac components, indexed as `(source_point, potential, l, source_radial)`.
     pub regular_large: ArrayView4<'a, Complex>,
     /// Regular small Dirac components, indexed as `(source_point, potential, l, source_radial)`.
@@ -738,12 +741,15 @@ pub struct PotScfContourSourceRowsInput<'a> {
 }
 
 /// FEFF `POT/scmt.f90` source rows ready for [`PotScfContourRunInput`].
+///
+/// A radial-only result has `Trace = ()` until
+/// [the FMS trace is attached](PotScfContourSourceRows::with_scattering_trace).
 #[derive(Debug, Clone, PartialEq)]
-pub struct PotScfContourSourceRows {
+pub struct PotScfContourSourceRows<Trace = Array3<Complex32>> {
     /// Complex source-row energies in FEFF loop order.
     pub source_energies: Array1<Complex>,
     /// Single-precision FMS scattering trace, indexed as `(source_point, l, potential)`.
-    pub scattering_trace: Array3<Complex32>,
+    pub scattering_trace: Trace,
     /// Scattering angular LDOS `xrhole`, indexed as `(source_point, l, potential)`.
     pub scattering_ldos: Array3<Complex>,
     /// Embedded angular LDOS `xrhoce` before FMS folding, indexed as `(source_point, l, potential)`.
@@ -1130,7 +1136,7 @@ impl LdosRholExactRadialTail {
     }
 }
 
-/// Raw `dfovrg` outputs and matching data for FEFF `LDOS/rhol.f90`.
+/// Raw `dfovrg` outputs and matching data for FEFF `POT/rholie.f90` and `LDOS/rhol.f90`.
 #[derive(Debug, Clone, Copy)]
 pub struct LdosRholRadialAssemblyInput<'a> {
     /// Radial grid `ri`.
@@ -1153,11 +1159,11 @@ pub struct LdosRholRadialAssemblyInput<'a> {
     pub angular_momentum: usize,
     /// FEFF one-based Wronskian match row, `jri`.
     pub match_index_1based: usize,
-    /// FEFF one-based first exact-tail row, `jri`.
+    /// FEFF one-based first exact-tail row, `jri`. Only LDOS replaces the tail.
     pub exact_tail_start_index_1based: usize,
 }
 
-/// Normalized radial components used by FEFF `LDOS/rhol.f90` density integrals.
+/// Normalized radial components for POT or LDOS density integrals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LdosRholRadialAssembly {
     /// FEFF `xfnorm = 1 / temp`.
@@ -1229,6 +1235,8 @@ pub struct LdosRholTableDriverInput<'a> {
     /// Each solver carries the prepared source potential, radial mesh, bound
     /// orbitals, and channel kappa. The driver overwrites only the regular /
     /// irregular FOVRG controls already handled by [`LdosRholChannelInput`].
+    /// For [`Self::solve_with_kinetic_energies`], supply one template per
+    /// angular momentum instead. Its kinetic energy is set from the grid.
     pub solvers: &'a [FovrgDiracSolverInput<'a>],
     /// Complex LDOS energy grid, FEFF `em`.
     pub energy_grid_hartree: ArrayView1<'a, Complex>,
@@ -1491,6 +1499,9 @@ pub enum DensityError {
         real: Real,
         imaginary: Real,
     },
+    /// An adaptive extension requires an unfinished contour on the same grid.
+    #[error("POT SCF contour is already bracketed or has different radial or angular dimensions")]
+    IncompatibleContourContinuation,
     /// A supplied SCMT source row does not match the generated contour energy.
     #[error(
         "pot_scf_contour_run_source_energies[{index}] is ({actual_real},{actual_imaginary}), expected ({expected_real},{expected_imaginary})"

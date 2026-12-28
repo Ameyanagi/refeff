@@ -4,10 +4,13 @@ use std::f64::consts::PI;
 
 use ndarray::{Array1, Array2, Array3, Array4, Array5, Axis, Slice};
 use num_complex::Complex32;
+use rayon::prelude::*;
 use refeff_linalg::{SymmetricTriangle, real64_symmetric_eigen};
 
-use crate::fovrg::{FovrgDiracSolverInput, fovrg_dirac_solver};
-use crate::interpolation::{terp, terpc};
+use crate::fovrg::{
+    FovrgDiracSolverInput, FovrgLocalDirac, FovrgRadialSolution, fovrg_dirac_solver,
+};
+use crate::interpolation::{CubicWindow, terp};
 use crate::quadrature::{csomm2, trap};
 use crate::rhorrp::{
     RhorrpExactRadialTailInput, RhorrpIrregularInitialConditionInput,
@@ -412,7 +415,9 @@ pub fn ldos_fmsdos_trace(input: LdosFmsdosTraceInput<'_>) -> Result<Array2<Compl
     let potential_count = input.scattering_matrices.shape()[2];
     let phase_offset = input.phase_shifts.shape()[1] / 2;
     let mut trace = Array2::<Complex>::zeros((input.angular_count, potential_count));
-    let imaginary = Complex::new(0.0, 1.0);
+    // FMSDOS declares gg, xphase and gtr as default COMPLEX. Widen only
+    // the finished trace, after the ordered single-precision reduction.
+    let twice_i = Complex32::new(0.0, 2.0);
 
     for potential in 0..potential_count {
         for angular in 0..input.angular_count {
@@ -429,18 +434,17 @@ pub fn ldos_fmsdos_trace(input: LdosFmsdosTraceInput<'_>) -> Result<Array2<Compl
                     name: "angular_count",
                     index: input.angular_count,
                 })?;
-            let mut diagonal_sum = Complex::new(0.0, 0.0);
+            let mut diagonal_sum = Complex32::default();
             for magnetic in 0..magnetic_count {
                 let channel = channel_start + magnetic;
                 let value = input.scattering_matrices[(channel, channel, potential)];
                 validate_complex32_scalar("ldos_fmsdos_gg", value)?;
-                diagonal_sum += widen_complex32(value);
+                diagonal_sum += value;
             }
             let phase = input.phase_shifts[(input.spin_index, phase_offset + angular, potential)];
             validate_complex32_scalar("ldos_fmsdos_phase", phase)?;
-            let normalization = (2 * angular + 1) as Real;
             let value =
-                diagonal_sum * (imaginary * 2.0 * widen_complex32(phase)).exp() / normalization;
+                widen_complex32(diagonal_sum * (twice_i * phase).exp() / magnetic_count as f32);
             validate_complex_scalar("ldos_fmsdos_trace", value)?;
             trace[(angular, potential)] = value;
         }
@@ -489,11 +493,12 @@ pub fn ldos_fmsdos_trace_grid(
 pub fn ldos_rhol_density(input: LdosRholDensityInput<'_>) -> Result<LdosRholDensity, DensityError> {
     validate_ldos_rhol_density_input(input)?;
 
-    let radii = input.radii.to_vec();
-    let regular_large = input.regular_large.to_vec();
-    let regular_small = input.regular_small.to_vec();
-    let irregular_large = input.irregular_large.to_vec();
-    let irregular_small = input.irregular_small.to_vec();
+    let radii = input.radii.as_slice().map_or_else(
+        || std::borrow::Cow::Owned(input.radii.to_vec()),
+        std::borrow::Cow::Borrowed,
+    );
+    let (regular_large, regular_small) = (input.regular_large, input.regular_small);
+    let (irregular_large, irregular_small) = (input.irregular_large, input.irregular_small);
     let integration_len = ldos_rhol_csomm2_integration_len(&radii, input.norman_radius)?;
 
     let small_component_factor = ldos_relativistic_small_component_factor(input.wave_number)?;
@@ -558,6 +563,25 @@ pub fn ldos_rhol_density(input: LdosRholDensityInput<'_>) -> Result<LdosRholDens
     })
 }
 
+struct RholieGrid {
+    source: Vec<Real>,
+    windows: Vec<CubicWindow>,
+}
+
+impl RholieGrid {
+    fn new(
+        source: ndarray::ArrayView1<'_, Real>,
+        output: ndarray::ArrayView1<'_, Real>,
+    ) -> Result<Self, DensityError> {
+        let source = source.to_vec();
+        let windows = output
+            .iter()
+            .map(|&radius| CubicWindow::new(&source, radius))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { source, windows })
+    }
+}
+
 /// Port the post-solver density work-array assembly in FEFF `POT/rholie.f90`.
 ///
 /// This helper starts after the regular and irregular radial solutions have
@@ -568,14 +592,20 @@ pub fn pot_rholie_density(
 ) -> Result<PotRholieDensity, DensityError> {
     validate_pot_rholie_density_input(input)?;
 
-    let source_radii = input.source_radii.to_vec();
-    let regular_large = input.regular_large.to_vec();
-    let regular_small = input.regular_small.to_vec();
-    let irregular_large = input.irregular_large.to_vec();
-    let irregular_small = input.irregular_small.to_vec();
-    let output_radii = input.output_radii.to_vec();
-    let integration_len = ldos_rhol_csomm2_integration_len(&source_radii, input.norman_radius)?;
+    let grid = RholieGrid::new(input.source_radii, input.output_radii)?;
+    let integration_len = ldos_rhol_csomm2_integration_len(&grid.source, input.norman_radius)?;
+    rholie_channel(input, &grid, integration_len)
+}
 
+fn rholie_channel(
+    input: PotRholieDensityInput<'_>,
+    grid: &RholieGrid,
+    integration_len: usize,
+) -> Result<PotRholieDensity, DensityError> {
+    let regular_large = input.regular_large;
+    let regular_small = input.regular_small;
+    let irregular_large = input.irregular_large;
+    let irregular_small = input.irregular_small;
     let small_component_factor = ldos_relativistic_small_component_factor(input.wave_number)?;
     let density_scale = ((2 * input.angular_momentum + 1) as Real)
         / (Complex::new(1.0, 0.0) + small_component_factor * small_component_factor)
@@ -596,7 +626,7 @@ pub fn pot_rholie_density(
 
     let near_origin_power = (2 * input.angular_momentum + 2) as Real;
     let scattering_integral = csomm2(
-        &source_radii[..integration_len],
+        &grid.source[..integration_len],
         &scattering_integrand[..integration_len],
         input.radial_step,
         near_origin_power,
@@ -605,10 +635,9 @@ pub fn pot_rholie_density(
     let scattering_ldos = scattering_integral * density_scale;
     validate_complex_scalar("pot_rholie_scattering_ldos", scattering_ldos)?;
 
-    let mut scattering_density = Array1::<Complex>::zeros(output_radii.len());
-    for (row, &radius) in output_radii.iter().enumerate() {
-        scattering_density[row] =
-            terpc(&source_radii, &scattering_integrand, 3, radius)?.value * density_scale;
+    let mut scattering_density = Array1::<Complex>::zeros(grid.windows.len());
+    for (row, window) in grid.windows.iter().enumerate() {
+        scattering_density[row] = window.value(&scattering_integrand) * density_scale;
     }
     validate_complex_values(
         "pot_rholie_scattering_density",
@@ -634,7 +663,7 @@ pub fn pot_rholie_density(
     )?;
 
     let embedded_integral = csomm2(
-        &source_radii[..integration_len],
+        &grid.source[..integration_len],
         &embedded_integrand[..integration_len],
         input.radial_step,
         1.0,
@@ -643,10 +672,9 @@ pub fn pot_rholie_density(
     let embedded_ldos = -(embedded_integral * density_scale);
     validate_complex_scalar("pot_rholie_embedded_ldos", embedded_ldos)?;
 
-    let mut embedded_density = Array1::<Complex>::zeros(output_radii.len());
-    for (row, &radius) in output_radii.iter().enumerate() {
-        embedded_density[row] =
-            -(terpc(&source_radii, &embedded_integrand, 3, radius)?.value * density_scale);
+    let mut embedded_density = Array1::<Complex>::zeros(grid.windows.len());
+    for (row, window) in grid.windows.iter().enumerate() {
+        embedded_density[row] = -(window.value(&embedded_integrand) * density_scale);
     }
     validate_complex_values(
         "pot_rholie_embedded_density",
@@ -667,6 +695,25 @@ pub fn pot_rholie_density_grid(
     input: PotRholieDensityGridInput<'_>,
 ) -> Result<PotRholieDensityGrid, DensityError> {
     validate_pot_rholie_density_grid_input(input)?;
+    let grid = RholieGrid::new(input.source_radii, input.output_radii)?;
+    rholie_angular_grid(input, &grid)
+}
+
+fn rholie_angular_grid(
+    input: PotRholieDensityGridInput<'_>,
+    grid: &RholieGrid,
+) -> Result<PotRholieDensityGrid, DensityError> {
+    let integration_len = ldos_rhol_csomm2_integration_len(&grid.source, input.norman_radius)?;
+    // The grid-level shape checks allow padding, but RHOLIE requires the
+    // radial dimension of each orbital to match the source exactly.
+    for (name, len) in [
+        ("pot_rholie_regular_large", input.regular_large.ncols()),
+        ("pot_rholie_regular_small", input.regular_small.ncols()),
+        ("pot_rholie_irregular_large", input.irregular_large.ncols()),
+        ("pot_rholie_irregular_small", input.irregular_small.ncols()),
+    ] {
+        ensure_length_match("pot_rholie_source_radii", grid.source.len(), name, len)?;
+    }
 
     let radial_count = input.output_radii.len();
     let mut scattering_ldos = Array1::<Complex>::zeros(input.angular_count);
@@ -676,18 +723,22 @@ pub fn pot_rholie_density_grid(
     let mut density_scale = Array1::<Complex>::zeros(input.angular_count);
 
     for angular in 0..input.angular_count {
-        let density = pot_rholie_density(PotRholieDensityInput {
-            source_radii: input.source_radii,
-            output_radii: input.output_radii,
-            regular_large: input.regular_large.index_axis(Axis(0), angular),
-            regular_small: input.regular_small.index_axis(Axis(0), angular),
-            irregular_large: input.irregular_large.index_axis(Axis(0), angular),
-            irregular_small: input.irregular_small.index_axis(Axis(0), angular),
-            radial_step: input.radial_step,
-            norman_radius: input.norman_radius,
-            wave_number: input.wave_number,
-            angular_momentum: angular,
-        })?;
+        let density = rholie_channel(
+            PotRholieDensityInput {
+                source_radii: input.source_radii,
+                output_radii: input.output_radii,
+                regular_large: input.regular_large.index_axis(Axis(0), angular),
+                regular_small: input.regular_small.index_axis(Axis(0), angular),
+                irregular_large: input.irregular_large.index_axis(Axis(0), angular),
+                irregular_small: input.irregular_small.index_axis(Axis(0), angular),
+                radial_step: input.radial_step,
+                norman_radius: input.norman_radius,
+                wave_number: input.wave_number,
+                angular_momentum: angular,
+            },
+            grid,
+            integration_len,
+        )?;
 
         scattering_ldos[angular] = density.scattering_ldos;
         embedded_ldos[angular] = density.embedded_ldos;
@@ -733,41 +784,65 @@ pub fn pot_rholie_density_grid(
 pub fn pot_scf_contour_source_rows(
     input: PotScfContourSourceRowsInput<'_>,
 ) -> Result<PotScfContourSourceRows, DensityError> {
-    validate_pot_scf_contour_source_rows_input(input)?;
+    input
+        .radial_rows()?
+        .with_scattering_trace(input.scattering_trace.to_owned())
+}
 
-    let point_count = input.source_energies.len();
-    let potential_count = input.highest_potential_index + 1;
-    let radial_count = input.output_radii.len();
-    let angular_count = input.angular_count;
-    let mut scattering_ldos =
-        Array3::<Complex>::zeros((point_count, angular_count, potential_count));
-    let mut embedded_ldos_source =
-        Array3::<Complex>::zeros((point_count, angular_count, potential_count));
-    let mut scattering_density =
-        Array4::<Complex>::zeros((point_count, radial_count, angular_count, potential_count));
-    let mut embedded_density_source =
-        Array3::<Complex>::zeros((point_count, radial_count, potential_count));
-    let mut density_scale = Array3::<Complex>::zeros((point_count, angular_count, potential_count));
+impl<Trace: Copy> PotScfContourSourceRowsInput<'_, Trace> {
+    /// Assemble RHOLIE rows independently of the FMS calculation.
+    pub fn radial_rows(self) -> Result<PotScfContourSourceRows<()>, DensityError> {
+        let input = self;
+        validate_pot_scf_contour_source_rows_input(input)?;
+        let radial_grid = RholieGrid::new(input.source_radii, input.output_radii)?;
 
-    for point in 0..point_count {
-        for potential in 0..potential_count {
-            let regular_large_point = input.regular_large.index_axis(Axis(0), point);
-            let regular_small_point = input.regular_small.index_axis(Axis(0), point);
-            let irregular_large_point = input.irregular_large.index_axis(Axis(0), point);
-            let irregular_small_point = input.irregular_small.index_axis(Axis(0), point);
-            let grid = pot_rholie_density_grid(PotRholieDensityGridInput {
-                source_radii: input.source_radii,
-                output_radii: input.output_radii,
-                regular_large: regular_large_point.index_axis(Axis(0), potential),
-                regular_small: regular_small_point.index_axis(Axis(0), potential),
-                irregular_large: irregular_large_point.index_axis(Axis(0), potential),
-                irregular_small: irregular_small_point.index_axis(Axis(0), potential),
-                radial_step: input.radial_step,
-                norman_radius: input.norman_radii[potential],
-                wave_number: input.wave_numbers[(point, potential)],
-                angular_count,
-            })?;
+        let point_count = input.source_energies.len();
+        let potential_count = input.highest_potential_index + 1;
+        let radial_count = input.output_radii.len();
+        let angular_count = input.angular_count;
+        let mut scattering_ldos =
+            Array3::<Complex>::zeros((point_count, angular_count, potential_count));
+        let mut embedded_ldos_source =
+            Array3::<Complex>::zeros((point_count, angular_count, potential_count));
+        let mut scattering_density =
+            Array4::<Complex>::zeros((point_count, radial_count, angular_count, potential_count));
+        let mut embedded_density_source =
+            Array3::<Complex>::zeros((point_count, radial_count, potential_count));
+        let mut density_scale =
+            Array3::<Complex>::zeros((point_count, angular_count, potential_count));
 
+        // Different potentials at one adaptive energy are independent too.
+        // Keep angular summation local and commit results in contour order.
+        let grids = (0..point_count * potential_count)
+            .into_par_iter()
+            .map(|index| {
+                let point = index / potential_count;
+                let potential = index % potential_count;
+                let regular_large_point = input.regular_large.index_axis(Axis(0), point);
+                let regular_small_point = input.regular_small.index_axis(Axis(0), point);
+                let irregular_large_point = input.irregular_large.index_axis(Axis(0), point);
+                let irregular_small_point = input.irregular_small.index_axis(Axis(0), point);
+                rholie_angular_grid(
+                    PotRholieDensityGridInput {
+                        source_radii: input.source_radii,
+                        output_radii: input.output_radii,
+                        regular_large: regular_large_point.index_axis(Axis(0), potential),
+                        regular_small: regular_small_point.index_axis(Axis(0), potential),
+                        irregular_large: irregular_large_point.index_axis(Axis(0), potential),
+                        irregular_small: irregular_small_point.index_axis(Axis(0), potential),
+                        radial_step: input.radial_step,
+                        norman_radius: input.norman_radii[potential],
+                        wave_number: input.wave_numbers[(point, potential)],
+                        angular_count,
+                    },
+                    &radial_grid,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (index, grid) in grids.into_iter().enumerate() {
+            let point = index / potential_count;
+            let potential = index % potential_count;
+            let grid = grid?;
             scattering_ldos
                 .index_axis_mut(Axis(0), point)
                 .index_axis_mut(Axis(1), potential)
@@ -789,38 +864,48 @@ pub fn pot_scf_contour_source_rows(
                 .index_axis_mut(Axis(1), potential)
                 .assign(&grid.density_scale);
         }
+
+        // Each grid has already checked its density, LDOS and scale values.
+        Ok(PotScfContourSourceRows {
+            source_energies: input.source_energies.to_owned(),
+            scattering_trace: (),
+            scattering_ldos,
+            embedded_ldos_source,
+            scattering_density,
+            embedded_density_source,
+            density_scale,
+        })
     }
+}
 
-    validate_complex_values(
-        "pot_scf_contour_source_rows_scattering_ldos",
-        scattering_ldos.iter().copied(),
-    )?;
-    validate_complex_values(
-        "pot_scf_contour_source_rows_embedded_ldos",
-        embedded_ldos_source.iter().copied(),
-    )?;
-    validate_complex_values(
-        "pot_scf_contour_source_rows_scattering_density",
-        scattering_density.iter().copied(),
-    )?;
-    validate_complex_values(
-        "pot_scf_contour_source_rows_embedded_density",
-        embedded_density_source.iter().copied(),
-    )?;
-    validate_complex_values(
-        "pot_scf_contour_source_rows_density_scale",
-        density_scale.iter().copied(),
-    )?;
-
-    Ok(PotScfContourSourceRows {
-        source_energies: input.source_energies.to_owned(),
-        scattering_trace: input.scattering_trace.to_owned(),
-        scattering_ldos,
-        embedded_ldos_source,
-        scattering_density,
-        embedded_density_source,
-        density_scale,
-    })
+impl PotScfContourSourceRows<()> {
+    /// Complete a contour grid once the FMS trace for its energies is ready.
+    pub fn with_scattering_trace(
+        self,
+        scattering_trace: Array3<Complex32>,
+    ) -> Result<PotScfContourSourceRows, DensityError> {
+        let (points, channels, potentials) = self.scattering_ldos.dim();
+        ensure_shape3(
+            "pot_scf_source_row_scattering_trace",
+            scattering_trace.shape(),
+            points,
+            channels,
+            potentials,
+        )?;
+        validate_complex32_values(
+            "pot_scf_source_row_scattering_trace",
+            scattering_trace.iter().copied(),
+        )?;
+        Ok(PotScfContourSourceRows {
+            scattering_trace,
+            source_energies: self.source_energies,
+            scattering_ldos: self.scattering_ldos,
+            embedded_ldos_source: self.embedded_ldos_source,
+            scattering_density: self.scattering_density,
+            embedded_density_source: self.embedded_density_source,
+            density_scale: self.density_scale,
+        })
+    }
 }
 
 /// Compose one FEFF `POT/scmt.f90` energy/potential density update.
@@ -907,16 +992,43 @@ pub fn ldos_rhol_exact_radial_tail(
 pub fn ldos_rhol_assemble_radial_components(
     input: LdosRholRadialAssemblyInput<'_>,
 ) -> Result<LdosRholRadialAssembly, DensityError> {
+    let mut components = pot_rholie_assemble_radial_components(input)?;
+    let exact_tail = ldos_rhol_exact_radial_tail(LdosRholExactRadialTailInput {
+        radii: input.radii,
+        start_index_1based: input.exact_tail_start_index_1based,
+        angular_momentum: input.angular_momentum,
+        phase_shift: input.phase_shift,
+        wave_number: input.wave_number,
+    })?;
+    let tail_start = exact_tail.start_index_1based - 1;
+    for offset in 0..exact_tail.row_count() {
+        let row = tail_start + offset;
+        components.regular_large[row] = exact_tail.regular_large[offset];
+        components.regular_small[row] = exact_tail.regular_small[offset];
+        components.irregular_large[row] = exact_tail.irregular_large[offset];
+        components.irregular_small[row] = exact_tail.irregular_small[offset];
+    }
+
+    Ok(components)
+}
+
+/// Normalize the regular and irregular spinors as in FEFF `POT/rholie.f90`.
+///
+/// POT integrates the solver output through the Norman sphere. Only
+/// `LDOS/rhol.f90` replaces the outer rows with the analytic solution.
+pub fn pot_rholie_assemble_radial_components(
+    input: LdosRholRadialAssemblyInput<'_>,
+) -> Result<LdosRholRadialAssembly, DensityError> {
     validate_ldos_rhol_radial_assembly_input(input)?;
 
     let regular_solution_scale = rhorrp_regular_solution_scale(RhorrpRegularSolutionScaleInput {
         phase_amplitude: input.phase_amplitude,
     })?
     .scale;
-    let mut regular_large = input
+    let regular_large = input
         .raw_regular_large
         .mapv(|value| value * regular_solution_scale);
-    let mut regular_small = input
+    let regular_small = input
         .raw_regular_small
         .mapv(|value| value * regular_solution_scale);
     validate_complex_values("ldos_rhol_regular_large", regular_large.iter().copied())?;
@@ -948,22 +1060,6 @@ pub fn ldos_rhol_assemble_radial_components(
         irregular_small[row] = transformed.small_component;
     }
 
-    let exact_tail = ldos_rhol_exact_radial_tail(LdosRholExactRadialTailInput {
-        radii: input.radii,
-        start_index_1based: input.exact_tail_start_index_1based,
-        angular_momentum: input.angular_momentum,
-        phase_shift: input.phase_shift,
-        wave_number: input.wave_number,
-    })?;
-    let tail_start = exact_tail.start_index_1based - 1;
-    for offset in 0..exact_tail.row_count() {
-        let row = tail_start + offset;
-        regular_large[row] = exact_tail.regular_large[offset];
-        regular_small[row] = exact_tail.regular_small[offset];
-        irregular_large[row] = exact_tail.irregular_large[offset];
-        irregular_small[row] = exact_tail.irregular_small[offset];
-    }
-
     Ok(LdosRholRadialAssembly {
         regular_solution_scale,
         irregular_phase_factor: wronskian.phase_factor,
@@ -981,7 +1077,22 @@ pub fn ldos_rhol_assemble_radial_components(
 /// irregular-boundary setup, irregular `dfovrg` pass, and LDOS radial assembly
 /// for one `(energy, l, potential)` channel.
 pub fn ldos_rhol_channel(input: LdosRholChannelInput<'_>) -> Result<LdosRholChannel, DensityError> {
+    solve_rhol_channel(input, None)
+}
+
+fn solve_rhol_channel(
+    input: LdosRholChannelInput<'_>,
+    local: Option<&[FovrgLocalDirac; 2]>,
+) -> Result<LdosRholChannel, DensityError> {
     validate_complex_scalar("ldos_rhol_channel_wave_number", input.wave_number)?;
+    let solve = |solver: FovrgDiracSolverInput<'_>| match local {
+        Some(pair) => pair[usize::from(solver.irregular)].solve(
+            solver.energy,
+            solver.muffin_tin_large_component,
+            solver.muffin_tin_small_component,
+        ),
+        None => fovrg_dirac_solver(solver).map(FovrgRadialSolution::from),
+    };
 
     let zero = Complex::new(0.0, 0.0);
     let regular_input = FovrgDiracSolverInput {
@@ -990,7 +1101,7 @@ pub fn ldos_rhol_channel(input: LdosRholChannelInput<'_>) -> Result<LdosRholChan
         muffin_tin_small_component: zero,
         ..input.solver
     };
-    let regular_solution = fovrg_dirac_solver(regular_input)?;
+    let regular_solution = solve(regular_input)?;
     let muffin_tin_match = rhorrp_muffin_tin_match(RhorrpMuffinTinMatchInput {
         muffin_tin_radius: input.solver.muffin_tin_radius,
         wave_number: input.wave_number,
@@ -1016,43 +1127,19 @@ pub fn ldos_rhol_channel(input: LdosRholChannelInput<'_>) -> Result<LdosRholChan
         muffin_tin_small_component: irregular_initial.small_component,
         ..input.solver
     };
-    let irregular_solution = fovrg_dirac_solver(irregular_input)?;
-
-    ensure_length_match(
-        "regular_solution.large_component",
-        regular_solution.large_component.len(),
-        "regular_solution.active_len",
-        regular_solution.active_len,
-    )?;
-    ensure_length_match(
-        "regular_solution.small_component",
-        regular_solution.small_component.len(),
-        "regular_solution.active_len",
-        regular_solution.active_len,
-    )?;
-    ensure_length_match(
-        "irregular_solution.large_component",
-        irregular_solution.large_component.len(),
-        "regular_solution.active_len",
-        regular_solution.active_len,
-    )?;
-    ensure_length_match(
-        "irregular_solution.small_component",
-        irregular_solution.small_component.len(),
-        "regular_solution.active_len",
-        regular_solution.active_len,
-    )?;
+    let irregular_solution = solve(irregular_input)?;
+    let active_len = regular_solution.large_component.len();
     ensure_len(
         "ldos_rhol_channel_radii",
         input.solver.radii.len(),
-        regular_solution.active_len,
+        active_len,
     )?;
-
-    let radial_count = regular_solution
-        .active_len
-        .min(input.solver.target_last_index + 1);
+    let radial_count = active_len.min(input.solver.target_last_index + 1);
     ensure_len("ldos_rhol_channel_radii", radial_count, 4)?;
-    let active_radii = Array1::from_iter(input.solver.radii.iter().take(radial_count).copied());
+    let active_radii = input
+        .solver
+        .radii
+        .slice_axis(Axis(0), Slice::from(..radial_count));
     let match_index_1based =
         input
             .solver
@@ -1090,8 +1177,8 @@ pub fn ldos_rhol_channel(input: LdosRholChannelInput<'_>) -> Result<LdosRholChan
         irregular_initial_large: irregular_initial.large_component,
         irregular_initial_small: irregular_initial.small_component,
         radial_components,
-        regular_active_len: regular_solution.active_len,
-        irregular_active_len: irregular_solution.active_len,
+        regular_active_len: active_len,
+        irregular_active_len: irregular_solution.large_component.len(),
         regular_iteration_count: regular_solution.iteration_count,
         irregular_iteration_count: irregular_solution.iteration_count,
         difficult_iterations: regular_solution.difficult_iterations
@@ -1148,93 +1235,151 @@ pub fn ldos_rhol_density_grid(
 ///
 /// This is the production-shaped bridge between prepared potential/radial
 /// source inputs and FEFF `ldosNN.dat`/`rhocNN.dat` payloads for the
-/// non-full-potential, non-spin branch. Solver inputs are traversed in FEFF
+/// non-full-potential, non-spin branch. Independent channels are returned in FEFF
 /// order `(energy, l)`, converted to `xrhole(l,ie)`/`xrhoce(l,ie)`, then passed
 /// through the Rust `ff2rho` table adapter.
 pub fn ldos_rhol_table_driver(
     input: LdosRholTableDriverInput<'_>,
 ) -> Result<LdosRholTableDriver, DensityError> {
-    validate_ldos_rhol_table_driver_input(input)?;
+    solve_rhol_table(input, None)
+}
 
+impl LdosRholTableDriverInput<'_> {
+    /// Solve a grid with one fixed FOVRG template per angular momentum.
+    /// Each row supplies the kinetic energy for all templates, replacing
+    /// their `energy` fields. The output energy grid still uses FEFF `em`.
+    pub fn solve_with_kinetic_energies(
+        self,
+        kinetic_energies: &[Complex],
+    ) -> Result<LdosRholTableDriver, DensityError> {
+        solve_rhol_table(self, Some(kinetic_energies))
+    }
+}
+
+fn solve_rhol_table(
+    input: LdosRholTableDriverInput<'_>,
+    kinetic_energies: Option<&[Complex]>,
+) -> Result<LdosRholTableDriver, DensityError> {
+    let channel_count = validate_ldos_rhol_table_driver_input(input, kinetic_energies)?;
     let energy_count = input.energy_grid_hartree.len();
-    let channel_count = input.solvers.len();
-    let mut channels = Vec::with_capacity(channel_count);
-    for energy_index in 0..energy_count {
-        for angular in 0..input.angular_count {
-            let solver_index = ldos_rhol_solver_index(energy_index, angular, input.angular_count)?;
-            channels.push(ldos_rhol_channel(LdosRholChannelInput {
-                solver: input.solvers[solver_index],
-                angular_momentum: angular,
-                wave_number: input.wave_numbers[energy_index],
-            })?);
-        }
+    // The general driver permits a different potential in every row. Only
+    // explicit angular templates share the two energy-independent setups.
+    // On setup failure use the ordinary path to preserve FEFF error order.
+    let local = if let Some(energies) = kinetic_energies
+        && energy_count > 1
+    {
+        input
+            .solvers
+            .iter()
+            .map(|&template| {
+                FovrgLocalDirac::prepare_pair(FovrgDiracSolverInput {
+                    energy: energies[0],
+                    muffin_tin_large_component: Complex::default(),
+                    muffin_tin_small_component: Complex::default(),
+                    ..template
+                })
+                .ok()
+                .flatten()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    // Integrate while the four radial vectors are local to this worker.
+    // Only scalar results, not the entire wavefunction grid, need to survive.
+    struct Channel {
+        rows: usize,
+        phase: Complex,
+        amplitude: Complex,
+        regular_iterations: usize,
+        irregular_iterations: usize,
+        difficult_iterations: usize,
+        density: Result<LdosRholDensity, DensityError>,
     }
-
-    let radial_count = channels
-        .first()
-        .map(|channel| channel.radial_components.row_count())
-        .ok_or(DensityError::LengthTooShort {
-            name: "ldos_rhol_table_solvers",
-            required: 1,
-            actual: 0,
-        })?;
-    let radii = ldos_rhol_shared_radii(input.solvers, radial_count)?;
-
-    let mut regular_large =
-        Array3::<Complex>::zeros((energy_count, input.angular_count, radial_count));
-    let mut regular_small =
-        Array3::<Complex>::zeros((energy_count, input.angular_count, radial_count));
-    let mut irregular_large =
-        Array3::<Complex>::zeros((energy_count, input.angular_count, radial_count));
-    let mut irregular_small =
-        Array3::<Complex>::zeros((energy_count, input.angular_count, radial_count));
-    let mut phase_shifts = Array2::<Complex>::zeros((input.angular_count, energy_count));
-    let mut phase_amplitudes = Array2::<Complex>::zeros((input.angular_count, energy_count));
-    let mut regular_iteration_counts = Array2::<usize>::zeros((input.angular_count, energy_count));
-    let mut irregular_iteration_counts =
-        Array2::<usize>::zeros((input.angular_count, energy_count));
-    let mut difficult_iterations = Array2::<usize>::zeros((input.angular_count, energy_count));
-
-    for energy_index in 0..energy_count {
-        for angular in 0..input.angular_count {
-            let solver_index = ldos_rhol_solver_index(energy_index, angular, input.angular_count)?;
-            let channel = &channels[solver_index];
-            ensure_length_match(
-                "ldos_rhol_channel_rows",
-                channel.radial_components.row_count(),
-                "ldos_rhol_table_radial_count",
-                radial_count,
+    let channels = (0..channel_count)
+        .into_par_iter()
+        .map(|index| {
+            let angular = index % input.angular_count;
+            let energy = index / input.angular_count;
+            let wave_number = input.wave_numbers[energy];
+            let solver = match kinetic_energies {
+                Some(energies) => FovrgDiracSolverInput {
+                    energy: energies[energy],
+                    ..input.solvers[angular]
+                },
+                None => input.solvers[index],
+            };
+            let channel = solve_rhol_channel(
+                LdosRholChannelInput {
+                    solver,
+                    angular_momentum: angular,
+                    wave_number,
+                },
+                local.get(angular).and_then(Option::as_ref),
             )?;
+            let components = &channel.radial_components;
+            let rows = components.row_count();
+            let density = ldos_rhol_density(LdosRholDensityInput {
+                radii: solver.radii.slice_axis(Axis(0), Slice::from(..rows)),
+                regular_large: components.regular_large.view(),
+                regular_small: components.regular_small.view(),
+                irregular_large: components.irregular_large.view(),
+                irregular_small: components.irregular_small.view(),
+                radial_step: input.radial_step,
+                norman_radius: input.norman_radius,
+                wave_number,
+                angular_momentum: angular,
+            });
+            Ok(Channel {
+                rows,
+                phase: channel.phase_shift,
+                amplitude: channel.phase_amplitude,
+                regular_iterations: channel.regular_iteration_count,
+                irregular_iterations: channel.irregular_iteration_count,
+                difficult_iterations: channel.difficult_iterations,
+                density,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>, DensityError>>()?;
 
-            phase_shifts[(angular, energy_index)] = channel.phase_shift;
-            phase_amplitudes[(angular, energy_index)] = channel.phase_amplitude;
-            regular_iteration_counts[(angular, energy_index)] = channel.regular_iteration_count;
-            irregular_iteration_counts[(angular, energy_index)] = channel.irregular_iteration_count;
-            difficult_iterations[(angular, energy_index)] = channel.difficult_iterations;
-            for row in 0..radial_count {
-                regular_large[(energy_index, angular, row)] =
-                    channel.radial_components.regular_large[row];
-                regular_small[(energy_index, angular, row)] =
-                    channel.radial_components.regular_small[row];
-                irregular_large[(energy_index, angular, row)] =
-                    channel.radial_components.irregular_large[row];
-                irregular_small[(energy_index, angular, row)] =
-                    channel.radial_components.irregular_small[row];
-            }
-        }
+    // Indexed collection preserves FEFF's first error. As in the serial
+    // driver, report solver and shared-grid errors before density errors.
+    let radial_count = channels[0].rows;
+    validate_ldos_rhol_shared_radii(input.solvers, radial_count)?;
+    for channel in &channels {
+        ensure_length_match(
+            "ldos_rhol_channel_rows",
+            channel.rows,
+            "ldos_rhol_table_radial_count",
+            radial_count,
+        )?;
     }
-
-    let density_grid = ldos_rhol_density_grid(LdosRholDensityGridInput {
-        radii: radii.view(),
-        regular_large: regular_large.view(),
-        regular_small: regular_small.view(),
-        irregular_large: irregular_large.view(),
-        irregular_small: irregular_small.view(),
-        wave_numbers: input.wave_numbers,
-        radial_step: input.radial_step,
-        norman_radius: input.norman_radius,
-        angular_count: input.angular_count,
-    })?;
+    let shape = (input.angular_count, energy_count);
+    let mut density_grid = LdosRholDensityGrid {
+        scattering_ldos: Array2::zeros(shape),
+        embedded_ldos: Array2::zeros(shape),
+        density_scale: Array2::zeros(shape),
+    };
+    let mut phase_shifts = Array2::zeros(shape);
+    let mut phase_amplitudes = Array2::zeros(shape);
+    let mut regular_iteration_counts = Array2::zeros(shape);
+    let mut irregular_iteration_counts = Array2::zeros(shape);
+    let mut difficult_iterations = Array2::zeros(shape);
+    for (index, channel) in channels.into_iter().enumerate() {
+        let slot = (index % input.angular_count, index / input.angular_count);
+        let density = channel.density?;
+        density_grid.scattering_ldos[slot] = density.scattering_ldos;
+        density_grid.embedded_ldos[slot] = density.embedded_ldos;
+        density_grid.density_scale[slot] = density.density_scale;
+        phase_shifts[slot] = channel.phase;
+        phase_amplitudes[slot] = channel.amplitude;
+        regular_iteration_counts[slot] = channel.regular_iterations;
+        irregular_iteration_counts[slot] = channel.irregular_iterations;
+        difficult_iterations[slot] = channel.difficult_iterations;
+    }
     let tables = ldos_ff2rho_tables(LdosFf2rhoInput {
         energy_grid_hartree: input.energy_grid_hartree,
         embedded_ldos: density_grid.embedded_ldos.view(),
@@ -1409,7 +1554,8 @@ fn validate_ldos_rhol_wavefunction_tables_input(
 
 fn validate_ldos_rhol_table_driver_input(
     input: LdosRholTableDriverInput<'_>,
-) -> Result<(), DensityError> {
+    kinetic_energies: Option<&[Complex]>,
+) -> Result<usize, DensityError> {
     ensure_len("rhol_energy", input.energy_grid_hartree.len(), 1)?;
     ensure_len("angular_count", input.angular_count, 1)?;
     ensure_length_match(
@@ -1426,12 +1572,27 @@ fn validate_ldos_rhol_table_driver_input(
             name: "rhol_energy*angular_count",
             index: input.angular_count,
         })?;
-    ensure_length_match(
-        "ldos_rhol_table_solvers",
-        input.solvers.len(),
-        "rhol_energy*angular_count",
-        solver_count,
-    )?;
+    if let Some(energies) = kinetic_energies {
+        ensure_length_match(
+            "kinetic_energies",
+            energies.len(),
+            "energy_grid_hartree",
+            input.energy_grid_hartree.len(),
+        )?;
+        ensure_length_match(
+            "ldos_rhol_table_solvers",
+            input.solvers.len(),
+            "angular_count",
+            input.angular_count,
+        )?;
+    } else {
+        ensure_length_match(
+            "ldos_rhol_table_solvers",
+            input.solvers.len(),
+            "rhol_energy*angular_count",
+            solver_count,
+        )?;
+    }
     validate_complex_values(
         "energy_grid_hartree",
         input.energy_grid_hartree.iter().copied(),
@@ -1447,38 +1608,20 @@ fn validate_ldos_rhol_table_driver_input(
             input.energy_grid_hartree.len(),
         )?;
     }
-    Ok(())
+    Ok(solver_count)
 }
 
-fn ldos_rhol_solver_index(
-    energy_index: usize,
-    angular: usize,
-    angular_count: usize,
-) -> Result<usize, DensityError> {
-    energy_index
-        .checked_mul(angular_count)
-        .and_then(|offset| offset.checked_add(angular))
-        .ok_or(DensityError::InvalidIndex {
-            name: "ldos_rhol_solver_index",
-            index: energy_index,
-        })
-}
-
-fn ldos_rhol_shared_radii(
+fn validate_ldos_rhol_shared_radii(
     solvers: &[FovrgDiracSolverInput<'_>],
     radial_count: usize,
-) -> Result<Array1<Real>, DensityError> {
-    let first = solvers.first().ok_or(DensityError::LengthTooShort {
-        name: "ldos_rhol_table_solvers",
-        required: 1,
-        actual: 0,
-    })?;
+) -> Result<(), DensityError> {
+    let first = &solvers[0];
     ensure_len(
         "ldos_rhol_table_solver_radii",
         first.radii.len(),
         radial_count,
     )?;
-    let radii = Array1::from_iter(first.radii.iter().take(radial_count).copied());
+    let radii = first.radii.slice_axis(Axis(0), Slice::from(..radial_count));
     validate_positive_real_values("ldos_rhol_table_radii", radii.view())?;
 
     for (solver_index, solver) in solvers.iter().enumerate().skip(1) {
@@ -1502,7 +1645,7 @@ fn ldos_rhol_shared_radii(
         }
     }
 
-    Ok(radii)
+    Ok(())
 }
 
 fn validate_ldos_fmsdos_trace_input(input: LdosFmsdosTraceInput<'_>) -> Result<(), DensityError> {
@@ -1741,7 +1884,7 @@ fn validate_pot_rholie_density_grid_input(
 }
 
 fn validate_pot_scf_contour_source_rows_input(
-    input: PotScfContourSourceRowsInput<'_>,
+    input: PotScfContourSourceRowsInput<'_, impl Copy>,
 ) -> Result<(), DensityError> {
     let point_count = input.source_energies.len();
     ensure_len("pot_scf_source_row_energies", point_count, 1)?;
@@ -1788,18 +1931,6 @@ fn validate_pot_scf_contour_source_rows_input(
         "pot_scf_source_row_wave_numbers",
         input.wave_numbers.iter().copied(),
     )?;
-    ensure_shape3(
-        "pot_scf_source_row_scattering_trace",
-        input.scattering_trace.shape(),
-        point_count,
-        input.angular_count,
-        potential_count,
-    )?;
-    validate_complex32_values(
-        "pot_scf_source_row_scattering_trace",
-        input.scattering_trace.iter().copied(),
-    )?;
-
     validate_pot_scf_source_wavefunction_shape(
         "pot_scf_source_row_regular_large",
         input.regular_large.shape(),

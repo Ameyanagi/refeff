@@ -313,14 +313,14 @@ pub fn rhorrp_orbital_tables_from_config_dat(
 /// Read FEFF `config.dat` text from a file.
 pub fn read_config_dat(path: impl AsRef<Path>) -> Result<ConfigDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_config_dat(&text)
 }
 
 /// Write FEFF `config.dat` text to a file.
 pub fn write_config_dat(path: impl AsRef<Path>, data: &ConfigDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, config_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, config_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -600,9 +600,7 @@ fn next_nonempty_line<'a>(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
+    crate::format::parse_fortran_f64(token)
         .map_err(|_| parse_error_value(line, format!("could not parse {field} from {token:?}")))
 }
 

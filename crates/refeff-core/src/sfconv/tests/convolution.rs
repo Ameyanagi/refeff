@@ -232,6 +232,24 @@ fn grater_integrate_matches_feff_reference() -> Result<(), SfconvError> {
 }
 
 #[test]
+fn grater_resolves_sharp_endpoint_with_many_split_points() -> Result<(), SfconvError> {
+    let splits = (1..=20).map(|i| i as f64 / 21.0).collect::<Vec<_>>();
+    let endpoint = 1.0 + 1.0e-9;
+    let integral = sfconv_grater_integrate(
+        |x| Ok(1.0 / (endpoint - x).sqrt()),
+        0.0,
+        1.0,
+        1.0e-10,
+        1.0e-7,
+        &splits,
+    )?;
+    assert!(integral.max_regions > 32);
+    let expected = 2.0 * (endpoint.sqrt() - (endpoint - 1.0).sqrt());
+    assert_close(integral.value, expected, 1.0e-6);
+    Ok(())
+}
+
+#[test]
 fn grater_integrate_rejects_invalid_inputs() {
     assert_eq!(
         sfconv_grater_integrate(Ok, 1.0, 1.0, 1.0e-6, 1.0e-6, &[]),

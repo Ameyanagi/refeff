@@ -103,6 +103,43 @@ fn integrated_response_matches_feff_contour_accumulation() -> Result<(), ScreenE
 }
 
 #[test]
+fn integrated_response_matches_stepwise_fortran_order_with_padding() -> Result<(), ScreenError> {
+    use ndarray::{Array2, Array3, Axis, ShapeBuilder};
+
+    let energies = array![
+        Complex::new(-1.2, 0.1),
+        Complex::new(-0.4, 0.3),
+        Complex::new(-0.1, 0.2),
+        Complex::new(0.1, 0.0),
+    ];
+    let slices = Array3::from_shape_fn((4, 5, 5).f(), |(energy, row, column)| {
+        if row > column || column >= 3 {
+            return Complex::new(f64::NAN, 0.0);
+        }
+        Complex::new((energy + row + 1) as f64, (column + energy) as f64)
+    });
+    let mut expected = Array2::zeros((3, 3).f());
+    for index in 0..energies.len() {
+        expected = screen_integrate_response_step(
+            expected.view(),
+            slices.index_axis(Axis(0), index),
+            screen_energy_integration_delta(energies.view(), index)?,
+            3,
+        )?;
+    }
+    let actual = screen_integrated_response(ScreenIntegratedResponseInput {
+        energies: energies.view(),
+        response_slices: slices.view(),
+        active_count: 3,
+    })?;
+    assert_eq!(
+        actual,
+        screen_symmetrize_response_upper(expected.view(), 3)?
+    );
+    Ok(())
+}
+
+#[test]
 fn integrated_response_rejects_energy_slice_count_mismatch() {
     let energies = array![Complex::new(0.0, 0.0), Complex::new(1.0, 0.0)];
     let response_slices = array![[[Complex::new(1.0, 0.0)]]];

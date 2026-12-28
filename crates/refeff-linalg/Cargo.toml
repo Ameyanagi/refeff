@@ -26,8 +26,18 @@ faer = { workspace = true, features = ["default"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 faer = { workspace = true, features = ["std", "linalg"] }
 
+# Accelerate supplies interleaved real GEMM for residuals and trailing LU updates.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+accelerate-src = "0.3"
+bytemuck = "1"
+ndarray = { workspace = true, features = ["blas"] }
+num-complex = { workspace = true, features = ["bytemuck"] }
+
 [dev-dependencies]
 criterion.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { workspace = true, features = ["rayon"] }
 
 [[bench]]
 name = "linalg"

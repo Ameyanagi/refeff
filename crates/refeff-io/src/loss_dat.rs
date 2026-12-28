@@ -111,13 +111,13 @@ pub fn loss_dat_lossless_string(data: &LossDatLosslessData) -> Result<String> {
 /// Write FEFF `loss.dat` text to a file.
 pub fn write_loss_dat(path: impl AsRef<Path>, data: &LossDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, loss_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, loss_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `loss.dat` text from a file.
 pub fn read_loss_dat(path: impl AsRef<Path>) -> Result<LossDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_loss_dat(&text)
 }
 
@@ -151,14 +151,11 @@ fn validate_len(field: &'static str, actual: usize, expected: usize) -> Result<(
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::LossDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::LossDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn validate_finite(field: &'static str, value: f64, row: usize) -> Result<()> {
@@ -180,7 +177,7 @@ fn invalid_loss_dat(field: &'static str, message: impl Into<String>) -> IoError 
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 #[cfg(test)]

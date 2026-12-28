@@ -102,7 +102,7 @@ fn parse_section(lines: &[(usize, &str)]) -> Result<ApotBinSection> {
             let data = rest.trim();
             if !data.is_empty() {
                 seen_data = true;
-                data_lines.push((line_number, data.to_string()));
+                data_lines.push((line_number, data));
             }
             continue;
         }
@@ -130,7 +130,7 @@ fn parse_section(lines: &[(usize, &str)]) -> Result<ApotBinSection> {
         }
 
         seen_data = true;
-        data_lines.push((line_number, line.to_string()));
+        data_lines.push((line_number, line));
     }
 
     let payload = match descriptor {
@@ -281,7 +281,7 @@ fn parse_fixed_width_shape(line_number: usize, shape_text: &str) -> Result<(usiz
 
 fn parse_records(
     column_types: Vec<ApotBinType>,
-    data_lines: &[(usize, String)],
+    data_lines: &[(usize, &str)],
 ) -> Result<ApotBinRecords> {
     if data_lines.is_empty() {
         return invalid_apot_bin(0, "record section is missing data rows");
@@ -367,7 +367,7 @@ fn parse_matrix(
     value_type: ApotBinType,
     rows: usize,
     columns: usize,
-    data_lines: &[(usize, String)],
+    data_lines: &[(usize, &str)],
 ) -> Result<ApotBinMatrix> {
     if rows == 0 || columns == 0 {
         return invalid_apot_bin(0, "matrix shape must be non-empty");
@@ -385,7 +385,9 @@ fn parse_matrix(
         ApotBinType::Int => {
             let mut values = Vec::with_capacity(checked_product(rows, columns)?);
             for (line_number, line) in data_lines {
-                values.extend(parse_i64_matrix_row(*line_number, line, columns)?);
+                parse_matrix_tokens(*line_number, line, columns, &mut values, |token| {
+                    parse_i64(*line_number, "integer matrix", token)
+                })?;
             }
             ApotBinMatrixValues::Int(Array2::from_shape_vec((rows, columns), values).map_err(
                 |source| {
@@ -396,7 +398,9 @@ fn parse_matrix(
         ApotBinType::Real | ApotBinType::Double => {
             let mut values = Vec::with_capacity(checked_product(rows, columns)?);
             for (line_number, line) in data_lines {
-                values.extend(parse_f64_matrix_row(*line_number, line, columns)?);
+                parse_matrix_tokens(*line_number, line, columns, &mut values, |token| {
+                    parse_f64(*line_number, "real matrix", token)
+                })?;
             }
             ApotBinMatrixValues::Real(Array2::from_shape_vec((rows, columns), values).map_err(
                 |source| invalid_apot_bin_value(0, format!("invalid real matrix shape: {source}")),
@@ -416,7 +420,9 @@ fn parse_matrix(
         ApotBinType::Text => {
             let mut values = Vec::with_capacity(checked_product(rows, columns)?);
             for (line_number, line) in data_lines {
-                values.extend(parse_text_matrix_row(*line_number, line, columns)?);
+                parse_matrix_tokens(*line_number, line, columns, &mut values, |token| {
+                    Ok(token.to_string())
+                })?;
             }
             ApotBinMatrixValues::Text(Array2::from_shape_vec((rows, columns), values).map_err(
                 |source| invalid_apot_bin_value(0, format!("invalid text matrix shape: {source}")),
@@ -427,39 +433,25 @@ fn parse_matrix(
     Ok(ApotBinMatrix { value_type, values })
 }
 
-fn parse_i64_matrix_row(line_number: usize, line: &str, columns: usize) -> Result<Vec<i64>> {
-    parse_matrix_tokens(line_number, line, columns, |token| {
-        parse_i64(line_number, "integer matrix", token)
-    })
-}
-
-fn parse_f64_matrix_row(line_number: usize, line: &str, columns: usize) -> Result<Vec<f64>> {
-    parse_matrix_tokens(line_number, line, columns, |token| {
-        parse_f64(line_number, "real matrix", token)
-    })
-}
-
-fn parse_text_matrix_row(line_number: usize, line: &str, columns: usize) -> Result<Vec<String>> {
-    parse_matrix_tokens(line_number, line, columns, |token| Ok(token.to_string()))
-}
-
 fn parse_matrix_tokens<T>(
     line_number: usize,
     line: &str,
     columns: usize,
+    values: &mut Vec<T>,
     parse: impl Fn(&str) -> Result<T>,
-) -> Result<Vec<T>> {
-    let tokens = line.split_whitespace().collect::<Vec<_>>();
-    if tokens.len() != columns {
+) -> Result<()> {
+    let start = values.len();
+    for token in line.split_whitespace() {
+        values.push(parse(token)?);
+    }
+    let count = values.len() - start;
+    if count != columns {
         return invalid_apot_bin(
             line_number,
-            format!(
-                "matrix row has {} token(s), expected {columns}",
-                tokens.len()
-            ),
+            format!("matrix row has {count} token(s), expected {columns}"),
         );
     }
-    tokens.into_iter().map(parse).collect()
+    Ok(())
 }
 
 fn parse_complex_matrix_row(

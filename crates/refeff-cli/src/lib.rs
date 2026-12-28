@@ -72,6 +72,18 @@ pub struct Cli {
     /// Worker threads for this calculation (0 selects automatic sizing).
     #[arg(long, global = true, value_name = "N")]
     pub threads: Option<usize>,
+
+    /// Real-space scattering solver. GPU requires a build with --features gpu.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    pub fms_backend: FmsChoice,
+}
+
+/// Compact CPU/GPU scattering policy for this calculation.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum FmsChoice {
+    Auto,
+    Dense,
+    Gpu,
 }
 
 /// A `refeff` subcommand.
@@ -120,6 +132,9 @@ pub enum Command {
         /// Existing output: reuse, recompute (replace the output tree), or error.
         #[arg(long, value_enum, default_value = "reuse")]
         existing: OutputPolicy,
+        /// Keep fresh handoffs in RAM until success. Reused output trees stay file-backed.
+        #[arg(long)]
+        in_memory: bool,
     },
     /// Run one FEFF10 module by name.
     #[command(after_help = "Supported names:\n  \
@@ -173,11 +188,17 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             })
             .transpose()?,
     };
+    let fms_backend = match cli.fms_backend {
+        FmsChoice::Auto => refeff::FmsBackend::Auto,
+        FmsChoice::Dense => refeff::FmsBackend::Dense,
+        FmsChoice::Gpu => refeff::FmsBackend::Gpu,
+    };
     let dir = cli.dir.as_deref();
     let command = cli.command.unwrap_or_else(|| Command::Run {
         input: PathBuf::from("feff.inp"),
         output: PathBuf::from("."),
         existing: OutputPolicy::Reuse,
+        in_memory: false,
     });
     let (mut data, summary) = match command {
         Command::Init { output } => {
@@ -268,10 +289,14 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             input,
             output,
             existing,
+            in_memory,
         } => {
             let input = resolve_path(dir, input);
             let output = resolve_path(dir, output);
-            let mut runner = refeff::Runner::new();
+            let mut runner = refeff::Runner::new().with_fms_backend(fms_backend);
+            if in_memory {
+                runner = runner.with_memory_staging();
+            }
             if !cli.quiet {
                 runner = runner.with_progress_sink(std::sync::Arc::new(ConsoleProgress {
                     verbose: cli.verbose,
@@ -288,9 +313,16 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             let report = runner.run_files(
                 refeff::FileRunRequest::new(&input, &output).with_existing_output_policy(policy),
             )?;
+            if cli.verbose {
+                for diagnostic in &report.diagnostics {
+                    if diagnostic.code.starts_with("fms_") {
+                        eprintln!("{}", diagnostic.message);
+                    }
+                }
+            }
             let spectra = ["xmu.dat", "chi.dat", "eels.dat", "rixsET.dat", "opcons.dat"]
                 .into_iter()
-                .filter(|name| output.join(name).is_file())
+                .filter(|name| report.artifacts.iter().any(|path| path == Path::new(name)))
                 .map(|name| output.join(name).display().to_string())
                 .collect::<Vec<_>>();
             let summary = format!(
@@ -322,6 +354,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
                         .to_path_buf()
                 });
             let options = refeff_engine::execution::ExecutionOptions {
+                fms_backend,
                 threads,
                 ..Default::default()
             };
@@ -554,6 +587,7 @@ mod tests {
             json: false,
             dir: None,
             threads: None,
+            fms_backend: FmsChoice::Auto,
         })?;
 
         assert!(output.join("global.inp").is_file());

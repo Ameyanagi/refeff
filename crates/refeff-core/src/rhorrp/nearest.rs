@@ -109,7 +109,7 @@ pub fn rhorrp_nearest_atom_table(
     })
 }
 
-fn nearest_atom_unchecked(
+pub(super) fn nearest_atom_unchecked(
     point: Vector3,
     atom_positions: ArrayView2<'_, Real>,
     atom_potentials: &[usize],

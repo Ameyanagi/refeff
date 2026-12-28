@@ -206,6 +206,43 @@ fn yprep_geometry_matches_feff_pair_rotation_sequence() -> Result<(), FmsError> 
 }
 
 #[test]
+fn repeated_directions_match_individual_rotations_bit_for_bit() -> Result<(), FmsError> {
+    let positions = [[0., 0., 0.], [1., -1., 2.], [2., -2., 4.], [0., 0., 3.]];
+    let atoms = positions.map(|position| FmsAtom {
+        position,
+        potential: 0,
+    });
+    let geometry = fms_yprep_geometry(3, 3, &atoms)?;
+    let bits = |z: Complex32| (z.re.to_bits(), z.im.to_bits());
+    for i in 0..atoms.len() {
+        for j in 0..atoms.len() {
+            if i == j {
+                continue;
+            }
+            let (theta, phi) = pair_polar_angles(&positions, i, j)?;
+            let pair = geometry
+                .rotations
+                .index_axis(Axis(5), i)
+                .index_axis_move(Axis(4), j);
+            for (branch, (angle, direction)) in [
+                (theta, FmsRotationDirection::Forward),
+                (-theta, FmsRotationDirection::Backward),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let expected = fms_rotation_matrix(3, 3, angle, phi, direction)?;
+                assert_eq!(
+                    pair.index_axis(Axis(3), branch).mapv(bits),
+                    expected.mapv(bits)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fms_cluster_helpers_reject_invalid_inputs() {
     let positions = [[0.0, 0.0, 0.0]];
     assert_eq!(

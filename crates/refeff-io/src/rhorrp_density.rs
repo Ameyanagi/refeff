@@ -275,14 +275,14 @@ pub fn write_rhorrp_density_text(
     data: &RhorrpDensityTextData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhorrp_density_text_string(data)?)
+    crate::fs::write(path, rhorrp_density_text_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF RHORRP ASCII density output from a file.
 pub fn read_rhorrp_density_text(path: impl AsRef<Path>) -> Result<RhorrpDensityTextData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rhorrp_density_text(&text)
 }
 

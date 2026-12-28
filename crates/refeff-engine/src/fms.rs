@@ -1,3 +1,5 @@
+use crate::dmdw_path::{DmdwPathInput, DmdwPathPlan};
+use refeff_io::fs::WorkspacePath as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,51 +11,44 @@ use ndarray::{
 };
 use num_complex::Complex32;
 use rayon::prelude::*;
+use refeff_core::fms::{
+    FmsBackend, FmsRealSpaceEnergyPoint, FmsRealSpacePlan, FmsRealSpacePlanInput,
+    FmsReciprocalAccumulator, FmsReciprocalCoreHoleInput, FmsReciprocalPlan, FmsSolver,
+    fms_real_space_plan, fms_reciprocal_apply_core_hole,
+};
 use refeff_core::{
-    Complex, FEFF_BOHR_ANGSTROM, FEFF_HARTREE_EV, FmsAtom, FmsDriverSetupInput,
-    FmsFullPotentialLuInput, FmsHubbardFullScatteringTransformInput,
-    FmsHubbardScatteringTransformInput, FmsHubbardTMatrixTableInput,
-    FmsHubbardTMatrixTransformInput, FmsSpinFreePropagatorMatrixInput, FmsYprepClusterInput,
-    LdosFmsdosTraceGridInput, MkgtrGreenTraceInput, MkgtrJasGreenTraceInput, MkgtrJasQPairMode,
+    Complex, FEFF_BOHR_ANGSTROM, FEFF_HARTREE_EV, FmsAtom, FmsFullPotentialLuInput,
+    FmsHubbardFullScatteringTransformInput, FmsHubbardScatteringTransformInput,
+    FmsHubbardTMatrixTableInput, FmsHubbardTMatrixTransformInput, FmsYprepClusterInput,
+    LdosFmsdosTraceInput, MkgtrGreenTraceInput, MkgtrJasGreenTraceInput, MkgtrJasQPairMode,
     MkgtrJasTransition, PolarizationTensorMode, Real, SpringDynamicalMatrix,
     SpringDynamicalMatrixInput, SpringEquationOfMotionInput, SpringInput, SpringRecursionInput,
     SpringRecursionState, TransitionBMatrixInput, classical_debye_waller_factor,
-    core_hole_quantum_numbers, dmdw_debye_waller_factors_from_poles, dmdw_lanczos_coefficients,
-    dmdw_lanczos_pole_spectrum, dmdw_mass_weighted_dynamical_matrix, dmdw_path_motion,
-    dmdw_project_seed_vector, dmdw_rigid_body_projection_modes,
-    equation_of_motion_debye_waller_factor, fms_driver_setup, fms_full_potential_lu_scattering,
-    fms_hubbard_back_transform_full_scattering, fms_hubbard_back_transform_scattering,
-    fms_hubbard_t_matrix_table, fms_hubbard_transform_t_matrix, fms_spin_free_propagator_matrix,
-    fms_spin_pair_tables, fms_yprep_cluster, fms_yprep_geometry, ldos_fmsdos_trace_grid,
+    core_hole_quantum_numbers, equation_of_motion_debye_waller_factor,
+    fms_full_potential_lu_scattering, fms_hubbard_back_transform_full_scattering,
+    fms_hubbard_back_transform_scattering, fms_hubbard_t_matrix_table,
+    fms_hubbard_transform_t_matrix, fms_yprep_cluster, fms_yprep_geometry, ldos_fmsdos_trace,
     legendre_normalization_table, mkgtr_green_trace, mkgtr_jas_green_trace, parse_spring_input,
     quantum_debye_waller_factor, recursion_debye_waller_factor, screen_fms_cluster_green_trace,
     sort_representative_atoms, spin_orbit_coupling_tables, spring_dynamical_matrix,
     transition_b_matrix, update_spring_recursion_state,
 };
-// `fms::{FmsRealSpaceEnergyPoint, FmsRealSpacePlanInput, fms_real_space_plan,
-// fms_real_space_spectrum}` are not yet re-exported from the `refeff_core` crate
-// root, so pull them in through the `fms` module path directly.
-use refeff_core::fms::{
-    FmsRealSpaceEnergyPoint, FmsRealSpacePlanInput, FmsReciprocalAccumulator,
-    FmsReciprocalCoreHoleInput, FmsReciprocalPlan, fms_real_space_plan,
-    fms_real_space_spectrum_batched, fms_reciprocal_apply_core_hole,
-};
+use refeff_io::handoffs::{read_gg, read_phase_bin};
 use refeff_io::{
-    DimensionsDat, DmdwCalculation, DmdwInput, EelsInput, FmsBinData, FmsCluster, FmsControl,
-    FmsDebye, FmsInput, FmsKspaceStaticHandoffSetup, FmslBinData, GeomDat, GgDatData, GgDatSection,
-    GlobalInput, GtrBinData, GtrDatData, GtrlDatData, HubbardAphaseBinData, HubbardInput,
+    DimensionsDat, EelsInput, FmsBinData, FmsCluster, FmsControl, FmsDebye, FmsInput,
+    FmsKspaceStaticHandoffSetup, FmslBinData, GeomDat, GgDatData, GgDatSection, GlobalInput,
+    GtrBinData, GtrDatData, GtrlDatData, HubbardAphaseBinData, HubbardInput,
     HubbardLdosGtrMBinData, HubbardTransformationBinData, LdosInput, ModuleLogData, PhaseBinData,
     PotBinData, PotInput, PotScfFmsSourceGridHandoff, PotScfFmsSourceGridHandoffInput,
     ReciprocalCell, ReciprocalInput, RhorrpGgDiagBinData, RhorrpGgSliceBinData,
     ScreenFmsClusterGreenHandoff, fms_bin_string, fms_kspace_ewald_energy_tables_from_handoff,
-    fms_kspace_ewald_energy_tables_with_state, fms_kspace_non_rel_structure_factor,
-    fms_kspace_setup_from_handoffs, fms_kspace_setup_from_static_handoffs,
-    fms_kspace_static_setup_from_handoffs, fms_kspace_t_matrix, genfmt_jas_q_angles_from_handoffs,
+    fms_kspace_ewald_energy_tables_with_state, fms_kspace_setup_from_handoffs,
+    fms_kspace_setup_from_static_handoffs, fms_kspace_static_setup_from_handoffs,
+    fms_kspace_t_matrix, genfmt_jas_q_angles_from_handoffs,
     genfmt_jas_transition_indices_from_handoffs, gg_dat_string, gtr_bin_from_ldos_trace_grid,
     gtr_dat_string, pot_scf_fms_source_grid_handoff, read_aphase_hubbard_bin_inferred, read_dym,
-    read_fms_bin, read_fmsl_bin, read_gg_bin, read_gg_dat, read_gtr_bin, read_gtr_dat,
-    read_gtrl_dat, read_module_log_dat, read_phase_bin, read_rhorrp_gg_diag_bin,
-    read_rhorrp_gg_slice_bin, read_transformation_hubbard_bin_inferred,
+    read_fms_bin, read_fmsl_bin, read_gtr_bin, read_gtr_dat, read_gtrl_dat, read_module_log_dat,
+    read_rhorrp_gg_diag_bin, read_rhorrp_gg_slice_bin, read_transformation_hubbard_bin_inferred,
     read_v_hubbard_bin_inferred, write_fms_bin, write_fmsl_bin, write_gg_bin, write_gg_dat,
     write_gtr_bin, write_gtr_dat, write_gtrl_dat, write_hubbard_ldos_gtr_m_bin,
     write_module_log_dat, write_rhorrp_gg_diag_bin, write_rhorrp_gg_slice_bin,
@@ -63,8 +58,6 @@ use refeff_io::{
 use refeff_io::{HubbardLdosGtrOffBinData, write_hubbard_ldos_gtr_off_bin};
 
 use crate::work_dir_for_input;
-
-const FMS_DMDW_MATCH_TOLERANCE_BOHR: Real = 0.01;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScreenFmsSourceGridInput<'a> {
@@ -88,6 +81,24 @@ pub(crate) struct PotScfFmsSourceGridInput<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct PotScfFmsPipelineCache {
     reciprocal: Option<PotScfReciprocalGeometryCache>,
+    real_space: Option<PotScfRealSpaceGeometry>,
+}
+
+#[derive(Debug, PartialEq)]
+struct PotScfGeometryKey {
+    geom_text: String,
+    cluster_radius: f32,
+    global_lmax: usize,
+    max_potential: usize,
+    solve_all_potentials: bool,
+    potential_lmax: Vec<i32>,
+}
+
+#[derive(Debug)]
+struct PotScfRealSpaceGeometry {
+    key: PotScfGeometryKey,
+    // FEFF skips FMS for single-atom clusters.
+    centers: Vec<Option<FmsRealSpacePlan<'static>>>,
 }
 
 #[derive(Debug)]
@@ -175,7 +186,7 @@ pub(crate) fn screen_fms_source_angular_count_for_potential_count(
     work_dir: &Path,
     potential_count: usize,
 ) -> Result<Option<usize>> {
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(None);
     }
 
@@ -207,7 +218,7 @@ pub(crate) fn run_mkgtr_for_input(input: &Path) -> Result<usize> {
 #[cfg(test)]
 pub(crate) fn has_cached_fms_output(work_dir: &Path) -> Result<bool> {
     let outputs = cached_output_paths(work_dir)?;
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(false);
     }
 
@@ -228,7 +239,7 @@ pub(crate) fn has_cached_fms_output(work_dir: &Path) -> Result<bool> {
 
 /// Whether the FMS solver matrix already exists before running the stage.
 pub(crate) fn has_cached_fms_solver_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -243,7 +254,7 @@ pub(crate) fn has_cached_fms_solver_output(work_dir: &Path) -> Result<bool> {
 /// Whether the FMS matrix solver can run from a cached `gg` matrix or complete
 /// phase/geometry source handoffs.
 pub(crate) fn has_runnable_fms_solver(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -260,7 +271,7 @@ pub(crate) fn has_runnable_fms_solver(work_dir: &Path) -> Result<bool> {
 
 /// Whether the MKGTR spectrum metadata and trace outputs already exist.
 pub(crate) fn has_cached_mkgtr_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -271,7 +282,7 @@ pub(crate) fn has_cached_mkgtr_output(work_dir: &Path) -> Result<bool> {
     }
     let fms_path = work_dir.join("fms.bin");
     let gtr_path = work_dir.join("gtr.dat");
-    if !fms_path.is_file() || !gtr_path.is_file() {
+    if !fms_path.is_artifact() || !gtr_path.is_artifact() {
         return Ok(false);
     }
     if let Some(selectors) = mkgtr_eels_polarization_selectors(work_dir)? {
@@ -283,12 +294,14 @@ pub(crate) fn has_cached_mkgtr_output(work_dir: &Path) -> Result<bool> {
         }
     }
     let global_path = work_dir.join("global.inp");
-    if !global_path.is_file() {
+    if !global_path.is_artifact() {
         return Ok(true);
     }
     let global = read_global_input(work_dir)?;
     if global.control.do_nrixs == 1 && global.control.ldecmx >= 0 {
-        return Ok(work_dir.join("fmsl.bin").is_file() && work_dir.join("gtrl.dat").is_file());
+        return Ok(
+            work_dir.join("fmsl.bin").is_artifact() && work_dir.join("gtrl.dat").is_artifact()
+        );
     }
     Ok(true)
 }
@@ -297,7 +310,7 @@ pub(crate) fn has_cached_mkgtr_output(work_dir: &Path) -> Result<bool> {
 /// stage that is not currently satisfiable from caches or Rust handoffs.
 #[cfg(feature = "full")]
 pub(crate) fn blocks_downstream_source_generation(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("fms.inp").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -339,29 +352,37 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let mut outputs = cached_output_paths(work_dir)?;
     let mut generated_source = None;
     if outputs.is_empty() {
-        generated_source = generate_gg_outputs_from_source_handoffs(work_dir, &input)?;
+        generated_source =
+            generate_gg_outputs_from_source_handoffs(work_dir, &input, HubbardTrace::Publish)?;
         outputs = cached_output_paths(work_dir)?;
         if outputs.is_empty() {
             bail!(
                 "FMS Green's-function generation requires cached FMS output or supported phase.bin/geom.dat/global.inp source handoffs"
             );
         }
-    } else if let Some(metadata) =
-        regenerate_stale_gg_outputs_from_source_handoffs(work_dir, &input, &outputs)?
-    {
+    } else if let Some(metadata) = regenerate_stale_gg_outputs_from_source_handoffs(
+        work_dir,
+        &input,
+        &outputs,
+        HubbardTrace::Publish,
+    )? {
         generated_source = Some(metadata);
         outputs = cached_output_paths(work_dir)?;
-    } else if let Some(metadata) =
-        recover_malformed_gg_outputs_from_source_handoffs(work_dir, &input, &outputs)?
-    {
+    } else if let Some(metadata) = recover_malformed_gg_outputs_from_source_handoffs(
+        work_dir,
+        &input,
+        &outputs,
+        HubbardTrace::Publish,
+    )? {
         generated_source = Some(metadata);
         outputs = cached_output_paths(work_dir)?;
     }
     if generated_source.is_some() {
         invalidate_derived_mkgtr_outputs(work_dir)?;
         outputs = cached_output_paths(work_dir)?;
+    } else {
+        repair_malformed_gg_companion_outputs(&outputs)?;
     }
-    repair_malformed_gg_companion_outputs(&outputs)?;
 
     let fms_metadata = if outputs
         .iter()
@@ -397,13 +418,14 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
                 .with_context(|| format!("failed to read {}", output.path.display()))?;
                 write_fmsl_cache(&output.path, &data)?;
             }
+            CachedOutputKind::GgBin | CachedOutputKind::GgDat if generated_source.is_some() => {}
             CachedOutputKind::GgBin => {
-                let data = read_gg_bin(&output.path)
+                let data = read_gg(&output.path)
                     .with_context(|| format!("failed to read {}", output.path.display()))?;
                 write_gg_bin_cache(&output.path, &data)?;
             }
             CachedOutputKind::GgDat => {
-                let data = read_gg_dat(&output.path)
+                let data = read_gg(&output.path)
                     .with_context(|| format!("failed to read {}", output.path.display()))?;
                 write_gg_dat_cache(&output.path, &data)?;
             }
@@ -441,7 +463,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
     let hubbard_transformation = write_optional_hubbard_transformation_cache(work_dir)?;
     let generated = generate_mkgtr_outputs_from_cached_gg(work_dir, &input, &outputs)?;
     let log_path = work_dir.join("log3.dat");
-    let log_count = if log_path.is_file() {
+    let log_count = if log_path.is_artifact() {
         write_optional_module_log(&log_path)?
     } else if let Some(metadata) = generated_source {
         write_generated_fms_module_log(&log_path, &input, &metadata, generated)?
@@ -460,6 +482,18 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 /// binaries behave like the upstream executables while [`run_in_dir`] remains
 /// the combined scheduler path.
 pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
+    run_fms_with_hubbard_trace(work_dir, HubbardTrace::Publish)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubbardTrace {
+    Publish,
+    PreserveLdos,
+    /// Replace the entire bootstrap spectrum, even if GG happens to match.
+    RefreshAfterLdos,
+}
+
+pub(crate) fn run_fms_with_hubbard_trace(work_dir: &Path, trace: HubbardTrace) -> Result<usize> {
     let input = read_input(work_dir)?;
     if !fms_enabled(&input) {
         return Ok(0);
@@ -468,21 +502,21 @@ pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
 
     let mut outputs = cached_output_paths(work_dir)?;
     let mut generated_source = None;
-    if cached_gg_output(&outputs).is_none() {
-        generated_source = generate_gg_outputs_from_source_handoffs(work_dir, &input)?;
+    if trace == HubbardTrace::RefreshAfterLdos || cached_gg_output(&outputs).is_none() {
+        generated_source = generate_gg_outputs_from_source_handoffs(work_dir, &input, trace)?;
         outputs = cached_output_paths(work_dir)?;
-        if cached_gg_output(&outputs).is_none() {
+        if generated_source.is_none() || cached_gg_output(&outputs).is_none() {
             bail!(
                 "FMS Green's-function generation requires cached FMS output or supported phase.bin/geom.dat/global.inp source handoffs"
             );
         }
     } else if let Some(metadata) =
-        regenerate_stale_gg_outputs_from_source_handoffs(work_dir, &input, &outputs)?
+        regenerate_stale_gg_outputs_from_source_handoffs(work_dir, &input, &outputs, trace)?
     {
         generated_source = Some(metadata);
         outputs = cached_output_paths(work_dir)?;
     } else if let Some(metadata) =
-        recover_malformed_gg_outputs_from_source_handoffs(work_dir, &input, &outputs)?
+        recover_malformed_gg_outputs_from_source_handoffs(work_dir, &input, &outputs, trace)?
     {
         generated_source = Some(metadata);
         outputs = cached_output_paths(work_dir)?;
@@ -490,8 +524,9 @@ pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
     if generated_source.is_some() {
         invalidate_derived_mkgtr_outputs(work_dir)?;
         outputs = cached_output_paths(work_dir)?;
+    } else {
+        repair_malformed_gg_companion_outputs(&outputs)?;
     }
-    repair_malformed_gg_companion_outputs(&outputs)?;
 
     let solver_outputs: Vec<_> = outputs
         .iter()
@@ -499,13 +534,14 @@ pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
         .collect();
     for output in &solver_outputs {
         match output.kind {
+            CachedOutputKind::GgBin | CachedOutputKind::GgDat if generated_source.is_some() => {}
             CachedOutputKind::GgBin => {
-                let data = read_gg_bin(&output.path)
+                let data = read_gg(&output.path)
                     .with_context(|| format!("failed to read {}", output.path.display()))?;
                 write_gg_bin_cache(&output.path, &data)?;
             }
             CachedOutputKind::GgDat => {
-                let data = read_gg_dat(&output.path)
+                let data = read_gg(&output.path)
                     .with_context(|| format!("failed to read {}", output.path.display()))?;
                 write_gg_dat_cache(&output.path, &data)?;
             }
@@ -527,14 +563,23 @@ pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
 
     let generated_companions = generate_gg_companion_outputs(work_dir, &outputs)?;
     let hubbard_transformation = write_optional_hubbard_transformation_cache(work_dir)?;
+    let regenerated = generated_source.is_some() || generated_companions > 0;
     let log_path = work_dir.join("log3.dat");
-    let log_count = if log_path.is_file() {
+    let log_count = if log_path.is_artifact() {
         write_optional_module_log(&log_path)?
     } else if let Some(metadata) = generated_source {
         write_generated_fms_module_log(&log_path, &input, &metadata, 0)?
     } else {
         write_generated_cached_fms_module_log(&log_path, 0)?
     };
+    crate::execution::record_action(
+        "fms",
+        if regenerated {
+            crate::StageStatus::Generated
+        } else {
+            crate::StageStatus::Cached
+        },
+    );
     Ok(solver_outputs.len() + generated_companions + hubbard_transformation + log_count)
 }
 
@@ -547,8 +592,8 @@ pub(crate) fn run_fms_in_dir(work_dir: &Path) -> Result<usize> {
 fn invalidate_derived_mkgtr_outputs(work_dir: &Path) -> Result<()> {
     for name in ["fms.bin", "gtr.dat", "fmsl.bin", "gtrl.dat"] {
         let path = work_dir.join(name);
-        if path.is_file() {
-            std::fs::remove_file(&path)
+        if path.is_artifact() {
+            refeff_io::fs::remove_file(&path)
                 .with_context(|| format!("failed to invalidate stale {}", path.display()))?;
         }
     }
@@ -641,9 +686,9 @@ fn decomposition_channel(input: &FmsInput) -> Result<usize> {
     Ok(input.decomposition_channels as usize)
 }
 
-fn read_input(work_dir: &Path) -> Result<FmsInput> {
+pub(super) fn read_input(work_dir: &Path) -> Result<FmsInput> {
     let input_path = work_dir.join("fms.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     FmsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -651,7 +696,7 @@ fn read_input(work_dir: &Path) -> Result<FmsInput> {
 
 fn read_global_input(work_dir: &Path) -> Result<GlobalInput> {
     let global_path = work_dir.join("global.inp");
-    let global_text = std::fs::read_to_string(&global_path)
+    let global_text = refeff_io::fs::read_to_string(&global_path)
         .with_context(|| format!("failed to read {}", global_path.display()))?;
     GlobalInput::parse_str(&global_path, &global_text)
         .with_context(|| format!("failed to parse {}", global_path.display()))
@@ -659,7 +704,7 @@ fn read_global_input(work_dir: &Path) -> Result<GlobalInput> {
 
 fn read_geom_dat(work_dir: &Path) -> Result<GeomDat> {
     let geom_path = work_dir.join("geom.dat");
-    let geom_text = std::fs::read_to_string(&geom_path)
+    let geom_text = refeff_io::fs::read_to_string(&geom_path)
         .with_context(|| format!("failed to read {}", geom_path.display()))?;
     GeomDat::parse_str(&geom_path, &geom_text)
         .with_context(|| format!("failed to parse {}", geom_path.display()))
@@ -667,7 +712,7 @@ fn read_geom_dat(work_dir: &Path) -> Result<GeomDat> {
 
 fn read_hubbard_input(work_dir: &Path) -> Result<HubbardInput> {
     let hubbard_path = work_dir.join("hubbard.inp");
-    let hubbard_text = std::fs::read_to_string(&hubbard_path)
+    let hubbard_text = refeff_io::fs::read_to_string(&hubbard_path)
         .with_context(|| format!("failed to read {}", hubbard_path.display()))?;
     HubbardInput::parse_str(&hubbard_path, &hubbard_text)
         .with_context(|| format!("failed to parse {}", hubbard_path.display()))
@@ -679,6 +724,16 @@ fn write_fms_cache(path: &Path, data: &FmsBinData) -> Result<()> {
 
 fn write_fmsl_cache(path: &Path, data: &FmslBinData) -> Result<()> {
     write_fmsl_bin(path, data).with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn write_generated_gg_pair(work_dir: &Path, data: &GgDatData) -> Result<()> {
+    let bytes = refeff_io::handoffs::generated_gg_bytes(data)?;
+    for name in ["gg.bin", "gg.dat"] {
+        let path = work_dir.join(name);
+        refeff_io::fs::write(&path, &bytes)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn write_gg_bin_cache(path: &Path, data: &GgDatData) -> Result<()> {
@@ -703,10 +758,10 @@ fn write_gtrl_dat_cache(path: &Path, data: &GtrlDatData) -> Result<()> {
 
 fn write_optional_hubbard_transformation_cache(work_dir: &Path) -> Result<usize> {
     let transformation_path = work_dir.join("transformation_hubbard.bin");
-    if !transformation_path.is_file() {
+    if !transformation_path.is_artifact() {
         return Ok(0);
     }
-    if !work_dir.join("hubbard.inp").is_file() || !work_dir.join("phase.bin").is_file() {
+    if !work_dir.join("hubbard.inp").is_artifact() || !work_dir.join("phase.bin").is_artifact() {
         return Ok(0);
     }
 
@@ -731,10 +786,10 @@ fn can_generate_gg_from_source_handoffs(work_dir: &Path, input: &FmsInput) -> Re
     if !supported_source_fms_controls(input) || !required_fms_source_handoffs_present(work_dir) {
         return Ok(false);
     }
-    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_file() {
+    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_artifact() {
         return Ok(false);
     }
-    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_file() {
+    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_artifact() {
         return Ok(false);
     }
     if input.control.idwopt == 5 && !can_read_fms_dmdw_handoffs(work_dir)? {
@@ -793,16 +848,17 @@ fn validate_declared_fms_source_handoff_files(work_dir: &Path, input: &FmsInput)
 }
 
 fn required_fms_source_handoffs_present(work_dir: &Path) -> bool {
-    work_dir.join("phase.bin").is_file()
-        && work_dir.join("geom.dat").is_file()
-        && work_dir.join("global.inp").is_file()
+    work_dir.join("phase.bin").is_artifact()
+        && work_dir.join("geom.dat").is_artifact()
+        && work_dir.join("global.inp").is_artifact()
 }
 
 fn active_hubbard_fms_source_requested(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("hubbard.inp").is_file() {
+    if !work_dir.join("hubbard.inp").is_artifact() {
         return Ok(false);
     }
-    Ok(read_hubbard_input(work_dir)?.mldos_hubb == 2 && work_dir.join("v_hubbard.bin").is_file())
+    Ok(read_hubbard_input(work_dir)?.mldos_hubb == 2
+        && work_dir.join("v_hubbard.bin").is_artifact())
 }
 
 fn can_generate_active_hubbard_gg_from_source_handoffs(
@@ -810,8 +866,8 @@ fn can_generate_active_hubbard_gg_from_source_handoffs(
     input: &FmsInput,
     phase: &PhaseBinData,
 ) -> Result<bool> {
-    if !work_dir.join("aphase_hubbard.bin").is_file()
-        || !work_dir.join("transformation_hubbard.bin").is_file()
+    if !work_dir.join("aphase_hubbard.bin").is_artifact()
+        || !work_dir.join("transformation_hubbard.bin").is_artifact()
     {
         return Ok(false);
     }
@@ -837,7 +893,7 @@ fn read_active_hubbard_fms_source_handoffs(
     let transformation_path = work_dir.join("transformation_hubbard.bin");
     read_v_hubbard_bin_inferred(&v_hubbard_path, phase.potential_count())
         .with_context(|| format!("failed to read {}", v_hubbard_path.display()))?;
-    if !aphase_path.is_file() || !transformation_path.is_file() {
+    if !aphase_path.is_artifact() || !transformation_path.is_artifact() {
         bail!(
             "active Hubbard FMS source generation requires aphase_hubbard.bin and transformation_hubbard.bin"
         );
@@ -1043,72 +1099,22 @@ fn validate_supported_source_debye_controls(input: &FmsInput) -> Result<()> {
 }
 
 fn can_read_fms_dmdw_handoffs(work_dir: &Path) -> Result<bool> {
-    let Some(calculation) = read_fms_dmdw_calculation(work_dir)? else {
+    let Some(input) = DmdwPathInput::read(work_dir, "FMS")? else {
         return Ok(false);
     };
-    validate_fms_dmdw_calculation(&calculation)?;
-    let dym_path = work_dir.join(&calculation.dym_file);
-    if !dym_path.is_file() {
-        return Ok(false);
-    }
-    Ok(read_dym(&dym_path).is_ok())
-}
-
-fn read_fms_dmdw_calculation(work_dir: &Path) -> Result<Option<DmdwCalculation>> {
-    let input_path = work_dir.join("dmdw.inp");
-    if !input_path.is_file() {
-        return Ok(None);
-    }
-    let input_text = std::fs::read_to_string(&input_path)
-        .with_context(|| format!("failed to read {}", input_path.display()))?;
-    let input = DmdwInput::parse_str(&input_path, &input_text)
-        .with_context(|| format!("failed to parse {}", input_path.display()))?;
-    match input {
-        DmdwInput::Disabled => Ok(None),
-        DmdwInput::Enabled(calculation) => Ok(Some(calculation)),
-    }
-}
-
-fn validate_fms_dmdw_calculation(calculation: &DmdwCalculation) -> Result<()> {
-    if calculation.order <= 0 {
-        bail!(
-            "FMS idwopt=5 requires a positive DMDW Lanczos order, got {}",
-            calculation.order
-        );
-    }
-    if calculation.temperature_flag <= 0 {
-        bail!(
-            "FMS idwopt=5 requires a positive DMDW temperature count, got {}",
-            calculation.temperature_flag
-        );
-    }
-    if !calculation.temperature.is_finite() {
-        bail!("FMS idwopt=5 requires a finite DMDW temperature");
-    }
-    if calculation.temperature_flag > 1 {
-        let temperature_max = calculation
-            .temperature_max
-            .context("FMS idwopt=5 DMDW multi-temperature input requires an upper temperature")?;
-        if !temperature_max.is_finite() {
-            bail!("FMS idwopt=5 requires a finite DMDW upper temperature");
-        }
-    }
-    if calculation.dym_file.trim().is_empty() {
-        bail!("FMS idwopt=5 requires a DMDW dynamical-matrix filename");
-    }
-    Ok(())
+    Ok(input.matrix_path.is_artifact() && read_dym(&input.matrix_path).is_ok())
 }
 
 fn generate_gg_outputs_from_source_handoffs(
     work_dir: &Path,
     input: &FmsInput,
+    trace: HubbardTrace,
 ) -> Result<Option<GeneratedFmsSourceMetadata>> {
-    let Some(generated) = build_gg_outputs_from_source_handoffs(work_dir, input)? else {
+    let Some(generated) = build_gg_outputs_from_source_handoffs(work_dir, input, trace)? else {
         return Ok(None);
     };
 
-    write_gg_bin_cache(&work_dir.join("gg.bin"), &generated.gg)?;
-    write_gg_dat_cache(&work_dir.join("gg.dat"), &generated.gg)?;
+    write_generated_gg_pair(work_dir, &generated.gg)?;
     write_generated_hubbard_gtr_m(work_dir, generated.hubbard_gtr_m.as_ref())?;
     if let Some(slice) = generated.gg_slice {
         write_rhorrp_gg_slice_bin(work_dir.join("gg_slice.bin"), &slice).with_context(|| {
@@ -1141,15 +1147,16 @@ fn write_generated_hubbard_gtr_m(
 fn build_gg_outputs_from_source_handoffs(
     work_dir: &Path,
     input: &FmsInput,
+    trace: HubbardTrace,
 ) -> Result<Option<GeneratedFmsSourceOutputs>> {
     if !required_fms_source_handoffs_present(work_dir) {
         return Ok(None);
     }
     validate_supported_source_fms_controls(input)?;
-    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_file() {
+    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_artifact() {
         bail!("FMS idwopt=4 source generation requires sig2.dat");
     }
-    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_file() {
+    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_artifact() {
         bail!(
             "FMS idwopt={} source generation requires spring.inp",
             input.control.idwopt
@@ -1209,6 +1216,7 @@ fn build_gg_outputs_from_source_handoffs(
             0,
             input.do_fms,
             false,
+            trace,
         )
         .context("failed to generate active Hubbard FMS gg cache from phase/geometry handoffs")?
     } else {
@@ -1239,7 +1247,7 @@ pub(crate) fn write_ldos_gtr_bin_source_handoffs(
     let mut written = 0;
     for output in outputs {
         let path = work_dir.join(format!("gtr{:02}.bin", output.central_potential));
-        if path.is_file()
+        if path.is_artifact()
             && read_gtr_bin(&path)
                 .is_ok_and(|cached| gtr_bin_matches_source_output(&cached, &output.data))
         {
@@ -1258,7 +1266,7 @@ pub(crate) fn write_hubbard_ldos_first_pass_traces(
     work_dir: &Path,
     ldos: &LdosInput,
 ) -> Result<usize> {
-    if !work_dir.join("fms.inp").is_file() || !required_fms_source_handoffs_present(work_dir) {
+    if !work_dir.join("fms.inp").is_artifact() || !required_fms_source_handoffs_present(work_dir) {
         return Ok(0);
     }
     let hubbard = read_hubbard_input(work_dir)?;
@@ -1437,7 +1445,7 @@ pub(crate) fn write_hubbard_ldos_first_pass_traces(
                 let mut wave_numbers_by_energy = Vec::with_capacity(energy_count);
                 let mut phase_shifts_by_energy = Vec::with_capacity(energy_count);
                 for energy in 0..energy_count {
-                    wave_numbers_by_energy.push(ldos_source_fms_wave_numbers(
+                    wave_numbers_by_energy.push(hubbard_ldos_fms_wave_numbers(
                         source.wavefunctions.wavefunctions.wave_numbers.view(),
                         energy,
                         central_potential,
@@ -1460,10 +1468,10 @@ pub(crate) fn write_hubbard_ldos_first_pass_traces(
                     })
                     .collect::<Vec<_>>();
 
-                for (energy, result) in
-                    fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
-                        .into_iter()
-                        .enumerate()
+                for (energy, result) in crate::execution::fms_solver()
+                    .spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
+                    .into_iter()
+                    .enumerate()
                 {
                     let scattering = result
                         .with_context(|| {
@@ -1580,6 +1588,7 @@ pub(crate) fn write_hubbard_ldos_independent_second_pass_trace(
         max_potential,
         1,
         true,
+        HubbardTrace::Publish,
     )
     .with_context(|| {
         format!(
@@ -1633,50 +1642,43 @@ fn scalar_matches(
     (cached - source).abs() <= absolute_tolerance + relative_tolerance * source.abs()
 }
 
+/// Ordinary LDOS uses the RHOL phase shifts, but FMSDOS computes its own
+/// nonrelativistic momentum from the last potential's shared reference.
+#[derive(Clone, Copy)]
+pub(crate) struct LdosFmsGrid<'a> {
+    pub energies_hartree: ArrayView1<'a, Complex>,
+    pub reference_hartree: Complex,
+    pub phase_shifts: ArrayView3<'a, Complex>,
+}
+
 /// Generate per-potential LDOS `gtrNN.bin` files from source FMS handoffs on
 /// the LDOS-card energy grid.
 pub(crate) fn write_ldos_gtr_bin_source_grid_handoff(
     work_dir: &Path,
     ldos: &LdosInput,
-    energy_grid_hartree: ArrayView1<'_, Complex>,
-    wave_numbers_bohr: ArrayView2<'_, Complex>,
-    phase_shifts: ArrayView3<'_, Complex>,
-) -> Result<usize> {
-    let Some(outputs) = build_ldos_gtr_bin_source_grid_handoff(
-        work_dir,
-        ldos,
-        energy_grid_hartree,
-        wave_numbers_bohr,
-        phase_shifts,
-    )?
-    else {
-        return Ok(0);
+    grid: LdosFmsGrid<'_>,
+) -> Result<Vec<GtrBinData>> {
+    let Some(outputs) = build_ldos_gtr_bin_source_grid_handoff(work_dir, ldos, grid)? else {
+        return Ok(Vec::new());
     };
 
-    let mut written = 0;
+    // Each center is generated in potential order. FMSDOS widens its final
+    // Complex32 trace, so writing gtrNN.bin cannot change the LDOS input.
+    let mut traces = Vec::with_capacity(outputs.len());
     for output in outputs {
         let path = work_dir.join(format!("gtr{:02}.bin", output.central_potential));
         write_gtr_bin_cache(&path, &output.data)?;
-        written += 1;
+        traces.push(output.data);
     }
-    Ok(written)
+    Ok(traces)
 }
 
 pub(crate) fn has_supported_ldos_gtr_bin_source_grid_handoff(
     work_dir: &Path,
     ldos: &LdosInput,
-    energy_grid_hartree: ArrayView1<'_, Complex>,
-    wave_numbers_bohr: ArrayView2<'_, Complex>,
-    phase_shifts: ArrayView3<'_, Complex>,
+    grid: LdosFmsGrid<'_>,
 ) -> Result<bool> {
-    Ok(ldos_gtr_bin_source_grid_setup(
-        work_dir,
-        ldos,
-        energy_grid_hartree,
-        wave_numbers_bohr,
-        phase_shifts,
-    )?
-    .is_some())
+    Ok(ldos_gtr_bin_source_grid_setup(work_dir, ldos, grid)?.is_some())
 }
 
 struct LdosGtrBinSourceOutput {
@@ -1687,7 +1689,7 @@ struct LdosGtrBinSourceOutput {
 struct LdosGtrBinSourceGridSetup {
     effective_input: FmsInput,
     global: GlobalInput,
-    phase: PhaseBinData,
+    phase: Arc<PhaseBinData>,
     geom: GeomDat,
     max_potential: usize,
 }
@@ -1699,7 +1701,7 @@ fn build_ldos_gtr_bin_source_handoffs(
     if !supported_ldos_fmsdos_source_controls(ldos) {
         return Ok(None);
     }
-    if !work_dir.join("fms.inp").is_file() || !required_fms_source_handoffs_present(work_dir) {
+    if !work_dir.join("fms.inp").is_artifact() || !required_fms_source_handoffs_present(work_dir) {
         return Ok(None);
     }
 
@@ -1708,10 +1710,10 @@ fn build_ldos_gtr_bin_source_handoffs(
     if validate_supported_source_fms_controls(&input).is_err() {
         return Ok(None);
     }
-    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_file() {
+    if input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_artifact() {
         return Ok(None);
     }
-    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_file() {
+    if matches!(input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_artifact() {
         return Ok(None);
     }
     if input.control.idwopt == 5 && !can_read_fms_dmdw_handoffs(work_dir)? {
@@ -1756,6 +1758,7 @@ fn build_ldos_gtr_bin_source_handoffs(
             &global,
             &phase,
             &geom,
+            None,
             central_potential,
         )?);
     }
@@ -1765,18 +1768,9 @@ fn build_ldos_gtr_bin_source_handoffs(
 fn build_ldos_gtr_bin_source_grid_handoff(
     work_dir: &Path,
     ldos: &LdosInput,
-    energy_grid_hartree: ArrayView1<'_, Complex>,
-    wave_numbers_bohr: ArrayView2<'_, Complex>,
-    phase_shifts: ArrayView3<'_, Complex>,
+    grid: LdosFmsGrid<'_>,
 ) -> Result<Option<Vec<LdosGtrBinSourceOutput>>> {
-    let Some(setup) = ldos_gtr_bin_source_grid_setup(
-        work_dir,
-        ldos,
-        energy_grid_hartree,
-        wave_numbers_bohr,
-        phase_shifts,
-    )?
-    else {
+    let Some(setup) = ldos_gtr_bin_source_grid_setup(work_dir, ldos, grid)? else {
         return Ok(None);
     };
 
@@ -1786,7 +1780,7 @@ fn build_ldos_gtr_bin_source_grid_handoff(
         for central_potential in 0..=setup.max_potential {
             outputs.push(build_zero_ldos_gtr_bin_source_grid(
                 &setup.effective_input,
-                energy_grid_hartree.len(),
+                grid.energies_hartree.len(),
                 setup.max_potential,
                 central_potential,
             )?);
@@ -1796,15 +1790,13 @@ fn build_ldos_gtr_bin_source_grid_handoff(
 
     let mut outputs = Vec::with_capacity(setup.max_potential + 1);
     for central_potential in 0..=setup.max_potential {
-        outputs.push(build_ldos_gtr_bin_for_source_grid_central_potential(
+        outputs.push(build_ldos_gtr_bin_for_central_potential(
             work_dir,
             &setup.effective_input,
             &setup.global,
             &setup.phase,
             &setup.geom,
-            energy_grid_hartree,
-            wave_numbers_bohr,
-            phase_shifts,
+            Some(grid),
             central_potential,
         )?);
     }
@@ -1814,17 +1806,15 @@ fn build_ldos_gtr_bin_source_grid_handoff(
 fn ldos_gtr_bin_source_grid_setup(
     work_dir: &Path,
     ldos: &LdosInput,
-    energy_grid_hartree: ArrayView1<'_, Complex>,
-    wave_numbers_bohr: ArrayView2<'_, Complex>,
-    phase_shifts: ArrayView3<'_, Complex>,
+    grid: LdosFmsGrid<'_>,
 ) -> Result<Option<LdosGtrBinSourceGridSetup>> {
     if !supported_ldos_fmsdos_source_controls(ldos) {
         return Ok(None);
     }
-    if energy_grid_hartree.is_empty() {
+    if grid.energies_hartree.is_empty() {
         bail!("LDOS FMS source grid requires at least one energy point");
     }
-    if !work_dir.join("fms.inp").is_file() || !required_fms_source_handoffs_present(work_dir) {
+    if !work_dir.join("fms.inp").is_artifact() || !required_fms_source_handoffs_present(work_dir) {
         return Ok(None);
     }
 
@@ -1853,28 +1843,21 @@ fn ldos_gtr_bin_source_grid_setup(
             max_potential
         );
     }
-    if phase_shifts.dim().0 != energy_grid_hartree.len() {
+    if grid.phase_shifts.dim().0 != grid.energies_hartree.len() {
         bail!(
             "LDOS RHORRP phase grid has {} energy point(s), expected {}",
-            phase_shifts.dim().0,
-            energy_grid_hartree.len()
+            grid.phase_shifts.dim().0,
+            grid.energies_hartree.len()
         );
     }
-    if wave_numbers_bohr.dim().0 != energy_grid_hartree.len() {
-        bail!(
-            "LDOS RHORRP wave-number grid has {} energy point(s), expected {}",
-            wave_numbers_bohr.dim().0,
-            energy_grid_hartree.len()
-        );
-    }
-    if phase_shifts.dim().2 <= max_potential || wave_numbers_bohr.dim().1 <= max_potential {
+    if grid.phase_shifts.dim().2 <= max_potential {
         return Ok(None);
     }
     let dimensions_lmax = read_optional_dimensions_lmax(work_dir)?;
     let effective_input = ldos_source_grid_effective_fms_input(
         &input,
         &phase,
-        phase_shifts.dim().1,
+        grid.phase_shifts.dim().1,
         dimensions_lmax,
         max_potential,
     )?;
@@ -1892,10 +1875,11 @@ fn ldos_gtr_bin_source_grid_setup(
     if validate_supported_source_fms_controls(&effective_input).is_err() {
         return Ok(None);
     }
-    if effective_input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_file() {
+    if effective_input.control.idwopt == 4 && !work_dir.join("sig2.dat").is_artifact() {
         return Ok(None);
     }
-    if matches!(effective_input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_file() {
+    if matches!(effective_input.control.idwopt, 1 | 2) && !work_dir.join("spring.inp").is_artifact()
+    {
         return Ok(None);
     }
     if effective_input.control.idwopt == 5 && !can_read_fms_dmdw_handoffs(work_dir)? {
@@ -1924,24 +1908,28 @@ fn ldos_phase_energy_grid_matches_input(ldos: &LdosInput, phase: &PhaseBinData) 
             .all(|(phase_energy, ldos_energy)| (phase_energy - ldos_energy).norm() <= 1.0e-8))
 }
 
-fn ldos_input_energy_grid_hartree(input: &LdosInput) -> Result<Array1<Complex>> {
-    let energy_count = usize::try_from(input.control.neldos)
+pub(crate) fn ldos_input_energy_grid_hartree(input: &LdosInput) -> Result<Array1<Complex>> {
+    let count = usize::try_from(input.control.neldos)
         .context("ldos.inp neldos must be non-negative and fit in usize")?;
-    if energy_count == 0 {
-        bail!("ldos.inp neldos must be positive");
-    }
+    ensure!(count > 0, "ldos.inp neldos must be positive");
 
-    let step_ev = if energy_count > 1 {
-        (input.mesh.emax - input.mesh.emin) / (energy_count - 1) as Real
+    // RELDOS converts the bounds before LDOSSUB steps through the contour.
+    let mut energy = input.mesh.emin / FEFF_HARTREE_EV;
+    let step = if count > 1 {
+        (input.mesh.emax / FEFF_HARTREE_EV - energy) / (count - 1) as Real
     } else {
         0.0
     };
-    Ok(Array1::from_shape_fn(energy_count, |index| {
-        Complex::new(
-            (input.mesh.emin + step_ev * index as Real) / FEFF_HARTREE_EV,
-            input.mesh.eimag / FEFF_HARTREE_EV,
-        )
-    }))
+    let width = if input.mesh.eimag < 0.0 {
+        3.0 * step
+    } else {
+        input.mesh.eimag / FEFF_HARTREE_EV
+    };
+    Ok(Array1::from_iter((0..count).map(|_| {
+        let point = Complex::new(energy, width);
+        energy += step;
+        point
+    })))
 }
 
 fn overlay_ldos_fms_controls(input: &mut FmsInput, ldos: &LdosInput) {
@@ -1959,10 +1947,10 @@ fn overlay_ldos_fms_controls(input: &mut FmsInput, ldos: &LdosInput) {
 
 fn read_optional_dimensions_lmax(work_dir: &Path) -> Result<Option<usize>> {
     let path = work_dir.join(".dimensions.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let dimensions = DimensionsDat::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1980,10 +1968,10 @@ fn read_optional_dimensions_lmax(work_dir: &Path) -> Result<Option<usize>> {
 
 fn fms_output_spin_capacity(work_dir: &Path, active_spin_count: usize) -> Result<usize> {
     let path = work_dir.join(".dimensions.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(active_spin_count);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let dimensions = DimensionsDat::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -2104,6 +2092,7 @@ fn build_ldos_gtr_bin_for_central_potential(
     global: &GlobalInput,
     phase: &PhaseBinData,
     geom: &GeomDat,
+    grid: Option<LdosFmsGrid<'_>>,
     central_potential: usize,
 ) -> Result<LdosGtrBinSourceOutput> {
     let max_potential = phase
@@ -2140,25 +2129,16 @@ fn build_ldos_gtr_bin_for_central_potential(
     let angular_count = global_lmax
         .checked_add(1)
         .context("LDOS FMS angular count is too large")?;
-    let channel_count = angular_count
-        .checked_mul(angular_count)
-        .context("LDOS FMS channel count is too large")?;
-    let signed_l_count = global_lmax
-        .checked_mul(2)
-        .and_then(|value| value.checked_add(1))
-        .context("LDOS FMS signed-l count is too large")?;
-    let mut scattering_matrices = Array4::<Complex32>::zeros((
-        phase.energy_count,
-        channel_count,
-        channel_count,
-        phase.potential_count(),
-    ));
-    let mut phase_shifts = Array4::<Complex32>::zeros((
-        phase.energy_count,
-        phase.spin_count,
-        signed_l_count,
-        phase.potential_count(),
-    ));
+    let (energy_count, main_count, auxiliary_count) = match grid {
+        Some(grid) => (grid.energies_hartree.len(), grid.energies_hartree.len(), 0),
+        None => (
+            phase.energy_count,
+            phase.main_energy_count,
+            phase.auxiliary_energy_count,
+        ),
+    };
+    let mut trace_grid =
+        Array3::<Complex>::zeros((energy_count, phase.potential_count(), angular_count));
 
     let plan = fms_real_space_plan(FmsRealSpacePlanInput {
         lfms: input.do_fms,
@@ -2191,17 +2171,30 @@ fn build_ldos_gtr_bin_for_central_potential(
         )
     })?;
 
-    let mut wave_numbers_by_energy = Vec::with_capacity(phase.energy_count);
-    let mut phase_shifts_by_energy = Vec::with_capacity(phase.energy_count);
-    for energy in 0..phase.energy_count {
-        wave_numbers_by_energy.push(fms_wave_numbers_in_units(phase, energy, 1.0)?);
-        phase_shifts_by_energy.push(fms_phase_shifts_for_energy(
-            phase,
-            input,
-            energy,
-            global_lmax,
-            max_potential,
-        )?);
+    let mut wave_numbers_by_energy = Vec::with_capacity(energy_count);
+    let mut phase_shifts_by_energy = Vec::with_capacity(energy_count);
+    for energy in 0..energy_count {
+        let (waves, phases) = if let Some(grid) = grid {
+            let kinetic = grid.energies_hartree[energy] - grid.reference_hartree;
+            let wave =
+                narrow_complex64_to_complex32((2.0 * kinetic).sqrt(), "LDOS FMS wave number")?;
+            let phases = ldos_source_fms_phase_shifts_for_energy(
+                grid.phase_shifts,
+                input,
+                energy,
+                global_lmax,
+                max_potential,
+                phase.potential_count(),
+            )?;
+            (vec![wave], phases)
+        } else {
+            (
+                fms_wave_numbers_in_units(phase, energy, 1.0)?,
+                fms_phase_shifts_for_energy(phase, input, energy, global_lmax, max_potential)?,
+            )
+        };
+        wave_numbers_by_energy.push(waves);
+        phase_shifts_by_energy.push(phases);
     }
     let points: Vec<FmsRealSpaceEnergyPoint<'_>> = wave_numbers_by_energy
         .iter()
@@ -2212,7 +2205,8 @@ fn build_ldos_gtr_bin_for_central_potential(
         })
         .collect();
 
-    for (energy, result) in fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
+    for (energy, result) in crate::execution::fms_solver()
+        .spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
         .into_iter()
         .enumerate()
     {
@@ -2225,32 +2219,23 @@ fn build_ldos_gtr_bin_for_central_potential(
             )
         })?;
 
-        scattering_matrices
-            .index_axis_mut(Axis(0), energy)
-            .assign(&result.scattering.scattering);
-        phase_shifts
-            .index_axis_mut(Axis(0), energy)
-            .assign(&phase_shifts_by_energy[energy]);
-    }
-
-    let mut trace_grid = ldos_fmsdos_trace_grid(LdosFmsdosTraceGridInput {
-        scattering_matrices: scattering_matrices.view(),
-        phase_shifts: phase_shifts.view(),
-        spin_index: 0,
-        angular_count,
-    })
-    .context("failed to project LDOS FMS trace grid")?;
-    for potential in 0..phase.potential_count() {
-        if potential != central_potential {
-            trace_grid
-                .index_axis_mut(Axis(1), potential)
-                .fill(Complex::new(0.0, 0.0));
+        // Project each solved matrix in place. Only the central column of
+        // this independent solve belongs in the corresponding gtrNN.bin.
+        let trace = ldos_fmsdos_trace(LdosFmsdosTraceInput {
+            scattering_matrices: result.scattering.scattering.view(),
+            phase_shifts: phase_shifts_by_energy[energy].view(),
+            spin_index: 0,
+            angular_count,
+        })
+        .context("failed to project LDOS FMS trace grid")?;
+        for angular in 0..angular_count {
+            trace_grid[(energy, central_potential, angular)] = trace[(angular, central_potential)];
         }
     }
     let data = gtr_bin_from_ldos_trace_grid(
         trace_grid.view(),
-        phase.main_energy_count,
-        phase.auxiliary_energy_count,
+        main_count,
+        auxiliary_count,
         max_potential,
         2,
     )
@@ -2281,169 +2266,6 @@ fn build_zero_ldos_gtr_bin_source_grid(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_ldos_gtr_bin_for_source_grid_central_potential(
-    work_dir: &Path,
-    input: &FmsInput,
-    global: &GlobalInput,
-    phase: &PhaseBinData,
-    geom: &GeomDat,
-    energy_grid_hartree: ArrayView1<'_, Complex>,
-    wave_numbers_bohr: ArrayView2<'_, Complex>,
-    source_phase_shifts: ArrayView3<'_, Complex>,
-    central_potential: usize,
-) -> Result<LdosGtrBinSourceOutput> {
-    let max_potential = phase
-        .potential_count()
-        .checked_sub(1)
-        .context("phase.bin requires at least one potential for LDOS FMS generation")?;
-    if central_potential > max_potential {
-        bail!(
-            "LDOS central potential {} exceeds maximum potential {}",
-            central_potential,
-            max_potential
-        );
-    }
-
-    let global_lmax = global_fms_lmax(input, max_potential)?;
-    let cluster_radius = effective_fms_cluster_radius(input)?;
-    let direct_cutoff = effective_fms_direct_cutoff(input)?;
-    let central =
-        i32::try_from(central_potential).context("LDOS central potential does not fit in i32")?;
-    // Preserve `yprep` radial order so the requested independent center stays
-    // in atom slot zero when the FMS driver selects its active potential.
-    let atoms = fms_atoms_from_geom(input, geom, max_potential, cluster_radius, central)?;
-    let geometry = fms_yprep_geometry(global_lmax, global_lmax, &atoms)
-        .context("failed to build LDOS FMS rotation geometry")?;
-    let spin_orbit = spin_orbit_coupling_tables(global_lmax)
-        .context("failed to build LDOS spin-orbit tables")?;
-    let xnlm = legendre_normalization_table(global_lmax)
-        .context("failed to build LDOS FMS normalization table")?;
-    let mean_square_displacements = fms_mean_square_displacements(work_dir, input, phase, &atoms)?;
-    let calculated_l = vec![true; global_lmax + 1];
-    let angular_count = global_lmax
-        .checked_add(1)
-        .context("LDOS FMS angular count is too large")?;
-    let channel_count = angular_count
-        .checked_mul(angular_count)
-        .context("LDOS FMS channel count is too large")?;
-    let signed_l_count = global_lmax
-        .checked_mul(2)
-        .and_then(|value| value.checked_add(1))
-        .context("LDOS FMS signed-l count is too large")?;
-    let energy_count = energy_grid_hartree.len();
-    let mut scattering_matrices = Array4::<Complex32>::zeros((
-        energy_count,
-        channel_count,
-        channel_count,
-        phase.potential_count(),
-    ));
-    let mut phase_shifts = Array4::<Complex32>::zeros((
-        energy_count,
-        phase.spin_count,
-        signed_l_count,
-        phase.potential_count(),
-    ));
-
-    let plan = fms_real_space_plan(FmsRealSpacePlanInput {
-        lfms: input.do_fms,
-        minv: input.control.minv,
-        spin_channels: phase.spin_count,
-        spin_selector: global.control.ispin,
-        atoms: &atoms,
-        max_potential,
-        global_lmax,
-        raw_potential_lmax: &input.lmaxph,
-        state_capacity: None,
-        spin_orbit: &spin_orbit,
-        direct_cutoff,
-        mean_square_displacements: mean_square_displacements.view(),
-        xnlm: xnlm.view(),
-        rotations: geometry.rotations.view(),
-        calculated_l: &calculated_l,
-        convergence_tolerance: input.cluster.toler1 as f32,
-        zero_tolerance: input.cluster.toler2 as f32,
-        full_scattering_matrix_requested: false,
-        retain_setup: false,
-        retain_pair_tables: false,
-        retain_free_propagator: false,
-        retain_t_matrix: false,
-        retain_system_matrix: false,
-    })
-    .with_context(|| {
-        format!(
-            "failed to prepare LDOS FMS source-grid real-space plan for central potential {central_potential}"
-        )
-    })?;
-
-    let mut wave_numbers_by_energy = Vec::with_capacity(energy_count);
-    let mut phase_shifts_by_energy = Vec::with_capacity(energy_count);
-    for energy in 0..energy_count {
-        wave_numbers_by_energy.push(ldos_source_fms_wave_numbers(
-            wave_numbers_bohr,
-            energy,
-            central_potential,
-        )?);
-        phase_shifts_by_energy.push(ldos_source_fms_phase_shifts_for_energy(
-            source_phase_shifts,
-            input,
-            energy,
-            global_lmax,
-            max_potential,
-            phase.potential_count(),
-        )?);
-    }
-    let points: Vec<FmsRealSpaceEnergyPoint<'_>> = wave_numbers_by_energy
-        .iter()
-        .zip(phase_shifts_by_energy.iter())
-        .map(|(wave_numbers, phases)| FmsRealSpaceEnergyPoint {
-            wave_numbers,
-            phase_shifts: phases.view(),
-        })
-        .collect();
-
-    for (energy, result) in fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
-        .into_iter()
-        .enumerate()
-    {
-        crate::execution::advance("fms", energy + 1, points.len())?;
-        let result = result.with_context(|| {
-            format!(
-                "failed to solve LDOS FMS source-grid central potential {} energy section {}",
-                central_potential,
-                energy + 1
-            )
-        })?;
-
-        scattering_matrices
-            .index_axis_mut(Axis(0), energy)
-            .assign(&result.scattering.scattering);
-        phase_shifts
-            .index_axis_mut(Axis(0), energy)
-            .assign(&phase_shifts_by_energy[energy]);
-    }
-
-    let mut trace_grid = ldos_fmsdos_trace_grid(LdosFmsdosTraceGridInput {
-        scattering_matrices: scattering_matrices.view(),
-        phase_shifts: phase_shifts.view(),
-        spin_index: 0,
-        angular_count,
-    })
-    .context("failed to project LDOS FMS source-grid trace grid")?;
-    for potential in 0..phase.potential_count() {
-        if potential != central_potential {
-            trace_grid
-                .index_axis_mut(Axis(1), potential)
-                .fill(Complex::new(0.0, 0.0));
-        }
-    }
-    let data = gtr_bin_from_ldos_trace_grid(trace_grid.view(), energy_count, 0, max_potential, 2)
-        .context("failed to package LDOS FMS source-grid trace grid as gtrNN.bin")?;
-    Ok(LdosGtrBinSourceOutput {
-        central_potential,
-        data,
-    })
-}
-
 pub(crate) fn build_screen_fms_source_grid_handoff(
     work_dir: &Path,
     phase: &PhaseBinData,
@@ -2479,7 +2301,7 @@ fn build_screen_fms_source_grid_handoff_with_potential_count(
     damping_metadata: FmsDebyeDampingMetadata<'_>,
     grid: ScreenFmsSourceGridInput<'_>,
 ) -> Result<Option<ScreenFmsClusterGreenHandoff>> {
-    if !work_dir.join("fms.inp").is_file() || !work_dir.join("geom.dat").is_file() {
+    if !work_dir.join("fms.inp").is_artifact() || !work_dir.join("geom.dat").is_artifact() {
         return Ok(None);
     }
 
@@ -2629,7 +2451,8 @@ fn build_screen_fms_source_grid_handoff_with_potential_count(
         })
         .collect();
 
-    for (energy, result) in fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
+    for (energy, result) in crate::execution::fms_solver()
+        .spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
         .into_iter()
         .enumerate()
     {
@@ -2732,9 +2555,9 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
     }
 
     let reciprocal_path = work_dir.join("reciprocal.inp");
-    let reciprocal_bytes = if reciprocal_path.is_file() {
+    let reciprocal_bytes = if reciprocal_path.is_artifact() {
         Some(
-            std::fs::read(&reciprocal_path)
+            refeff_io::fs::read(&reciprocal_path)
                 .with_context(|| format!("failed to read {}", reciprocal_path.display()))?,
         )
     } else {
@@ -2774,7 +2597,7 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
             .cell
             .as_ref()
             .context("reciprocal.inp ispace=0 requires a reciprocal cell block")?;
-        if work_dir.join("klist.in").is_file() {
+        if work_dir.join("klist.in").is_artifact() {
             bail!("POT reciprocal FMS klist.in override is not yet supported");
         }
         return build_pot_scf_reciprocal_fms_source_grid_handoff(
@@ -2792,33 +2615,11 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
         );
     }
 
-    let mut geom = read_geom_dat(work_dir)?;
-    // REAPOT divides double-precision coordinates by BOHR before FMSIE
-    // narrows them. Pair distances and wave numbers must use that same
-    // native unit system to preserve single-precision scattering phases.
-    for atom in &mut geom.atoms {
-        atom.x /= FEFF_BOHR_ANGSTROM;
-        atom.y /= FEFF_BOHR_ANGSTROM;
-        atom.z /= FEFF_BOHR_ANGSTROM;
-    }
-    if geom.nph != max_potential {
-        bail!(
-            "geom.dat nph {} does not match maximum potential {} for POT SCF FMS generation",
-            geom.nph,
-            max_potential
-        );
-    }
-
     let cluster_radius = narrow_nonnegative_f64_to_f32(
         f64::from(grid.pot.scattering.rfms1 as f32) / FEFF_BOHR_ANGSTROM,
         "POT SCF FMS cluster radius",
     )?;
     let direct_cutoff = 2.0 * cluster_radius;
-    let spin_orbit = spin_orbit_coupling_tables(global_lmax)
-        .context("failed to build POT SCF FMS spin-orbit tables")?;
-    let xnlm = legendre_normalization_table(global_lmax)
-        .context("failed to build POT SCF FMS normalization table")?;
-    let calculated_l = vec![true; source_angular_count];
     let channel_count = source_angular_count
         .checked_mul(source_angular_count)
         .context("POT SCF FMS channel count is too large")?;
@@ -2829,37 +2630,109 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
     let mut scattering_matrices =
         Array4::<Complex32>::zeros((energy_count, channel_count, channel_count, potential_count));
 
-    let central_potentials: Vec<usize> = if solve_all_potentials {
-        vec![0]
-    } else {
-        (0..potential_count).collect()
+    // Adaptive SCF adds one energy at a time. Only rebuild the clusters and
+    // their rotation tables when the actual geometry or selection changes.
+    let geom_path = work_dir.join("geom.dat");
+    let key = PotScfGeometryKey {
+        geom_text: refeff_io::fs::read_to_string(&geom_path)
+            .with_context(|| format!("failed to read {}", geom_path.display()))?,
+        cluster_radius,
+        global_lmax,
+        max_potential,
+        solve_all_potentials,
+        potential_lmax: fms_input.lmaxph.to_vec(),
     };
-    let mut contexts = Vec::with_capacity(central_potentials.len());
-    for central_potential in central_potentials {
-        let central = i32::try_from(central_potential)
-            .context("POT SCF FMS central potential does not fit in i32")?;
-        let mut atoms =
-            fms_atoms_from_geom(&fms_input, &geom, max_potential, cluster_radius, central)?;
-        // FEFF `POT/fmsie` with `lfms1=0` calls `yprep` independently for
-        // every central potential. Current FEFF `yprep` leaves its old
-        // `sortat` call disabled, so the requested central atom remains in
-        // slot zero. Moving potential 0 into that slot makes `fmspack`
-        // misidentify every non-absorber context as an absorber solve and
-        // leaves the requested `gg(:,:,central)` block empty.
-        if solve_all_potentials {
-            sort_representative_atoms(central, max_potential, &mut atoms)
-                .context("failed to prepare POT SCF FMS representative atoms from geom.dat")?;
+    let geometry = match &mut cache.real_space {
+        Some(cached) if cached.key == key => cached,
+        slot => {
+            let mut geom = GeomDat::parse_str(&geom_path, &key.geom_text)
+                .with_context(|| format!("failed to parse {}", geom_path.display()))?;
+            // REAPOT divides double-precision coordinates by BOHR before FMSIE
+            // narrows them. Pair distances and wave numbers must use that same
+            // native unit system to preserve single-precision scattering phases.
+            for atom in &mut geom.atoms {
+                atom.x /= FEFF_BOHR_ANGSTROM;
+                atom.y /= FEFF_BOHR_ANGSTROM;
+                atom.z /= FEFF_BOHR_ANGSTROM;
+            }
+            if geom.nph != max_potential {
+                bail!(
+                    "geom.dat nph {} does not match maximum potential {} for POT SCF FMS generation",
+                    geom.nph,
+                    max_potential
+                );
+            }
+
+            let spin_orbit = spin_orbit_coupling_tables(global_lmax)
+                .context("failed to build POT SCF FMS spin-orbit tables")?;
+            let xnlm = legendre_normalization_table(global_lmax)
+                .context("failed to build POT SCF FMS normalization table")?;
+            let calculated_l = vec![true; source_angular_count];
+            let center_count = if solve_all_potentials {
+                1
+            } else {
+                potential_count
+            };
+            let mut centers = Vec::with_capacity(center_count);
+            for central_potential in 0..center_count {
+                let central = i32::try_from(central_potential)
+                    .context("POT SCF FMS central potential does not fit in i32")?;
+                let mut atoms =
+                    fms_atoms_from_geom(&fms_input, &geom, max_potential, cluster_radius, central)?;
+                // FEFF `POT/fmsie` with `lfms1=0` calls `yprep` independently for
+                // every central potential. Current FEFF `yprep` leaves its old
+                // `sortat` call disabled, so the requested central atom remains in
+                // slot zero. Moving potential 0 into that slot makes `fmspack`
+                // misidentify every non-absorber context as an absorber solve and
+                // leaves the requested `gg(:,:,central)` block empty.
+                if solve_all_potentials {
+                    sort_representative_atoms(central, max_potential, &mut atoms).context(
+                        "failed to prepare POT SCF FMS representative atoms from geom.dat",
+                    )?;
+                }
+                if atoms.len() <= 1 {
+                    centers.push(None);
+                    continue;
+                }
+                let geometry = fms_yprep_geometry(global_lmax, global_lmax, &atoms)
+                    .context("failed to build POT SCF FMS rotation geometry")?;
+                let mean_square_displacements =
+                    Array2::<f32>::zeros((atoms.len(), atoms.len()).f());
+                let plan = fms_real_space_plan(FmsRealSpacePlanInput {
+                    lfms: grid.pot.run.lfms1,
+                    minv: 0,
+                    spin_channels: 1,
+                    spin_selector: 0,
+                    atoms: &atoms,
+                    max_potential,
+                    global_lmax,
+                    raw_potential_lmax: &fms_input.lmaxph,
+                    state_capacity: None,
+                    spin_orbit: &spin_orbit,
+                    direct_cutoff,
+                    mean_square_displacements: mean_square_displacements.view(),
+                    xnlm: xnlm.view(),
+                    rotations: geometry.rotations.view(),
+                    calculated_l: &calculated_l,
+                    convergence_tolerance: 0.0,
+                    zero_tolerance: 0.0,
+                    full_scattering_matrix_requested: false,
+                    retain_setup: false,
+                    retain_pair_tables: false,
+                    retain_free_propagator: false,
+                    retain_t_matrix: false,
+                    retain_system_matrix: false,
+                })
+                .with_context(|| {
+                    format!("failed to plan POT SCF FMS for potential {central_potential}")
+                })?;
+
+                centers.push(Some(plan.into_owned()));
+            }
+
+            slot.insert(PotScfRealSpaceGeometry { key, centers })
         }
-        let geometry = fms_yprep_geometry(global_lmax, global_lmax, &atoms)
-            .context("failed to build POT SCF FMS rotation geometry")?;
-        let mean_square_displacements = Array2::<f32>::zeros((atoms.len(), atoms.len()).f());
-        contexts.push((
-            central_potential,
-            atoms,
-            geometry,
-            mean_square_displacements,
-        ));
-    }
+    };
 
     // Wave numbers and phase shifts vary per energy but not per central-potential
     // context, so precompute them once and reuse across every context's sweep.
@@ -2905,51 +2778,45 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
         })
         .collect();
 
-    for (central_potential, atoms, geometry, mean_square_displacements) in &contexts {
-        // FEFF `POT/fmsie` only calls FMS when `inclus.gt.1`; otherwise
-        // `gtr` remains zero for this central cluster.
-        if atoms.len() <= 1 {
-            continue;
-        }
-        let plan = fms_real_space_plan(FmsRealSpacePlanInput {
-            lfms: if solve_all_potentials {
-                grid.pot.run.lfms1
-            } else {
-                0
-            },
-            minv: 0,
-            spin_channels: 1,
-            spin_selector: 0,
-            atoms,
-            max_potential,
-            global_lmax,
-            raw_potential_lmax: &fms_input.lmaxph,
-            state_capacity: None,
-            spin_orbit: &spin_orbit,
-            direct_cutoff,
-            mean_square_displacements: mean_square_displacements.view(),
-            xnlm: xnlm.view(),
-            rotations: geometry.rotations.view(),
-            calculated_l: &calculated_l,
-            convergence_tolerance: 0.0,
-            zero_tolerance: 0.0,
-            full_scattering_matrix_requested: false,
-            retain_setup: false,
-            retain_pair_tables: false,
-            retain_free_propagator: false,
-            retain_t_matrix: false,
-            retain_system_matrix: false,
-        })
-        .with_context(|| {
-            format!(
-                "failed to prepare POT SCF FMS real-space plan for central potential {central_potential}"
-            )
-        })?;
-
-        for (energy, result) in
-            fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
-                .into_iter()
-                .enumerate()
+    const MEMORY_BUDGET: usize = 512 * 1024 * 1024;
+    // Share the worker pool across centers when all of their live batches
+    // fit. This also covers adaptive SCF steps with just one energy. Keep
+    // multi-energy GPU submissions together in a single device queue.
+    // DANES and FPRIME take differences of large contributions. The
+    // Compton profile integrates the resulting density over millions of
+    // point pairs. A small SCF rounding shift can exceed either output's
+    // tolerance even when each reduced solve passes its residual check.
+    // Keep the original LU order for these potentials only.
+    let solver = if matches!(grid.pot.control.ispec.unsigned_abs(), 3..=5) {
+        FmsSolver::new(FmsBackend::Dense).map_err(anyhow::Error::msg)?
+    } else {
+        crate::execution::fms_solver()
+    };
+    let workers = rayon::current_num_threads();
+    let parallel_centers = geometry.centers.len() > 1
+        && workers > 1
+        && (energy_count == 1 || solver.backend() == FmsBackend::Auto)
+        && geometry
+            .centers
+            .iter()
+            .flatten()
+            .fold(0usize, |bytes, center| {
+                let n = center.state_count();
+                bytes.saturating_add(n.saturating_mul(n).saturating_mul(8 * 8))
+            })
+            <= MEMORY_BUDGET / workers.min(energy_count);
+    let solve_center = |(central_potential, mut output): (
+        usize,
+        ndarray::ArrayViewMut4<'_, Complex32>,
+    )|
+     -> Result<()> {
+        let Some(plan) = &geometry.centers[central_potential] else {
+            return Ok(());
+        };
+        for (energy, result) in solver
+            .spectrum_batched(plan, &points, Some(MEMORY_BUDGET))
+            .into_iter()
+            .enumerate()
         {
             let result = result.with_context(|| {
                 format!(
@@ -2960,19 +2827,38 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
             })?;
 
             if solve_all_potentials {
-                scattering_matrices
+                output
                     .index_axis_mut(Axis(0), energy)
                     .assign(&result.scattering.scattering);
             } else {
                 let source = result
                     .scattering
                     .scattering
-                    .index_axis(Axis(2), *central_potential);
-                let mut scattering_energy = scattering_matrices.index_axis_mut(Axis(0), energy);
-                let mut target = scattering_energy.index_axis_mut(Axis(2), *central_potential);
+                    .index_axis(Axis(2), central_potential);
+                let mut scattering_energy = output.index_axis_mut(Axis(0), energy);
+                let mut target = scattering_energy.index_axis_mut(Axis(2), 0);
                 target.assign(&source);
             }
         }
+        Ok(())
+    };
+    let output_width = if solve_all_potentials {
+        potential_count
+    } else {
+        1
+    };
+    let outputs = scattering_matrices.axis_chunks_iter_mut(Axis(3), output_width);
+    if parallel_centers {
+        for result in outputs
+            .into_par_iter()
+            .enumerate()
+            .map(solve_center)
+            .collect::<Vec<_>>()
+        {
+            result?;
+        }
+    } else {
+        outputs.enumerate().try_for_each(solve_center)?;
     }
 
     pot_scf_fms_source_grid_handoff(PotScfFmsSourceGridHandoffInput {
@@ -2986,10 +2872,10 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
 
 fn read_optional_fms_reciprocal_input(work_dir: &Path) -> Result<Option<ReciprocalInput>> {
     let path = work_dir.join("reciprocal.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     ReciprocalInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
@@ -3001,39 +2887,50 @@ fn integrate_reciprocal_fms_k_points(
     tables: &refeff_core::KSpaceEwaldEnergyTables,
     energy: usize,
     plan: &FmsReciprocalPlan,
+    geometry: Option<&refeff_core::KSpaceMeshGeometry<'_>>,
     stage: &str,
 ) -> Result<Array2<Complex32>> {
-    let mut accumulator = FmsReciprocalAccumulator::new(plan.order())?;
-    let chunk_size = rayon::current_num_threads().max(1);
-    for start in (0..setup.k_points.nrows()).step_by(chunk_size) {
-        let end = (start + chunk_size).min(setup.k_points.nrows());
-        let solved = (start..end)
-            .into_par_iter()
-            .map(|point| -> Result<Array2<Complex32>> {
-                let structure = fms_kspace_non_rel_structure_factor(
-                    setup, tables, energy, 0, point,
-                )
-                .with_context(|| {
-                    format!(
-                        "failed {stage} reciprocal structure factor at energy {}, k-point {}",
-                        energy + 1,
-                        point + 1
-                    )
-                })?;
-                plan.solve_k_point(structure.structure_factor.view())
-                    .with_context(|| {
-                        format!(
-                            "failed {stage} reciprocal KKR solve at energy {}, k-point {}",
-                            energy + 1,
-                            point + 1
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // FEFF accumulates k-points in mesh order.  Parallelize only the
-        // independent solves; apply weights serially in that exact order.
-        for (offset, green) in solved.iter().enumerate() {
-            accumulator.push(setup.k_weights[start + offset], green.view())?;
+    let mut accumulator = FmsReciprocalAccumulator::new(plan.output_order())?;
+    if setup.k_points.nrows() != 0 {
+        let point_error = |point: usize| {
+            format!(
+                "failed {stage} reciprocal structure factor at energy {}, k-point {}",
+                energy + 1,
+                point + 1
+            )
+        };
+        let evaluate = refeff_io::band_dat::fms_kspace_non_rel_structure_factor_mesh_with_geometry(
+            setup, tables, energy, 0, geometry,
+        )
+        .with_context(|| point_error(0))?;
+        // A barrier after each wave of workers leaves faster cores idle.
+        // Buffer several waves in mesh order. Limit extra Green matrices
+        // to 32 MiB per active energy, since POT can run energies in parallel.
+        let workers = rayon::current_num_threads();
+        let matrix_bytes = size_of::<Complex32>() * plan.output_order().pow(2);
+        let extra = (32 * 1024 * 1024 / matrix_bytes).min(7 * workers);
+        let chunk_size = workers + extra;
+        for start in (0..setup.k_points.nrows()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(setup.k_points.nrows());
+            let solved = (start..end)
+                .into_par_iter()
+                .map(|point| -> Result<Array2<Complex32>> {
+                    let structure = evaluate(point).with_context(|| point_error(point))?;
+                    plan.solve_k_point(structure.structure_factor.view())
+                        .with_context(|| {
+                            format!(
+                                "failed {stage} reciprocal KKR solve at energy {}, k-point {}",
+                                energy + 1,
+                                point + 1
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // FEFF accumulates k-points in mesh order.  Parallelize only the
+            // independent solves; apply weights serially in that exact order.
+            for (offset, green) in solved.iter().enumerate() {
+                accumulator.push(setup.k_weights[start + offset], green.view())?;
+            }
         }
     }
     accumulator.finish().with_context(|| {
@@ -3144,6 +3041,7 @@ fn build_pot_scf_reciprocal_fms_source_grid_handoff(
     let site_block_order = (global_lmax + 1)
         .checked_mul(global_lmax + 1)
         .context("POT reciprocal FMS site block order is too large")?;
+    let geometry = (energy_count >= 3).then(|| setup.mesh_geometry());
     let energy_matrices = (0..energy_count)
         .into_par_iter()
         .map(|energy| -> Result<Array3<Complex32>> {
@@ -3164,7 +3062,12 @@ fn build_pot_scf_reciprocal_fms_source_grid_handoff(
             let t_matrix = fms_kspace_t_matrix(&setup, phases.view()).with_context(|| {
                 format!("failed POT reciprocal T matrix at energy {}", energy + 1)
             })?;
-            let plan = FmsReciprocalPlan::new(t_matrix.view()).with_context(|| {
+            let plan = FmsReciprocalPlan::for_sites(
+                t_matrix.view(),
+                site_block_order,
+                &representative_sites,
+            )
+            .with_context(|| {
                 format!(
                     "failed to prepare POT reciprocal KKR plan at energy {}",
                     energy + 1
@@ -3174,22 +3077,18 @@ fn build_pot_scf_reciprocal_fms_source_grid_handoff(
                 .with_context(|| {
                     format!("failed POT reciprocal STRCC setup at energy {}", energy + 1)
                 })?;
-            let integrated =
-                integrate_reciprocal_fms_k_points(&setup, &tables, energy, &plan, "POT")?;
+            let integrated = integrate_reciprocal_fms_k_points(
+                &setup,
+                &tables,
+                energy,
+                &plan,
+                geometry.as_ref(),
+                "POT",
+            )?;
             let mut local_blocks =
                 Array3::<Complex32>::zeros((site_block_order, site_block_order, potential_count));
-            for (potential, &site) in representative_sites.iter().enumerate() {
-                let offset = site
-                    .checked_mul(site_block_order)
-                    .context("POT reciprocal site offset overflowed")?;
-                let end = offset
-                    .checked_add(site_block_order)
-                    .context("POT reciprocal site block overflowed")?;
-                ensure!(
-                    end <= integrated.nrows(),
-                    "POT reciprocal site block [{offset}..{end}) exceeds Green order {}",
-                    integrated.nrows()
-                );
+            for potential in 0..potential_count {
+                let offset = potential * site_block_order;
                 for column in 0..site_block_order {
                     for row in 0..site_block_order {
                         local_blocks[(row, column, potential)] =
@@ -3313,7 +3212,7 @@ fn build_reciprocal_fms_source_outputs(
     phase: &PhaseBinData,
     cell: &ReciprocalCell,
 ) -> Result<GeneratedFmsSourceOutputs> {
-    if work_dir.join("klist.in").is_file() {
+    if work_dir.join("klist.in").is_artifact() {
         bail!("reciprocal FMS klist.in override is not yet supported");
     }
     if cell.k_mesh.kind == 3 {
@@ -3439,6 +3338,17 @@ fn build_reciprocal_fms_source_outputs(
         setup.kspace_solver_basis.matrix_order
     );
 
+    // Only the absorber's potential differs in the core-hole basis.
+    // Keep this setup for all energies, just like the neutral basis.
+    let core_setup = (cell.core_hole == 1).then(|| {
+        let mut core = setup.clone();
+        Arc::make_mut(&mut core.static_setup)
+            .kspace_solver_basis
+            .atoms[absorber]
+            .potential = 0;
+        core
+    });
+    let geometry = (phase.energy_count >= 3).then(|| setup.mesh_geometry());
     let mut ewald_state = setup.initial_ewald_tables.clone();
     let mut sections = Vec::with_capacity(phase.energy_count);
     for energy in 0..phase.energy_count {
@@ -3455,26 +3365,28 @@ fn build_reciprocal_fms_source_outputs(
                 energy + 1
             )
         })?;
-        let plan = FmsReciprocalPlan::new(t_matrix.view()).with_context(|| {
-            format!(
-                "failed to prepare reciprocal KKR plan at energy {}",
-                energy + 1
-            )
-        })?;
+        let plan = FmsReciprocalPlan::for_sites(t_matrix.view(), site_block_order, &[absorber])
+            .with_context(|| {
+                format!(
+                    "failed to prepare reciprocal KKR plan at energy {}",
+                    energy + 1
+                )
+            })?;
         let tables = fms_kspace_ewald_energy_tables_with_state(&setup, energy, 0, &mut ewald_state)
             .with_context(|| {
                 format!("failed reciprocal FMS STRCC setup at energy {}", energy + 1)
             })?;
-        let mut integrated =
-            integrate_reciprocal_fms_k_points(&setup, &tables, energy, &plan, "FMS")?;
+        let mut integrated = integrate_reciprocal_fms_k_points(
+            &setup,
+            &tables,
+            energy,
+            &plan,
+            geometry.as_ref(),
+            "FMS",
+        )?;
 
-        if cell.core_hole == 1 {
-            let mut core_setup = setup.clone();
-            Arc::make_mut(&mut core_setup.static_setup)
-                .kspace_solver_basis
-                .atoms[absorber]
-                .potential = 0;
-            let core_t = fms_kspace_t_matrix(&core_setup, phases.view()).with_context(|| {
+        if let Some(core_setup) = &core_setup {
+            let core_t = fms_kspace_t_matrix(core_setup, phases.view()).with_context(|| {
                 format!(
                     "failed reciprocal FMS core-hole T matrix at energy {}",
                     energy + 1
@@ -3492,7 +3404,7 @@ fn build_reciprocal_fms_source_outputs(
             }
             integrated = fms_reciprocal_apply_core_hole(FmsReciprocalCoreHoleInput {
                 green: integrated.view(),
-                absorber_state_offset: absorber_offset,
+                absorber_state_offset: 0,
                 site_block_order,
                 t_difference: difference.view(),
             })
@@ -3510,16 +3422,8 @@ fn build_reciprocal_fms_source_outputs(
             integrated.mapv_inplace(|value| value * prefactor);
         }
 
-        let mut absorber_scattering =
-            Array3::<Complex32>::zeros((site_block_order, site_block_order, 1).f());
-        for column in 0..site_block_order {
-            for row in 0..site_block_order {
-                absorber_scattering[(row, column, 0)] =
-                    integrated[(absorber_offset + row, absorber_offset + column)];
-            }
-        }
         let values = fms_gg_section_values(
-            absorber_scattering.view(),
+            integrated.view().insert_axis(Axis(2)),
             0,
             phase.spin_count,
             output_spin_capacity,
@@ -3641,7 +3545,7 @@ fn build_fms_source_outputs(
     let cluster_radius = native_fms_length(effective_fms_cluster_radius(input)?)?;
     let direct_cutoff = native_fms_length(effective_fms_direct_cutoff(input)?)?;
     let mut atoms = fms_atoms_from_geom(input, geom, max_potential, cluster_radius, 0)?;
-    sort_representative_atoms(0, max_potential, &mut atoms)
+    let representatives = sort_representative_atoms(0, max_potential, &mut atoms)
         .context("failed to prepare FMS representative atoms from geom.dat")?;
     let absorber_potential = absorber_potential(&atoms)?;
     let geometry = fms_yprep_geometry(global_lmax, global_lmax, &atoms)
@@ -3655,8 +3559,16 @@ fn build_fms_source_outputs(
         native_fms_mean_square_displacements(work_dir, input, phase, &atoms)?;
     let calculated_l = vec![true; global_lmax + 1];
 
+    // gg.bin consumes only the absorber block. Keep every atom in G0
+    // and T, but solve only the columns actually written. A missing
+    // representative must still go through the full plan's validation.
+    let solver = crate::execution::fms_solver();
+    let absorber_only = !input.save_gg_slice
+        && input.control.minv == 0
+        && solver.backend() != FmsBackend::Dense
+        && representatives.iter().all(Option::is_some);
     let plan = fms_real_space_plan(FmsRealSpacePlanInput {
-        lfms: input.do_fms,
+        lfms: if absorber_only { 0 } else { input.do_fms },
         minv: input.control.minv,
         spin_channels: phase.spin_count,
         spin_selector: global.control.ispin,
@@ -3705,7 +3617,8 @@ fn build_fms_source_outputs(
 
     let mut sections = Vec::with_capacity(phase.energy_count);
     let mut full_scattering_sections = Vec::new();
-    for (energy, result) in fms_real_space_spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
+    for (energy, result) in solver
+        .spectrum_batched(&plan, &points, Some(512 * 1024 * 1024))
         .into_iter()
         .enumerate()
     {
@@ -3771,6 +3684,7 @@ fn build_active_hubbard_fms_source_outputs(
     central_potential: usize,
     solver_lfms: i32,
     zero_solver_lmax: bool,
+    trace: HubbardTrace,
 ) -> Result<GeneratedFmsSourceOutputs> {
     let max_potential = phase
         .potential_count()
@@ -3851,72 +3765,132 @@ fn build_active_hubbard_fms_source_outputs(
         output_lmax + 1,
         magnetic_count,
     ));
-    for energy in 0..phase.energy_count {
-        let wave_numbers = fms_wave_numbers_in_units(phase, energy, 1.0)?;
-        let magnetic_phase_shifts = fms_hubbard_phase_shifts_for_energy(
-            &handoffs.aphase,
-            input,
-            energy,
-            global_lmax,
-            max_potential,
-            phase.spin_count,
-        )?;
-        let setup = fms_driver_setup(FmsDriverSetupInput {
+    let calculated_l = vec![true; global_lmax + 1];
+    let make_plan = |spin_channels, spin_selector| {
+        fms_real_space_plan(FmsRealSpacePlanInput {
             lfms: solver_lfms,
-            spin_channels: phase.spin_count,
+            minv: input.control.minv,
+            spin_channels,
+            spin_selector,
             atoms: &atoms,
             max_potential,
             global_lmax,
             raw_potential_lmax: solver_lmaxph,
             state_capacity: None,
+            spin_orbit: &spin_orbit,
+            direct_cutoff,
+            mean_square_displacements: mean_square_displacements.view(),
+            xnlm: xnlm.view(),
+            rotations: geometry.rotations.view(),
+            calculated_l: &calculated_l,
+            convergence_tolerance: input.cluster.toler1 as f32,
+            zero_tolerance: input.cluster.toler2 as f32,
+            full_scattering_matrix_requested: input.save_gg_slice,
+            retain_setup: false,
+            retain_pair_tables: false,
+            retain_free_propagator: false,
+            retain_t_matrix: false,
+            retain_system_matrix: false,
         })
-        .with_context(|| format!("failed to prepare active Hubbard FMS energy {}", energy + 1))?;
-        let pair_tables =
-            fms_spin_pair_tables(global_lmax, &wave_numbers, &atoms).with_context(|| {
+    };
+    let combined = make_plan(phase.spin_count, global.control.ispin)
+        .context("failed to prepare active Hubbard FMS energy 1")?;
+    let single = (phase.spin_count != 1)
+        .then(|| make_plan(1, 0))
+        .transpose()?;
+
+    // FEFF's fmsdos_h_step2 uses two independent nsp=1 solves. With one
+    // unpolarized channel the spectrum already uses physical spin zero's
+    // wave number, phases and transform, including the same back-transform.
+    let reuse_first = phase.spin_count == 1 && global.control.ispin == 0;
+    // The scheduler restores LDOS traces after the spectrum. A vanishing
+    // second T matrix gives the identity system for finite G0, so skipping
+    // that discarded trace cannot hide a singular solve. Other inputs still
+    // run the independent solve, even if its trace will later be restored.
+    let mut omit_second = trace != HubbardTrace::Publish
+        && reuse_first
+        && handoffs
+            .aphase
+            .values
+            .index_axis(Axis(1), 1)
+            .iter()
+            .all(|&z| z == Complex::default());
+
+    for independent in [None, Some(0usize), Some(1)] {
+        if (independent == Some(0) && reuse_first) || (independent == Some(1) && omit_second) {
+            continue;
+        }
+        let plan = if independent.is_some() {
+            single.as_ref().unwrap_or(&combined)
+        } else {
+            &combined
+        };
+        let setup = plan.setup();
+        let spin_channels = if independent.is_some() {
+            1
+        } else {
+            phase.spin_count
+        };
+        let spin_selector = if independent.is_some() {
+            0
+        } else {
+            global.control.ispin
+        };
+        let save_full = independent.is_none() && input.save_gg_slice;
+        let mut transform = transform.view();
+        let mut inverse = inverse.view();
+        if let Some(spin) = independent {
+            transform.slice_axis_inplace(Axis(0), ndarray::Slice::from(spin..spin + 1));
+            inverse.slice_axis_inplace(Axis(0), ndarray::Slice::from(spin..spin + 1));
+        }
+        let check_finite = omit_second;
+        let solve = |energy| -> Result<_> {
+            let mut wave_numbers = fms_wave_numbers_in_units(phase, energy, 1.0)?;
+            let mut magnetic_phase_shifts = fms_hubbard_phase_shifts_for_energy(
+                &handoffs.aphase,
+                input,
+                energy,
+                global_lmax,
+                max_potential,
+                if independent.is_some() {
+                    2
+                } else {
+                    phase.spin_count
+                },
+            )?;
+            if let Some(spin) = independent {
+                wave_numbers[0] = wave_numbers[spin.min(phase.spin_count - 1)];
+                wave_numbers.truncate(1);
+                magnetic_phase_shifts
+                    .slice_axis_inplace(Axis(0), ndarray::Slice::from(spin..spin + 1));
+            }
+            let free_propagator = plan.free_propagator(&wave_numbers).with_context(|| {
                 format!(
-                    "failed to build active Hubbard FMS pair tables for energy {}",
+                    "failed to build active Hubbard FMS free propagator for energy {}",
                     energy + 1
                 )
             })?;
-        let free_propagator = fms_spin_free_propagator_matrix(FmsSpinFreePropagatorMatrixInput {
-            states: &setup.state_kets.states,
-            atoms: &atoms,
-            direct_cutoff,
-            rho: pair_tables.rho.view(),
-            wave_numbers: &wave_numbers,
-            mean_square_displacements: mean_square_displacements.view(),
-            xclm: pair_tables.polynomials.view(),
-            xnlm: xnlm.view(),
-            rotations: geometry.rotations.view(),
-        })
-        .with_context(|| {
-            format!(
-                "failed to build active Hubbard FMS free propagator for energy {}",
-                energy + 1
-            )
-        })?;
-        let t_matrix = fms_hubbard_t_matrix_table(FmsHubbardTMatrixTableInput {
-            states: &setup.state_kets.states,
-            atoms: &atoms,
-            spin_channels: phase.spin_count,
-            spin_selector: global.control.ispin,
-            magnetic_phase_shifts: magnetic_phase_shifts.view(),
-            spin_orbit: &spin_orbit,
-        })
-        .with_context(|| {
-            format!(
-                "failed to build active Hubbard FMS T matrix for energy {}",
-                energy + 1
-            )
-        })?;
-        let transformed_t_matrix =
-            fms_hubbard_transform_t_matrix(FmsHubbardTMatrixTransformInput {
+            let t_matrix = fms_hubbard_t_matrix_table(FmsHubbardTMatrixTableInput {
                 states: &setup.state_kets.states,
                 atoms: &atoms,
-                spin_channels: phase.spin_count,
+                spin_channels,
+                spin_selector,
+                magnetic_phase_shifts: magnetic_phase_shifts.view(),
+                spin_orbit: &spin_orbit,
+            })
+            .with_context(|| {
+                format!(
+                    "failed to build active Hubbard FMS T matrix for energy {}",
+                    energy + 1
+                )
+            })?;
+            let transformed = fms_hubbard_transform_t_matrix(FmsHubbardTMatrixTransformInput {
+                states: &setup.state_kets.states,
+                atoms: &atoms,
+                spin_channels,
                 use_transform: use_transform.view(),
-                transform: transform.view(),
-                inverse: inverse.view(),
+                transform,
+                inverse,
                 t_matrix: t_matrix.view(),
             })
             .with_context(|| {
@@ -3925,194 +3899,136 @@ fn build_active_hubbard_fms_source_outputs(
                     energy + 1
                 )
             })?;
-        let scattering = fms_full_potential_lu_scattering(FmsFullPotentialLuInput {
-            calculate_full_scattering: input.save_gg_slice,
-            states: &setup.state_kets.states,
-            spin_channels: phase.spin_count,
-            global_lmax,
-            potential_lmax: &setup.potential_lmax,
-            representative_offsets: &setup.state_kets.representative_offsets,
-            potential_start: setup.potential_start,
-            potential_end: setup.potential_end,
-            free_propagator: free_propagator.view(),
-            t_matrix: transformed_t_matrix.view(),
-        })
-        .with_context(|| {
-            format!(
-                "failed to solve active Hubbard full-potential FMS energy {}",
-                energy + 1
-            )
-        })?;
-        if input.save_gg_slice {
-            let full_scattering = scattering
-                .full_scattering
-                .as_ref()
-                .context("active Hubbard FMS save_gg_slice requires a full LU scattering matrix")?;
-            let full_scattering = fms_hubbard_back_transform_full_scattering(
-                FmsHubbardFullScatteringTransformInput {
-                    states: &setup.state_kets.states,
-                    atoms: &atoms,
-                    spin_channels: phase.spin_count,
-                    potential_lmax: &setup.potential_lmax,
-                    use_transform: use_transform.view(),
-                    transform: transform.view(),
-                    inverse: inverse.view(),
-                    full_scattering: full_scattering.view(),
-                },
-            )
-            .with_context(|| {
-                format!(
-                    "failed to apply active Hubbard FMS full gg back-transform for energy {}",
-                    energy + 1
-                )
-            })?;
-            full_scattering_sections.push(full_scattering);
-        }
-        let scattering =
-            fms_hubbard_back_transform_scattering(FmsHubbardScatteringTransformInput {
-                spin_channels: phase.spin_count,
-                potential_lmax: &setup.potential_lmax,
-                use_transform: use_transform.view(),
-                transform: transform.view(),
-                inverse: inverse.view(),
-                scattering: scattering.scattering.view(),
-            })
-            .with_context(|| {
-                format!(
-                    "failed to apply active Hubbard FMS gg back-transform for energy {}",
-                    energy + 1
-                )
-            })?;
-
-        let absorber_lmax = setup.potential_lmax[absorber_potential].min(global_lmax);
-        let values = fms_gg_section_values(
-            scattering.view(),
-            absorber_potential,
-            phase.spin_count,
-            output_spin_capacity,
-            absorber_lmax,
-        )?;
-        sections.push(GgDatSection {
-            section_number: energy + 1,
-            values,
-            raw_prefix_lines: None,
-        });
-    }
-
-    // FEFF `fmsdos_h_step2` runs one independent nsp=1 FMS solve for each
-    // physical spin. The combined-spin gg above remains the module cache, but
-    // the LDOS handoff must follow those two independent solves exactly.
-    for spin in 0..2 {
-        let source_spin = spin.min(phase.spin_count - 1);
-        let spin_transform = transform
-            .index_axis(Axis(0), spin)
-            .insert_axis(Axis(0))
-            .to_owned();
-        let spin_inverse = inverse
-            .index_axis(Axis(0), spin)
-            .insert_axis(Axis(0))
-            .to_owned();
-        for energy in 0..phase.energy_count {
-            let wave_numbers = fms_wave_numbers_in_units(phase, energy, 1.0)?;
-            let wave_numbers = [wave_numbers[source_spin]];
-            let magnetic_phase_shifts = fms_hubbard_phase_shifts_for_energy(
-                &handoffs.aphase,
-                input,
-                energy,
-                global_lmax,
-                max_potential,
-                2,
-            )?;
-            let magnetic_phase_shifts = magnetic_phase_shifts
-                .index_axis(Axis(0), spin)
-                .insert_axis(Axis(0))
-                .to_owned();
-            let setup = fms_driver_setup(FmsDriverSetupInput {
-                lfms: solver_lfms,
-                spin_channels: 1,
-                atoms: &atoms,
-                max_potential,
-                global_lmax,
-                raw_potential_lmax: solver_lmaxph,
-                state_capacity: None,
-            })
-            .with_context(|| {
-                format!(
-                    "failed to prepare active Hubbard spin {} FMS energy {}",
-                    spin + 1,
-                    energy + 1
-                )
-            })?;
-            let pair_tables = fms_spin_pair_tables(global_lmax, &wave_numbers, &atoms)?;
-            let free_propagator =
-                fms_spin_free_propagator_matrix(FmsSpinFreePropagatorMatrixInput {
-                    states: &setup.state_kets.states,
-                    atoms: &atoms,
-                    direct_cutoff,
-                    rho: pair_tables.rho.view(),
-                    wave_numbers: &wave_numbers,
-                    mean_square_displacements: mean_square_displacements.view(),
-                    xclm: pair_tables.polynomials.view(),
-                    xnlm: xnlm.view(),
-                    rotations: geometry.rotations.view(),
-                })?;
-            let t_matrix = fms_hubbard_t_matrix_table(FmsHubbardTMatrixTableInput {
-                states: &setup.state_kets.states,
-                atoms: &atoms,
-                spin_channels: 1,
-                spin_selector: 0,
-                magnetic_phase_shifts: magnetic_phase_shifts.view(),
-                spin_orbit: &spin_orbit,
-            })?;
-            let t_matrix = fms_hubbard_transform_t_matrix(FmsHubbardTMatrixTransformInput {
-                states: &setup.state_kets.states,
-                atoms: &atoms,
-                spin_channels: 1,
-                use_transform: use_transform.view(),
-                transform: spin_transform.view(),
-                inverse: spin_inverse.view(),
-                t_matrix: t_matrix.view(),
-            })?;
+            drop(t_matrix);
             let scattering = fms_full_potential_lu_scattering(FmsFullPotentialLuInput {
-                calculate_full_scattering: false,
+                calculate_full_scattering: save_full,
                 states: &setup.state_kets.states,
-                spin_channels: 1,
+                spin_channels,
                 global_lmax,
                 potential_lmax: &setup.potential_lmax,
                 representative_offsets: &setup.state_kets.representative_offsets,
                 potential_start: setup.potential_start,
                 potential_end: setup.potential_end,
                 free_propagator: free_propagator.view(),
-                t_matrix: t_matrix.view(),
+                t_matrix: transformed.view(),
+            })
+            .with_context(|| {
+                format!(
+                    "failed to solve active Hubbard full-potential FMS energy {}",
+                    energy + 1
+                )
             })?;
-            let scattering =
+            let full = if save_full {
+                let full_scattering = scattering.full_scattering.as_ref().context(
+                    "active Hubbard FMS save_gg_slice requires a full LU scattering matrix",
+                )?;
+                let transformed = fms_hubbard_back_transform_full_scattering(
+                    FmsHubbardFullScatteringTransformInput {
+                        states: &setup.state_kets.states,
+                        atoms: &atoms,
+                        spin_channels,
+                        potential_lmax: &setup.potential_lmax,
+                        use_transform: use_transform.view(),
+                        transform,
+                        inverse,
+                        full_scattering: full_scattering.view(),
+                    },
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to apply active Hubbard FMS full gg back-transform for energy {}",
+                        energy + 1
+                    )
+                })?;
+                Some(transformed)
+            } else {
+                None
+            };
+            let packed =
                 fms_hubbard_back_transform_scattering(FmsHubbardScatteringTransformInput {
-                    spin_channels: 1,
+                    spin_channels,
                     potential_lmax: &setup.potential_lmax,
                     use_transform: use_transform.view(),
-                    transform: spin_transform.view(),
-                    inverse: spin_inverse.view(),
+                    transform,
+                    inverse,
                     scattering: scattering.scattering.view(),
+                })
+                .with_context(|| {
+                    format!(
+                        "failed to apply active Hubbard FMS gg back-transform for energy {}",
+                        energy + 1
+                    )
                 })?;
+            let finite = !check_finite
+                || free_propagator
+                    .as_slice_memory_order()
+                    .is_some_and(|values| values.iter().all(|z| z.is_finite()));
+            Ok((packed, full, finite))
+        };
 
-            for potential in 0..=max_potential {
-                let potential_lmax = setup.potential_lmax[potential].min(global_lmax);
-                for angular in 0..=potential_lmax {
-                    let magnetic_start = angular * angular;
-                    let magnetic_end = (angular + 1) * (angular + 1);
-                    for magnetic in magnetic_start..magnetic_end {
-                        let phase_shift =
-                            handoffs.aphase.values[(potential, spin, energy, angular, magnetic)];
-                        let phase_shift = narrow_complex64_to_complex32(
-                            phase_shift,
-                            "active Hubbard FMS magnetic trace phase shift",
-                        )?;
-                        hubbard_gtr_m_values[(spin, energy, potential, angular, magnetic)] =
-                            normalize_hubbard_fms_trace(
-                                scattering[(magnetic, magnetic, potential)],
-                                phase_shift,
-                                angular,
-                            );
+        // Limit simultaneous G0, transformed T, system, LU and auxiliary
+        // buffers to a 512 MiB working-set estimate, with at least one lane.
+        // Collect results by index so errors and sections stay in FEFF order.
+        let square_bytes = plan
+            .state_count()
+            .saturating_pow(2)
+            .saturating_mul(size_of::<Complex32>());
+        // The two-spin path and the general single-spin fallback also form
+        // pair tables at global_lmax, even when the active kets are s-only.
+        let pair_bytes = atoms
+            .len()
+            .saturating_pow(2)
+            .saturating_mul(spin_channels)
+            .saturating_mul((global_lmax + 1).saturating_pow(2).saturating_add(1))
+            .saturating_mul(size_of::<Complex32>());
+        let workspace = square_bytes
+            .saturating_mul(if save_full { 8 } else { 6 })
+            .saturating_add(pair_bytes);
+        let lanes = rayon::current_num_threads().min((512 * 1024 * 1024 / workspace.max(1)).max(1));
+        for start in (0..phase.energy_count).step_by(lanes) {
+            let end = (start + lanes).min(phase.energy_count);
+            let batch = (start..end).into_par_iter().map(&solve).collect::<Vec<_>>();
+            for (energy, result) in (start..end).zip(batch) {
+                let (scattering, full, finite) = result?;
+                omit_second &= finite;
+                if let Some(full) = full {
+                    full_scattering_sections.push(full);
+                }
+                if independent.is_none() {
+                    let absorber_lmax = setup.potential_lmax[absorber_potential].min(global_lmax);
+                    let values = fms_gg_section_values(
+                        scattering.view(),
+                        absorber_potential,
+                        phase.spin_count,
+                        output_spin_capacity,
+                        absorber_lmax,
+                    )?;
+                    sections.push(GgDatSection {
+                        section_number: energy + 1,
+                        values,
+                        raw_prefix_lines: None,
+                    });
+                }
+                if let Some(spin) = independent.or(reuse_first.then_some(0)) {
+                    for potential in 0..=max_potential {
+                        let potential_lmax = setup.potential_lmax[potential].min(global_lmax);
+                        for angular in 0..=potential_lmax {
+                            for magnetic in angular * angular..(angular + 1).pow(2) {
+                                let phase_shift = narrow_complex64_to_complex32(
+                                    handoffs.aphase.values
+                                        [(potential, spin, energy, angular, magnetic)],
+                                    "active Hubbard FMS magnetic trace phase shift",
+                                )?;
+                                let value = normalize_hubbard_fms_trace(
+                                    scattering[(magnetic, magnetic, potential)],
+                                    phase_shift,
+                                    angular,
+                                );
+                                omit_second &= value.is_finite();
+                                hubbard_gtr_m_values
+                                    [(spin, energy, potential, angular, magnetic)] = value;
+                            }
+                        }
                     }
                 }
             }
@@ -4135,7 +4051,7 @@ fn build_active_hubbard_fms_source_outputs(
         gg: GgDatData { sections },
         gg_slice,
         gg_diag,
-        hubbard_gtr_m: Some(HubbardLdosGtrMBinData {
+        hubbard_gtr_m: (!omit_second).then_some(HubbardLdosGtrMBinData {
             point_count_declared: phase.energy_count,
             horizontal_count: phase.main_energy_count,
             danes_extension_count: phase.auxiliary_energy_count,
@@ -4428,7 +4344,10 @@ fn fms_mean_square_displacements_with_metadata(
         );
     }
     if input.control.idwopt == 5 {
-        let context = fms_dmdw_context(work_dir)?;
+        let context = DmdwPathInput::read(work_dir, "FMS")?
+            .context("FMS idwopt=5 source generation requires enabled dmdw.inp")?
+            .prepare()
+            .context("failed to prepare FMS DMDW path damping")?;
         return fms_dmdw_mean_square_displacements(&context, atoms, sig2g);
     }
     if matches!(input.control.idwopt, 0 | 3) {
@@ -4513,7 +4432,7 @@ fn fms_spring_recursion_context(
     phase: &PhaseBinData,
 ) -> Result<FmsSpringRecursionContext> {
     let spring_path = work_dir.join("spring.inp");
-    let spring_text = std::fs::read_to_string(&spring_path)
+    let spring_text = refeff_io::fs::read_to_string(&spring_path)
         .with_context(|| format!("failed to read {}", spring_path.display()))?;
     let spring = parse_spring_input(&spring_text)
         .with_context(|| format!("failed to parse {}", spring_path.display()))?;
@@ -4676,146 +4595,49 @@ fn fms_spring_recursion_pair_sigma(
     Ok(result.sigma2)
 }
 
-struct FmsDmdwContext {
-    atom_positions_bohr: Array2<Real>,
-    atom_masses: Array1<Real>,
-    mass_weighted_matrix: Array2<Real>,
-    rigid_body_modes: Array2<Real>,
-    temperatures: Array1<Real>,
-    pole_count: usize,
-}
-
-fn fms_dmdw_context(work_dir: &Path) -> Result<FmsDmdwContext> {
-    let calculation = read_fms_dmdw_calculation(work_dir)?
-        .context("FMS idwopt=5 source generation requires enabled dmdw.inp")?;
-    validate_fms_dmdw_calculation(&calculation)?;
-    let pole_count =
-        usize::try_from(calculation.order).context("failed to convert DMDW Lanczos order")?;
-    let dym_path = work_dir.join(&calculation.dym_file);
-    let dym =
-        read_dym(&dym_path).with_context(|| format!("failed to read {}", dym_path.display()))?;
-    let atom_positions_bohr = dym.coordinates.cartesian_positions();
-    let mass_weighted =
-        dmdw_mass_weighted_dynamical_matrix(dym.force_constants.view(), dym.atomic_masses.view())
-            .context("failed to build DMDW mass-weighted dynamical matrix for FMS")?;
-    let rigid_body_modes =
-        dmdw_rigid_body_projection_modes(atom_positions_bohr.view(), dym.atomic_masses.view())
-            .context("failed to build DMDW rigid-body modes for FMS")?;
-
-    Ok(FmsDmdwContext {
-        atom_positions_bohr,
-        atom_masses: dym.atomic_masses,
-        mass_weighted_matrix: mass_weighted.matrix,
-        rigid_body_modes: rigid_body_modes.projection_modes,
-        temperatures: fms_dmdw_temperatures(&calculation)?,
-        pole_count,
-    })
-}
-
-fn fms_dmdw_temperatures(calculation: &DmdwCalculation) -> Result<Array1<Real>> {
-    let temperature_count =
-        usize::try_from(calculation.temperature_flag).context("invalid DMDW temperature count")?;
-    if temperature_count == 1 {
-        return Ok(Array1::from_vec(vec![calculation.temperature]));
-    }
-    let temperature_max = calculation
-        .temperature_max
-        .context("DMDW multi-temperature run requires an upper temperature")?;
-    let (start, end) = if temperature_max < calculation.temperature {
-        (temperature_max, calculation.temperature)
-    } else {
-        (calculation.temperature, temperature_max)
-    };
-    Ok(Array1::linspace(start, end, temperature_count))
-}
-
 fn fms_dmdw_mean_square_displacements(
-    context: &FmsDmdwContext,
+    context: &DmdwPathPlan,
     atoms: &[FmsAtom],
     sig2g: f32,
 ) -> Result<Array2<f32>> {
     let mut values = Array2::<f32>::zeros((atoms.len(), atoms.len()).f());
-    for atom1 in 0..atoms.len().saturating_sub(1) {
-        for atom2 in (atom1 + 1)..atoms.len() {
-            let pair = fms_dmdw_pair_sigma(context, atoms[atom1], atoms[atom2])?;
-            let total =
-                narrow_nonnegative_f64_to_f32(f64::from(sig2g) + pair, "FMS DMDW pair sigsqr")?;
-            values[(atom2, atom1)] = total;
-            values[(atom1, atom2)] = total;
+    if atoms.len() < 2 {
+        return Ok(values);
+    }
+    let indices = atoms
+        .iter()
+        .map(|atom| context.atom_index(atom.position.map(|x| Real::from(x) / FEFF_BOHR_ANGSTROM)))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Each column owns its lower triangle. Mirror it after the workers have
+    // finished, checking their results in the original atom-pair order.
+    let results = values
+        .axis_iter_mut(Axis(1))
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, mut column)| -> Result<()> {
+            refeff_core::execution::checkpoint()?;
+            for j in i + 1..indices.len() {
+                let pair = context.sigma2(&[indices[i], indices[j]]).with_context(|| {
+                    format!(
+                        "failed to compute FMS DMDW damping for atoms {} and {}",
+                        i + 1,
+                        j + 1
+                    )
+                })?;
+                column[j] =
+                    narrow_nonnegative_f64_to_f32(f64::from(sig2g) + pair, "FMS DMDW pair sigsqr")?;
+            }
+            Ok(())
+        })
+        .collect::<Vec<_>>();
+    for (i, result) in results.into_iter().enumerate() {
+        result?;
+        for j in i + 1..atoms.len() {
+            values[(i, j)] = values[(j, i)];
         }
     }
     Ok(values)
-}
-
-fn fms_dmdw_pair_sigma(context: &FmsDmdwContext, first: FmsAtom, second: FmsAtom) -> Result<Real> {
-    let path_atoms = [
-        fms_dmdw_atom_index(context, first)?,
-        fms_dmdw_atom_index(context, second)?,
-    ];
-    let motion = dmdw_path_motion(
-        context.atom_positions_bohr.view(),
-        context.atom_masses.view(),
-        &path_atoms,
-    )
-    .context("failed to build FMS DMDW pair motion")?;
-    let seed = dmdw_project_seed_vector(
-        motion.initial_vector.view(),
-        context.rigid_body_modes.view(),
-    )
-    .context("failed to project FMS DMDW pair seed")?;
-    let coefficients = dmdw_lanczos_coefficients(
-        context.mass_weighted_matrix.view(),
-        seed.view(),
-        context.pole_count,
-    )
-    .context("failed to compute FMS DMDW Lanczos coefficients")?;
-    let spectrum = dmdw_lanczos_pole_spectrum(
-        context.pole_count,
-        coefficients.alpha.view(),
-        coefficients.beta.view(),
-    )
-    .context("failed to compute FMS DMDW Lanczos pole spectrum")?;
-    let sigma2 = dmdw_debye_waller_factors_from_poles(
-        context.temperatures.view(),
-        motion.reduced_mass,
-        spectrum.angular_frequencies.view(),
-        spectrum.weights.view(),
-    )
-    .context("failed to compute FMS DMDW Debye-Waller factor")?;
-    sigma2
-        .get(0)
-        .copied()
-        .context("FMS DMDW Debye-Waller calculation produced no sigma2 values")
-}
-
-fn fms_dmdw_atom_index(context: &FmsDmdwContext, atom: FmsAtom) -> Result<usize> {
-    let position_bohr = [
-        Real::from(atom.position[0]) / FEFF_BOHR_ANGSTROM,
-        Real::from(atom.position[1]) / FEFF_BOHR_ANGSTROM,
-        Real::from(atom.position[2]) / FEFF_BOHR_ANGSTROM,
-    ];
-    let mut matched = None;
-    for (index, row) in context.atom_positions_bohr.outer_iter().enumerate() {
-        let distance = ((row[0] - position_bohr[0]).powi(2)
-            + (row[1] - position_bohr[1]).powi(2)
-            + (row[2] - position_bohr[2]).powi(2))
-        .sqrt();
-        if distance < FMS_DMDW_MATCH_TOLERANCE_BOHR {
-            if matched.is_some() {
-                bail!(
-                    "FMS DMDW atom match is ambiguous for position {:?}",
-                    atom.position
-                );
-            }
-            matched = Some(index);
-        }
-    }
-    matched.with_context(|| {
-        format!(
-            "FMS DMDW could not match atom position {:?} to the dynamical matrix",
-            atom.position
-        )
-    })
 }
 
 fn fms_sig2_dat_mean_square_displacements(
@@ -4846,7 +4668,7 @@ fn fms_sig2_dat_mean_square_displacements(
 }
 
 fn fms_sig2_dat_pair_values(path: &Path, pair_count: usize) -> Result<Vec<f64>> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let mut values = Vec::with_capacity(pair_count);
     for (line_index, raw_line) in text.lines().enumerate() {
@@ -5061,7 +4883,8 @@ fn fms_wave_numbers_in_units(
     Ok(wave_numbers)
 }
 
-fn ldos_source_fms_wave_numbers(
+#[cfg(feature = "full")]
+fn hubbard_ldos_fms_wave_numbers(
     wave_numbers_bohr: ArrayView2<'_, Complex>,
     energy: usize,
     central_potential: usize,
@@ -5338,27 +5161,27 @@ fn generate_mkgtr_outputs_from_cached_gg(
     let gtr_path = work_dir.join("gtr.dat");
     let phase_path = work_dir.join("phase.bin");
     let global_path = work_dir.join("global.inp");
-    if !phase_path.is_file() || !global_path.is_file() {
+    if !phase_path.is_artifact() || !global_path.is_artifact() {
         return Ok(0);
     }
-    let global_text = std::fs::read_to_string(&global_path)
+    let global_text = refeff_io::fs::read_to_string(&global_path)
         .with_context(|| format!("failed to read {}", global_path.display()))?;
     let global = GlobalInput::parse_str(&global_path, &global_text)
         .with_context(|| format!("failed to parse {}", global_path.display()))?;
     let eels_selectors = mkgtr_eels_polarization_selectors(work_dir)?;
-    let needs_fms = !fms_path.is_file()
+    let needs_fms = !fms_path.is_artifact()
         || eels_selectors.as_ref().is_some_and(|selectors| {
             read_fms_bin(&fms_path)
                 .map(|data| data.spectrum_count() != selectors.len())
                 .unwrap_or(true)
         });
     let needs_gtr =
-        !gtr_path.is_file() || (eels_selectors.is_some() && read_gtr_dat(&gtr_path).is_err());
+        !gtr_path.is_artifact() || (eels_selectors.is_some() && read_gtr_dat(&gtr_path).is_err());
     let needs_decomposition = global.control.do_nrixs == 1 && global.control.ldecmx >= 0;
     let fmsl_path = work_dir.join("fmsl.bin");
     let gtrl_path = work_dir.join("gtrl.dat");
-    let needs_fmsl = needs_decomposition && !fmsl_path.is_file();
-    let needs_gtrl = needs_decomposition && !gtrl_path.is_file();
+    let needs_fmsl = needs_decomposition && !fmsl_path.is_artifact();
+    let needs_gtrl = needs_decomposition && !gtrl_path.is_artifact();
     if !needs_fms && !needs_gtr && !needs_fmsl && !needs_gtrl && eels_selectors.is_none() {
         return Ok(0);
     }
@@ -5419,11 +5242,9 @@ fn cached_gg_output(outputs: &[CachedOutputPath]) -> Option<&CachedOutputPath> {
         })
 }
 
-fn read_cached_gg(output: &CachedOutputPath) -> Result<GgDatData> {
+fn read_cached_gg(output: &CachedOutputPath) -> Result<Arc<GgDatData>> {
     match output.kind {
-        CachedOutputKind::GgBin => read_gg_bin(&output.path)
-            .with_context(|| format!("failed to read {}", output.path.display())),
-        CachedOutputKind::GgDat => read_gg_dat(&output.path)
+        CachedOutputKind::GgBin | CachedOutputKind::GgDat => read_gg(&output.path)
             .with_context(|| format!("failed to read {}", output.path.display())),
         _ => bail!("internal FMS error: expected gg cache path"),
     }
@@ -5433,6 +5254,7 @@ fn recover_malformed_gg_outputs_from_source_handoffs(
     work_dir: &Path,
     input: &FmsInput,
     outputs: &[CachedOutputPath],
+    trace: HubbardTrace,
 ) -> Result<Option<GeneratedFmsSourceMetadata>> {
     let gg_outputs = outputs
         .iter()
@@ -5463,13 +5285,14 @@ fn recover_malformed_gg_outputs_from_source_handoffs(
         return Ok(None);
     }
 
-    generate_gg_outputs_from_source_handoffs(work_dir, input)
+    generate_gg_outputs_from_source_handoffs(work_dir, input, trace)
 }
 
 fn regenerate_stale_gg_outputs_from_source_handoffs(
     work_dir: &Path,
     input: &FmsInput,
     outputs: &[CachedOutputPath],
+    trace: HubbardTrace,
 ) -> Result<Option<GeneratedFmsSourceMetadata>> {
     let gg_outputs = outputs
         .iter()
@@ -5489,7 +5312,7 @@ fn regenerate_stale_gg_outputs_from_source_handoffs(
         Ok(false) | Err(_) => return Ok(None),
     }
 
-    let Some(generated) = build_gg_outputs_from_source_handoffs(work_dir, input)? else {
+    let Some(generated) = build_gg_outputs_from_source_handoffs(work_dir, input, trace)? else {
         return Ok(None);
     };
     write_generated_hubbard_gtr_m(work_dir, generated.hubbard_gtr_m.as_ref())?;
@@ -5509,8 +5332,7 @@ fn regenerate_stale_gg_outputs_from_source_handoffs(
         return Ok(None);
     }
 
-    write_gg_bin_cache(&work_dir.join("gg.bin"), &generated.gg)?;
-    write_gg_dat_cache(&work_dir.join("gg.dat"), &generated.gg)?;
+    write_generated_gg_pair(work_dir, &generated.gg)?;
     if let Some(slice) = generated.gg_slice {
         write_rhorrp_gg_slice_bin(work_dir.join("gg_slice.bin"), &slice).with_context(|| {
             format!(
@@ -5564,10 +5386,10 @@ fn repair_malformed_gg_companion_outputs(outputs: &[CachedOutputPath]) -> Result
         return Ok(());
     };
 
-    let bin_data = read_gg_bin(&gg_bin.path)
-        .with_context(|| format!("failed to read {}", gg_bin.path.display()));
-    let dat_data = read_gg_dat(&gg_dat.path)
-        .with_context(|| format!("failed to read {}", gg_dat.path.display()));
+    let bin_data =
+        read_gg(&gg_bin.path).with_context(|| format!("failed to read {}", gg_bin.path.display()));
+    let dat_data =
+        read_gg(&gg_dat.path).with_context(|| format!("failed to read {}", gg_dat.path.display()));
 
     match (bin_data, dat_data) {
         (Ok(_), Ok(_)) => Ok(()),
@@ -5686,10 +5508,10 @@ fn build_mkgtr_ordinary_outputs(
 
 fn mkgtr_eels_polarization_selectors(work_dir: &Path) -> Result<Option<Vec<usize>>> {
     let path = work_dir.join("eels.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = refeff_io::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let input = EelsInput::parse_str(&path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -6016,7 +5838,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn ensure_mkgtr_module_log(path: &Path) -> Result<usize> {
-    let mut data = if path.is_file() {
+    let mut data = if path.is_artifact() {
         read_module_log_dat(path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
         generated_cached_fms_module_log(0)
@@ -6171,15 +5993,15 @@ struct CachedOutputPath {
 
 fn cached_output_paths(work_dir: &Path) -> Result<Vec<CachedOutputPath>> {
     let mut outputs = Vec::new();
-    for entry in std::fs::read_dir(work_dir)
+    for entry in refeff_io::fs::read_dir(work_dir)
         .with_context(|| format!("failed to read {}", work_dir.display()))?
     {
         let entry =
             entry.with_context(|| format!("failed to read entry in {}", work_dir.display()))?;
-        let file_type = entry
-            .file_type()
+        let is_file = entry
+            .is_file()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if !file_type.is_file() {
+        if !is_file {
             continue;
         }
 

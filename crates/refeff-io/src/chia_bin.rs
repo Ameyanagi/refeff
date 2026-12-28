@@ -74,14 +74,14 @@ pub fn chia_bin_bytes(data: &ChiaBinData) -> Result<Vec<u8>> {
 /// Read FEFF `chia.bin` from a file.
 pub fn read_chia_bin(path: impl AsRef<Path>) -> Result<ChiaBinData> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
+    let bytes = crate::fs::read(path).map_err(|source| IoError::io(path, source))?;
     parse_chia_bin(&bytes)
 }
 
 /// Write FEFF `chia.bin` bytes to a file.
 pub fn write_chia_bin(path: impl AsRef<Path>, data: &ChiaBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, chia_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, chia_bin_bytes(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn validate_chia_bin(data: &ChiaBinData) -> Result<()> {

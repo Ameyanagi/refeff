@@ -71,6 +71,23 @@ fn kramers_kronig_matches_feff_reference_algorithm() -> Result<(), FullSpectrumE
 }
 
 #[test]
+fn shared_kk_grid_matches_independent_spectra_bitwise() -> Result<(), FullSpectrumError> {
+    let omega = Array1::from_shape_fn(165, |i| 0.4 + 0.5 * i as Real);
+    let bound = omega.mapv(|w| 0.2 * w.sin());
+    let background = omega.mapv(|w| 0.1 / w);
+    let spectra = [bound.view(), background.view()];
+    let combined = crate::fullspectrum::full_spectrum_kramers_kronig_grid(omega.view(), spectra)?;
+    for (actual, epsilon2) in combined.iter().zip(spectra) {
+        let expected = full_spectrum_kramers_kronig(FullSpectrumKramersKronigInput {
+            omega: omega.view(),
+            epsilon2,
+        })?;
+        assert_eq!(actual.mapv(Real::to_bits), expected.mapv(Real::to_bits));
+    }
+    Ok(())
+}
+
+#[test]
 fn optical_constants_match_feff_eps2opt_reference_algorithm() -> Result<(), FullSpectrumError> {
     let omega = array![0.5, 1.0];
     let epsilon_minus_one = array![Complex64::new(3.0, 4.0), Complex64::new(-0.5, 0.25)];

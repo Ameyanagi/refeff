@@ -463,7 +463,7 @@ fn pot_scf_contour_run_brackets_and_finishes_endpoint() -> Result<(), DensityErr
         include_high_l: false,
     })?;
 
-    let run = run_pot_scf_contour(PotScfContourRunInput {
+    let input = PotScfContourRunInput {
         first_scmt_call: false,
         electron_count_target,
         active_energy_count: 1,
@@ -480,7 +480,28 @@ fn pot_scf_contour_run_brackets_and_finishes_endpoint() -> Result<(), DensityErr
         scattering_density: scattering_density.view(),
         embedded_density_source: embedded_density_source.view(),
         include_high_l: false,
-    })?;
+    };
+    let run = run_pot_scf_contour(input)?;
+    fn single_row(mut input: PotScfContourRunInput<'_>, index: usize) -> PotScfContourRunInput<'_> {
+        let row = ndarray::Slice::from(index..index + 1);
+        input.source_energies.slice_axis_inplace(Axis(0), row);
+        input.scattering_trace.slice_axis_inplace(Axis(0), row);
+        input.scattering_ldos.slice_axis_inplace(Axis(0), row);
+        input.embedded_ldos_source.slice_axis_inplace(Axis(0), row);
+        input.scattering_density.slice_axis_inplace(Axis(0), row);
+        input
+            .embedded_density_source
+            .slice_axis_inplace(Axis(0), row);
+        input
+    }
+    let prefix = run_pot_scf_contour(single_row(input, 0))?;
+    assert_eq!(prefix.status, PotScfContourRunStatus::NeedsMoreSourcePoints);
+    let continued = valence::integrate_contour_rows(single_row(input, 1), Some(prefix))?;
+    assert_eq!(continued, run);
+    assert_eq!(
+        valence::integrate_contour_rows(single_row(input, 1), Some(continued)),
+        Err(DensityError::IncompatibleContourContinuation)
+    );
 
     assert_eq!(run.status, PotScfContourRunStatus::Bracketed);
     assert_eq!(run.energy_points_used, 2);
@@ -1053,6 +1074,22 @@ fn ldos_fmsdos_trace_matches_feff_non_full_potential_loop() -> Result<(), Densit
         trace[(1, 1)],
         fmsdos_expected(Complex::new(1.5, 1.25), Complex::new(0.02, 0.04), 1),
     );
+    Ok(())
+}
+
+#[test]
+fn ldos_fmsdos_rounds_each_magnetic_channel_before_widening() -> Result<(), DensityError> {
+    let mut scattering = Array3::zeros((4, 4, 1));
+    for (m, value) in [16_777_216.0, 1.0, -16_777_216.0].into_iter().enumerate() {
+        scattering[(m + 1, m + 1, 0)] = Complex32::new(value, -value);
+    }
+    let trace = ldos_fmsdos_trace(LdosFmsdosTraceInput {
+        scattering_matrices: scattering.view(),
+        phase_shifts: Array3::zeros((1, 3, 1)).view(),
+        spin_index: 0,
+        angular_count: 2,
+    })?;
+    assert_eq!(trace[(1, 0)], Complex::default());
     Ok(())
 }
 
@@ -1954,7 +1991,7 @@ fn ldos_rhol_radial_assembly_matches_feff_rhol_vector_steps() -> Result<(), Dens
         Complex::new(0.03, 0.042),
     ]);
 
-    let assembled = ldos_rhol_assemble_radial_components(LdosRholRadialAssemblyInput {
+    let input = LdosRholRadialAssemblyInput {
         radii: radii.view(),
         raw_regular_large: raw_regular_large.view(),
         raw_regular_small: raw_regular_small.view(),
@@ -1966,7 +2003,20 @@ fn ldos_rhol_radial_assembly_matches_feff_rhol_vector_steps() -> Result<(), Dens
         angular_momentum: 2,
         match_index_1based: 2,
         exact_tail_start_index_1based: 3,
-    })?;
+    };
+    let pot = pot_rholie_assemble_radial_components(input)?;
+    let assembled = ldos_rhol_assemble_radial_components(input)?;
+    assert_eq!(pot.regular_large[0], assembled.regular_large[0]);
+    assert_eq!(pot.irregular_small[1], assembled.irregular_small[1]);
+    // POT/rholie keeps the normalized DFOVRG rows at and beyond the match.
+    assert_complex_close(
+        pot.regular_large[2],
+        Complex::new(0.230188679245283, 0.3056603773584905),
+    );
+    assert_complex_close(
+        pot.irregular_large[3],
+        Complex::new(-0.11701805743484409, 0.336380255803176),
+    );
 
     assert_eq!(assembled.row_count(), 4);
     assert_complex_close(
@@ -2245,6 +2295,86 @@ fn ldos_rhol_table_driver_solves_grid_and_feeds_ff2rho() -> Result<(), DensityEr
         }
     }
     Ok(())
+}
+
+#[test]
+fn ldos_rhol_table_driver_angular_templates_match_independent_solves() -> Result<(), DensityError> {
+    let reference = reference_ldos_rhol_channel_inputs();
+    let kinetic = [
+        reference.energy,
+        reference.energy + Complex::new(0.035, 0.004),
+    ];
+    let energies = Array1::from_iter(kinetic.map(|energy| energy + Complex::new(0.13, 0.0)));
+    let waves = Array1::from_iter(kinetic.map(ldos_channel_wave_number_from_kinetic_energy));
+    let trace = Array2::from_elem((2, kinetic.len()), Complex::new(0.12, -0.04));
+
+    for exchange_cycle_count in [0, 1] {
+        let templates = [-1, -2].map(|target_kappa| FovrgDiracSolverInput {
+            target_kappa,
+            exchange_cycle_count,
+            ..reference.to_input()
+        });
+        let input = LdosRholTableDriverInput {
+            solvers: &templates,
+            energy_grid_hartree: energies.view(),
+            wave_numbers: waves.view(),
+            scattering_trace: trace.view(),
+            radial_step: templates[0].step,
+            norman_radius: reference.radii[reference.target_last_index - 3],
+            angular_count: templates.len(),
+            apply_scattering: true,
+        };
+        let mut expanded = Vec::new();
+        for energy in kinetic {
+            for solver in templates {
+                expanded.push(FovrgDiracSolverInput { energy, ..solver });
+            }
+        }
+        let expected = ldos_rhol_table_driver(LdosRholTableDriverInput {
+            solvers: &expanded,
+            ..input
+        })?;
+        assert_eq!(input.solve_with_kinetic_energies(&kinetic)?, expected);
+        assert!(matches!(
+            input.solve_with_kinetic_energies(&kinetic[..1]),
+            Err(DensityError::LengthMismatch {
+                left_name: "kinetic_energies",
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn ldos_rhol_table_driver_reports_the_first_failed_channel_in_feff_order() {
+    let reference = reference_ldos_rhol_channel_inputs();
+    let energies = Array1::from_elem(4, reference.energy);
+    let wave_numbers = energies.mapv(ldos_channel_wave_number_from_kinetic_energy);
+    let scattering_trace = Array2::zeros((1, energies.len()));
+    let mut solvers = vec![reference.to_input(); energies.len()];
+    solvers[1].bound_orbital_count = 0;
+    solvers[2].step = 0.;
+    let result = ldos_rhol_table_driver(LdosRholTableDriverInput {
+        solvers: &solvers,
+        energy_grid_hartree: energies.view(),
+        wave_numbers: wave_numbers.view(),
+        scattering_trace: scattering_trace.view(),
+        radial_step: reference.to_input().step,
+        norman_radius: reference.radii[reference.target_last_index - 3],
+        angular_count: 1,
+        apply_scattering: false,
+    });
+    assert_eq!(
+        result,
+        Err(DensityError::Fovrg(
+            crate::fovrg::FovrgError::CountTooSmall {
+                name: "bound_orbital_count",
+                actual: 0,
+                minimum: 1,
+            }
+        ))
+    );
 }
 
 #[test]
@@ -3291,6 +3421,77 @@ fn coulomb_update_rejects_invalid_inputs() {
 }
 
 #[test]
+fn repeated_overlap_shells_preserve_atom_order_and_both_density_columns() -> Result<(), DensityError>
+{
+    use crate::grid::{LoucksSphericalOverlapInput, sum_loucks_spherical_overlap};
+
+    let sample = sample_ovrlp_state();
+    let first = PotentialOverlapNeighbor {
+        source_potential: 0,
+        multiplicity: 2.0,
+        distance: 1.6,
+    };
+    let shells = [
+        first,
+        PotentialOverlapNeighbor {
+            source_potential: 2,
+            ..first
+        },
+        PotentialOverlapNeighbor {
+            multiplicity: 1.0,
+            ..first
+        },
+        first,
+        PotentialOverlapNeighbor {
+            distance: 1.6_f64.next_up(),
+            ..first
+        },
+    ];
+    let neighbors = shells.into_iter().cycle().take(259).collect::<Vec<_>>();
+    let input = PotentialOverlapInput {
+        explicit_overlaps: &neighbors,
+        ..sample.input()
+    };
+    let result = overlap_potential_density(input)?;
+    let reference = |initial: ArrayView2<'_, Real>, sources: ArrayView2<'_, Real>| {
+        let mut accumulated = initial.column(input.potential_index).to_owned();
+        for neighbor in &neighbors {
+            accumulated = sum_loucks_spherical_overlap(LoucksSphericalOverlapInput {
+                neighbor_distance: neighbor.distance,
+                multiplicity: neighbor.multiplicity,
+                source: sources.column(neighbor.source_potential),
+                accumulated: accumulated.view(),
+            })?
+            .accumulated;
+        }
+        Ok::<_, GridError>(accumulated)
+    };
+    assert_eq!(
+        result.coulomb_potential,
+        reference(input.coulomb_potential, input.coulomb_potential)?
+    );
+    assert_eq!(
+        result.electron_density,
+        reference(input.electron_density, input.electron_density)?
+    );
+    assert_eq!(
+        result.valence_density,
+        reference(input.valence_density, input.electron_density)?
+    );
+    for (index, spin) in input
+        .spin_density
+        .column(input.potential_index)
+        .indexed_iter()
+    {
+        assert_eq!(
+            result.spin_density_ratio[index],
+            spin / result.electron_density[index]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn potential_overlap_matches_feff_ovrlp_explicit_reference() -> Result<(), DensityError> {
     let sample = sample_ovrlp_state();
 
@@ -4156,8 +4357,12 @@ fn assert_complex_close(actual: Complex, expected: Complex) {
 }
 
 fn fmsdos_expected(diagonal_sum: Complex, phase: Complex, angular: usize) -> Complex {
-    let normalization = (2 * angular + 1) as Real;
-    diagonal_sum * (Complex::new(0.0, 2.0) * phase).exp() / normalization
+    let angle = 2.0 * phase.re as f32;
+    let scale = (-2.0 * phase.im as f32).exp();
+    let rotation = Complex32::new(scale * angle.cos(), scale * angle.sin());
+    let sum = Complex32::new(diagonal_sum.re as f32, diagonal_sum.im as f32);
+    let trace = sum * rotation / (2 * angular + 1) as f32;
+    Complex::new(trace.re.into(), trace.im.into())
 }
 
 fn assert_close(actual: Real, expected: Real) {

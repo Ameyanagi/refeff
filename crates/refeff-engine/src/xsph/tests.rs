@@ -498,6 +498,80 @@ fn xsph_module_generates_normal_phase_from_pot_and_config_without_cache() -> Res
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_xsph_preserves_phase_radial_and_cross_section_order() -> Result<()> {
+    let run = |threads| -> Result<_> {
+        let temp = tempfile::tempdir()?;
+        write_xsph_input_custom(temp.path(), |input| {
+            input.control.nph = 0;
+            input.control.i_core_state = 1;
+            input.control.i_grid = 1;
+            input.lmaxph = vec![1];
+            input.pot_labels = vec!["Cu".to_string()];
+            input.spinph = vec![0.0];
+            input.print_rl = true;
+        })?;
+        // Include both static and dynamic energies so the first row does
+        // not necessarily populate the per-spin Fermi cache.
+        write_grid_inp(temp.path().join("grid.inp"), &sample_xsph_grid_input())?;
+        write_pot_bin(temp.path().join("pot.bin"), &sample_normal_phase_pot_bin())?;
+        write_config_dat(
+            temp.path().join("config.dat"),
+            &sample_normal_phase_config_dat(),
+        )?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?
+            .install(|| run_in_dir(temp.path()))?;
+        Ok(temp)
+    };
+    let serial = run(1)?;
+    let parallel = run(4)?;
+    for file in ["phase.bin", "xsect.dat", "rl.dat"] {
+        let expected = std::fs::read(serial.path().join(file))?;
+        let actual = std::fs::read(parallel.path().join(file))?;
+        assert!(!expected.is_empty() && expected == actual, "{file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn energy_rows_report_first_failure_in_mesh_order() {
+    let error = super::energy_rows(16, |index| {
+        if index == 3 || index == 12 {
+            bail!("failed row {index}");
+        }
+        Ok(index)
+    });
+    assert_eq!(
+        error.err().map(|e| e.to_string()).as_deref(),
+        Some("failed row 3")
+    );
+}
+
+#[test]
+fn phase_refresh_retains_roundoff_but_replaces_a_different_binary_grid() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let caches = XsphCachePaths::new(temp.path());
+    let phase = sample_phase_bin();
+    let input = sample_xsph_input(1, 0);
+    let mut native = super::emesh_bin_from_phase_bin(&phase)?;
+    native.energy_hartree[0].re = native.energy_hartree[0].re.next_up();
+    write_emesh_bin(&caches.emesh_bin, &native)?;
+    super::write_or_generate_emesh_sidecars(&caches, &input, &phase, true)?;
+    assert_eq!(read_emesh_bin(&caches.emesh_bin)?, native);
+
+    native.energy_hartree[1].im += 0.005;
+    write_emesh_bin(&caches.emesh_bin, &native)?;
+    super::write_or_generate_emesh_sidecars(&caches, &input, &phase, true)?;
+    assert_eq!(
+        read_emesh_bin(&caches.emesh_bin)?.energy_hartree,
+        phase.energy_grid
+    );
+    Ok(())
+}
+
+#[test]
 fn xsph_run_context_reuses_normal_phase_for_fresh_and_cached_execution() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write_xsph_input_custom(temp.path(), |input| {
@@ -527,7 +601,9 @@ fn xsph_run_context_reuses_normal_phase_for_fresh_and_cached_execution() -> Resu
         &mut fresh_context
     )?);
     assert_eq!(fresh_context.source_phase_preparation_count(), 1);
+    assert!(fresh_context.source_xsect.is_some());
     assert!(run_in_dir_with_context(temp.path(), &mut fresh_context)? > 0);
+    assert!(fresh_context.source_xsect.is_none());
     assert_eq!(fresh_context.source_phase_preparation_count(), 1);
 
     let phase_before = read_phase_bin(temp.path().join("phase.bin"))?;
@@ -544,6 +620,27 @@ fn xsph_run_context_reuses_normal_phase_for_fresh_and_cached_execution() -> Resu
     let xsect_after = read_xsect_dat(temp.path().join("xsect.dat"))?;
     assert!(phase_matches_source_phase(&phase_after, &phase_before));
     assert!(xsect_matches_source_xsect(&xsect_after, &xsect_before));
+
+    // A new SCF solution can change phase shifts by less than the normal
+    // tolerance. Its downstream outputs must still follow the new source.
+    let path = temp.path().join("phase.bin");
+    let mut close = phase_before.clone();
+    close.potentials[0].phase_shifts[(0, 0, 0)].re += 5e-8;
+    write_phase_bin(&path, &close)?;
+    let close = read_phase_bin(&path)?;
+    assert_ne!(close, phase_before);
+    assert!(phase_matches_source_phase(&close, &phase_before));
+    let mut refreshed = XsphRunContext {
+        refresh_phase: true,
+        ..Default::default()
+    };
+    assert!(has_supported_xsph_output_with_context(
+        temp.path(),
+        &mut refreshed
+    )?);
+    run_in_dir_with_context(temp.path(), &mut refreshed)?;
+    assert_eq!(read_phase_bin(&path)?, phase_before);
+    assert_eq!(refreshed.source_phase_preparation_count(), 1);
     Ok(())
 }
 

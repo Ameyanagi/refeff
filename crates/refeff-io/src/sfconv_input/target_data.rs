@@ -73,7 +73,7 @@ pub fn write_sfconv_so2conv_target_data(
     data: &SfconvSo2convTargetData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, sfconv_so2conv_target_data_string(data)?)
+    crate::fs::write(path, sfconv_so2conv_target_data_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -108,7 +108,7 @@ pub fn write_sfconv_so2conv_feff_path_data(
     data: &SfconvSo2convFeffPathData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, sfconv_so2conv_feff_path_data_string(data)?)
+    crate::fs::write(path, sfconv_so2conv_feff_path_data_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -118,7 +118,7 @@ pub fn write_sfconv_so2conv_convoluted_target_data(
     data: &SfconvSo2convTargetData,
 ) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, sfconv_so2conv_convoluted_target_data_string(data)?)
+    crate::fs::write(path, sfconv_so2conv_convoluted_target_data_string(data)?)
         .map_err(|source| IoError::io(path, source))
 }
 
@@ -535,5 +535,5 @@ fn parse_error(source: &Path, line: usize, message: impl Into<String>) -> IoErro
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }

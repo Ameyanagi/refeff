@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn correction_bounds_agree_with_the_feff_norm_test() {
+    use crate::fovrg::{FOVRG_INT_OUT_TEST, solutions::correction_failed};
+    for scale in [
+        0.,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        1e-150,
+        1.,
+        1e150,
+        f64::MAX,
+    ] {
+        for y in [0., 0.125, -1.] {
+            let corrected = Complex::new(scale, y * scale);
+            let edge = 1. - 1. / FOVRG_INT_OUT_TEST;
+            for ratio in [
+                -1.,
+                0.,
+                0.999,
+                edge.next_down(),
+                edge,
+                edge.next_up(),
+                1.,
+                2.,
+            ] {
+                let predicted = corrected * ratio;
+                let expected =
+                    (FOVRG_INT_OUT_TEST * (corrected - predicted)).norm() > corrected.norm();
+                assert_eq!(correction_failed(corrected, predicted), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn flat_potential_propagation_matches_feff_flatv_reference() -> Result<(), FovrgError> {
     let propagated = fovrg_flat_potential_propagate(FovrgFlatPotentialInput {
         start_radius: 0.8,
@@ -315,6 +349,20 @@ fn outward_integration_rejects_invalid_inputs() {
 }
 
 #[test]
+fn outward_integration_checks_intervals_after_bootstrap() {
+    for case in [1, 2] {
+        let mut input = intout_reference_inputs(case);
+        input.radii[9] = input.radii[8];
+        assert!(matches!(
+            fovrg_outward_integrate(input.to_input()),
+            Err(FovrgError::ZeroDenominator {
+                name: "outward_radius_interval"
+            })
+        ));
+    }
+}
+
+#[test]
 fn outgoing_solution_matches_feff_solout_reference() -> Result<(), FovrgError> {
     let tolerance = 5.0e-5;
 
@@ -430,6 +478,40 @@ fn outgoing_solution_matches_feff_solout_reference() -> Result<(), FovrgError> {
     );
     assert_complex_close(solution.large_component[11], 0.0, 0.0, 0.0);
 
+    Ok(())
+}
+
+#[test]
+fn outgoing_flat_steps_match_independent_propagation_across_a_potential_change()
+-> Result<(), FovrgError> {
+    let mut case = solout_reference_inputs(1);
+    case.wkb_index = case.active_len - 1;
+    for row in case.radial_match_index..case.last_index {
+        case.potential[row] = Complex::new(-0.02, 0.001);
+    }
+    let input = case.to_input();
+    let solution = fovrg_outgoing_solution(input)?;
+    for row in input.radial_match_index..input.last_index {
+        let independent = fovrg_flat_potential_propagate(FovrgFlatPotentialInput {
+            start_radius: input.radii[row],
+            end_radius: input.radii[row + 1],
+            large_component: solution.large_component[row],
+            small_component: solution.small_component[row],
+            energy: input.energy,
+            average_potential: input.speed_of_light
+                * (input.potential[row] + input.potential[row + 1])
+                / 2.0,
+            kappa: input.kappa,
+        })?;
+        assert_eq!(
+            solution.large_component[row + 1],
+            independent.large_component
+        );
+        assert_eq!(
+            solution.small_component[row + 1],
+            independent.small_component
+        );
+    }
     Ok(())
 }
 
@@ -940,6 +1022,94 @@ fn dirac_solver_matches_feff_dfovrg_reference() -> Result<(), FovrgError> {
         -0.094,
         -0.001_928_388_969_284_731_3,
         1.0e-13,
+    );
+    Ok(())
+}
+
+#[test]
+fn prepared_local_dirac_preserves_components_and_boundary_bits() -> Result<(), FovrgError> {
+    use crate::fovrg::FovrgLocalDirac;
+    let bits = |v: &Complex| (v.re.to_bits(), v.im.to_bits());
+    for irregular in [false, true] {
+        let reference = dfovrg_reference_inputs(irregular);
+        for c3_scale in [0, 1] {
+            let input = FovrgDiracSolverInput {
+                exchange_cycle_count: 0,
+                c3_scale,
+                ..reference.to_input()
+            };
+            let prepared = FovrgLocalDirac::prepare(input)?.expect("local channel");
+            for energy in [
+                input.energy,
+                Complex::new(-0.12, 0.13),
+                Complex::new(3.15, 0.01),
+            ] {
+                let large = Complex::new(0.48, -0.06) + energy;
+                let small = Complex::new(-0.018, 0.009) * energy;
+                let expected = fovrg_dirac_solver(FovrgDiracSolverInput {
+                    energy,
+                    muffin_tin_large_component: large,
+                    muffin_tin_small_component: small,
+                    ..input
+                })?;
+                let actual = prepared.solve(energy, large, small)?;
+                assert_eq!(actual.wkb_index, expected.wkb_index);
+                assert_eq!(actual.iteration_count, expected.iteration_count);
+                assert_eq!(actual.difficult_iterations, expected.difficult_iterations);
+                assert_eq!(
+                    bits(&actual.muffin_tin_large_component),
+                    bits(&expected.muffin_tin_large_component)
+                );
+                assert_eq!(
+                    bits(&actual.muffin_tin_small_component),
+                    bits(&expected.muffin_tin_small_component)
+                );
+                assert!(
+                    actual
+                        .large_component
+                        .iter()
+                        .map(bits)
+                        .eq(expected.large_component.iter().map(bits))
+                );
+                assert!(
+                    actual
+                        .small_component
+                        .iter()
+                        .map(bits)
+                        .eq(expected.small_component.iter().map(bits))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_local_dirac_excludes_exchange_and_checks_changing_inputs() -> Result<(), FovrgError> {
+    use crate::fovrg::FovrgLocalDirac;
+    let reference = dfovrg_reference_inputs(true);
+    let input = reference.to_input();
+    for exchange_cycle_count in [1, 3] {
+        assert!(
+            FovrgLocalDirac::prepare(FovrgDiracSolverInput {
+                exchange_cycle_count,
+                ..input
+            })?
+            .is_none()
+        );
+    }
+    let prepared = FovrgLocalDirac::prepare(input)?.expect("local channel");
+    let invalid = Complex::new(Real::NAN, 0.0);
+    let zero = Complex::new(0.0, 0.0);
+    assert!(prepared.solve(invalid, zero, zero).is_err());
+    assert!(prepared.solve(input.energy, invalid, zero).is_err());
+    assert!(prepared.solve(input.energy, zero, invalid).is_err());
+    assert!(
+        FovrgLocalDirac::prepare(FovrgDiracSolverInput {
+            atomic_number: Real::NAN,
+            ..input
+        })
+        .is_err()
     );
     Ok(())
 }

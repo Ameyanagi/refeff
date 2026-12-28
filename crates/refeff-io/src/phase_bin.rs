@@ -24,7 +24,7 @@ pub use band::{
     band_search_setup_from_handoffs_with_lmaxph, phase_bin_band_data,
 };
 pub use genfmt::{
-    PhaseBinGenfmtData, genfmt_core_legendre_normalization_from_feff_dims,
+    GenfmtOrdinaryPathPlan, PhaseBinGenfmtData, genfmt_core_legendre_normalization_from_feff_dims,
     genfmt_driver_setup_from_handoffs, genfmt_edge_start_index_from_phase,
     genfmt_jas_driver_setup_from_handoffs, genfmt_jas_path_setups_from_handoffs,
     genfmt_jas_q_angles_from_handoffs, genfmt_jas_transition_indices_from_handoffs,

@@ -20,9 +20,9 @@ use crate::{
     fms::{FmsAtom, FmsError, FmsTMatrixInput, fms_t_matrix_element},
     interpolation::{InterpolationError, terpc},
     kspace::{
-        KSpaceError, KSpaceStrsetMatrices, KSpaceStrsetNonRelFromLatticeSumInput,
-        KSpaceStrsetRelFromLatticeSumInput, kspace_strset_non_rel_from_lattice_sum,
-        kspace_strset_rel_from_lattice_sum,
+        KSpaceError, KSpaceMeshGeometry, KSpaceStrsetMatrices,
+        KSpaceStrsetNonRelFromLatticeSumInput, KSpaceStrsetNonRelPlan,
+        KSpaceStrsetRelFromLatticeSumInput, kspace_strset_rel_from_lattice_sum,
     },
     state::StateKet,
 };
@@ -1884,26 +1884,51 @@ pub fn band_structure_factor_feff_basis(
 pub fn band_structure_factor_from_kspace_non_rel(
     input: BandStructureFactorFromKspaceNonRelInput<'_>,
 ) -> Result<BandStructureFactorFromKspace, BandError> {
-    let BandStructureFactorFromKspaceNonRelInput {
-        kspace,
-        atom_count,
-        angular_lmax,
-        basis_transforms,
-    } = input;
-    let wave_number = kspace.wave_number;
-    let kspace = kspace_strset_non_rel_from_lattice_sum(kspace)?;
-    let structure_factor = band_structure_factor_feff_basis(BandStructureFactorFeffBasisInput {
-        tauk_sprkkr: kspace.taukinv.view(),
-        wave_number,
-        atom_count,
-        angular_lmax,
-        basis_transforms,
-    })?;
+    let evaluate = input.prepare()?;
+    evaluate(input.kspace.lattice_sum.k)
+}
 
-    Ok(BandStructureFactorFromKspace {
-        kspace,
-        structure_factor,
-    })
+impl<'a> BandStructureFactorFromKspaceNonRelInput<'a> {
+    /// Validate the lattice tables once for all reduced k-vectors at this
+    /// energy. The returned evaluator is immutable and can be shared between
+    /// workers. Each point still validates its own vector and generated data.
+    pub fn prepare(
+        self,
+    ) -> Result<
+        impl Fn(crate::Vector3) -> Result<BandStructureFactorFromKspace, BandError> + Sync + 'a,
+        BandError,
+    > {
+        let evaluate = self.prepare_mesh(None)?;
+        Ok(move |k| evaluate(0, k))
+    }
+
+    /// Prepare an indexed mesh. Reuse the geometric parts of the direct and
+    /// reciprocal sums when other energies visit the same integration points.
+    pub fn prepare_mesh(
+        self,
+        geometry: Option<&'a KSpaceMeshGeometry<'a>>,
+    ) -> Result<
+        impl Fn(usize, crate::Vector3) -> Result<BandStructureFactorFromKspace, BandError> + Sync + 'a,
+        BandError,
+    > {
+        let plan = KSpaceStrsetNonRelPlan::new(self.kspace, geometry)?;
+        let wave_number = self.kspace.wave_number;
+        Ok(move |point, k| {
+            let kspace = plan.at(point, k)?;
+            let structure_factor =
+                band_structure_factor_feff_basis(BandStructureFactorFeffBasisInput {
+                    tauk_sprkkr: kspace.taukinv.view(),
+                    wave_number,
+                    atom_count: self.atom_count,
+                    angular_lmax: self.angular_lmax,
+                    basis_transforms: self.basis_transforms,
+                })?;
+            Ok(BandStructureFactorFromKspace {
+                kspace,
+                structure_factor,
+            })
+        })
+    }
 }
 
 /// Assemble one relativistic KSPACE structure factor in FEFF basis.

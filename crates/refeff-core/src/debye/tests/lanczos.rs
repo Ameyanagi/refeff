@@ -179,6 +179,16 @@ fn dmdw_lanczos_polynomials_reject_invalid_inputs() {
 }
 
 #[test]
+fn lanczos_scan_detects_sign_changes_across_a_partial_batch() -> Result<(), DebyeError> {
+    // The single root falls between points 16 and 17, across a batch boundary.
+    let alpha = ndarray::arr1(&[16.0]);
+    let beta = ndarray::arr1(&[0.0]);
+    let spectrum = dmdw_lanczos_pole_spectrum_with_search(1, alpha.view(), beta.view(), 17.0, 17)?;
+    assert_eq!(spectrum.squared_angular_frequencies, ndarray::arr1(&[16.0]));
+    Ok(())
+}
+
+#[test]
 fn dmdw_lanczos_pole_spectrum_matches_feff_scan() -> Result<(), DebyeError> {
     let alpha = ndarray::arr1(&[16.0, 16.0]);
     let beta = ndarray::arr1(&[0.0, 8.0]);
@@ -255,5 +265,147 @@ fn dmdw_lanczos_pole_spectrum_rejects_invalid_inputs() {
     assert!(matches!(
         dmdw_lanczos_pole_spectrum_with_search(2, alpha.view(), beta.view(), 2.0, 2),
         Err(DebyeError::ZeroDmdwLanczosPoleDerivative { .. })
+    ));
+}
+
+#[test]
+fn lanczos_plan_matches_strided_column_products_for_multiple_seeds() -> Result<(), DebyeError> {
+    let matrix = Array2::from_shape_fn((19, 19), |(i, j)| {
+        if i == j {
+            (i + 1) as Real * 100.0
+        } else {
+            (i * 17 + j * 5) as Real / 113.0
+        }
+    });
+    let strided = matrix.t().as_standard_layout().into_owned().reversed_axes();
+    assert!(strided.as_slice().is_none());
+    let plan = DmdwLanczosPlan::new(matrix, 6)?;
+    for shift in [1, 7, 13] {
+        let seed = Array1::from_shape_fn(19, |i| ((i + shift) as Real).sin());
+        let reference = dmdw_lanczos_coefficients(strided.view(), seed.view(), 6)?;
+        let (actual, spectrum) = plan.solve(seed.view())?;
+        assert_eq!(
+            actual.alpha.mapv(Real::to_bits),
+            reference.alpha.mapv(Real::to_bits)
+        );
+        assert_eq!(
+            actual.beta.mapv(Real::to_bits),
+            reference.beta.mapv(Real::to_bits)
+        );
+        assert!(spectrum.has_expected_pole_count());
+    }
+    assert!(matches!(
+        plan.solve(Array1::zeros(18).view()),
+        Err(DebyeError::InvalidDmdwLanczosShape { seed_len: 18, .. })
+    ));
+    assert!(matches!(
+        plan.solve(Array1::from_elem(19, Real::NAN).view()),
+        Err(DebyeError::NonFinite {
+            name: "DMDW seed",
+            ..
+        })
+    ));
+    assert!(matches!(
+        DmdwLanczosPlan::new(Array2::from_elem((2, 2), Real::INFINITY), 1),
+        Err(DebyeError::NonFinite {
+            name: "DMDW Lanczos matrix",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn lanczos_range_exclusion_matches_every_scalar_grid_transition() -> Result<(), DebyeError> {
+    // Include a first-sample root (ignored by FEFF), exact midpoints, a last
+    // sample root, two poles in one grid cell, and underflowing sign products.
+    let mut cases = vec![
+        (vec![-127.0], vec![0.0], 128.0, 256),
+        (vec![0.0, 64.0, 128.0], vec![0.0; 3], 128.0, 256),
+        (vec![0.125, 0.126], vec![0.0; 2], 128.0, 128),
+        (vec![1.0e-180], vec![0.0], 1.0e-179, 389),
+    ];
+    for order in 1..=12 {
+        let alpha = (0..order).map(|i| (i as Real - 4.2) * 3.7).collect();
+        let beta = (0..order).map(|i| (i as Real * 0.73).sin()).collect();
+        cases.push((alpha, beta, 40.0, 337 + order));
+    }
+    for (alpha, beta, limit, samples) in cases {
+        let order = alpha.len();
+        let alpha = Array1::from_vec(alpha);
+        let beta = Array1::from_vec(beta);
+        let steps = samples * order;
+        let step = 2.0 * limit / steps as Real;
+        let mut expected = Vec::new();
+        let mut last: Option<(Real, Real)> = None;
+        for index in 1..=steps {
+            let x = -limit + step * index as Real;
+            let value = dmdw_lanczos_s_polynomial(order, x, alpha.view(), beta.view())?;
+            if let Some((previous_x, previous_value)) = last {
+                if value == 0.0 {
+                    expected.push(x.to_bits());
+                } else if value * previous_value < 0.0 {
+                    let ratio = previous_value.abs() / (previous_value.abs() + value.abs());
+                    expected.push((ratio * (x - previous_x) + previous_x).to_bits());
+                }
+            }
+            last = Some((x, value));
+        }
+        let spectrum = dmdw_lanczos_pole_spectrum_with_search(
+            order,
+            alpha.view(),
+            beta.view(),
+            limit,
+            samples,
+        )?;
+        assert_eq!(
+            spectrum
+                .squared_angular_frequencies
+                .mapv(Real::to_bits)
+                .to_vec(),
+            expected,
+            "order {order}, limit {limit}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn lanczos_range_exclusion_preserves_overflow_and_repeated_root_errors() {
+    let zeros = ndarray::arr1(&[0.0, 0.0]);
+    let search = |alpha: [Real; 2], beta: Real, limit| {
+        dmdw_lanczos_pole_spectrum_with_search(
+            2,
+            ndarray::aview1(&alpha),
+            ndarray::aview1(&[0.0, beta]),
+            limit,
+            512,
+        )
+    };
+    assert!(matches!(
+        search([0.0, 0.0], 0.0, 8.0),
+        Err(DebyeError::ZeroDmdwLanczosPoleDerivative {
+            pole_index: 0,
+            x: 0.0
+        })
+    ));
+    for result in [
+        search([0.0, 0.0], Real::MAX, 1.0),
+        search([1.0e200, -1.0e200], 2.0, 1.0),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DebyeError::NonFiniteOutput {
+                name: "DMDW Lanczos S polynomial",
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        dmdw_lanczos_pole_spectrum_with_search(2, zeros.view(), zeros.view(), Real::MAX, 512),
+        Err(DebyeError::NonFinite {
+            name: "DMDW Lanczos polynomial x",
+            ..
+        })
     ));
 }

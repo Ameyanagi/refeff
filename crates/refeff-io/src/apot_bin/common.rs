@@ -30,15 +30,11 @@ pub(super) fn parse_usize(line: usize, field: &'static str, token: &str) -> Resu
 }
 
 pub(super) fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    let value =
-        token
-            .replace(['D', 'd'], "E")
-            .parse::<f64>()
-            .map_err(|_| IoError::ApotBinParse {
-                field,
-                line,
-                token: token.to_string(),
-            })?;
+    let value = crate::format::parse_fortran_f64(token).map_err(|_| IoError::ApotBinParse {
+        field,
+        line,
+        token: token.to_string(),
+    })?;
     validate_finite(line, field, value)?;
     Ok(value)
 }

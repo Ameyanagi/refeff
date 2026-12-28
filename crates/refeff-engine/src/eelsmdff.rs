@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -36,7 +37,7 @@ pub(crate) fn has_cached_mdff_output(work_dir: &Path) -> Result<bool> {
 /// Whether `mdff.dat` itself is complete, as opposed to merely regenerable
 /// from source spectra.
 pub(crate) fn has_completed_mdff_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("mdff.inp").is_file() {
+    if !work_dir.join("mdff.inp").is_artifact() {
         return Ok(false);
     }
     if !global_requests_mdff_for_discovery(work_dir) {
@@ -46,7 +47,7 @@ pub(crate) fn has_completed_mdff_output(work_dir: &Path) -> Result<bool> {
         return Ok(false);
     };
     let output_path = work_dir.join("mdff.dat");
-    if output_path.is_file() && read_mdff_dat(&output_path).is_ok() {
+    if output_path.is_artifact() && read_mdff_dat(&output_path).is_ok() {
         if validate_declared_mdff_source_handoffs(work_dir, &input).is_err() {
             return Ok(false);
         }
@@ -58,7 +59,7 @@ pub(crate) fn has_completed_mdff_output(work_dir: &Path) -> Result<bool> {
 /// Whether FEFF EELS-MDFF can generate `mdff.dat` from source-backed EELS
 /// spectra and supported q/q-prime controls.
 pub(crate) fn has_supported_mdff_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("mdff.inp").is_file() {
+    if !work_dir.join("mdff.inp").is_artifact() {
         return Ok(false);
     }
     if !global_requests_mdff_for_discovery(work_dir) {
@@ -75,7 +76,7 @@ fn has_mdff_source_spectra(work_dir: &Path, input: &MdffInput) -> Result<bool> {
 }
 
 fn has_supported_mdff_source_handoff_for_input(work_dir: &Path, input: &MdffInput) -> Result<bool> {
-    if !work_dir.join("eels.inp").is_file() {
+    if !work_dir.join("eels.inp").is_artifact() {
         return Ok(false);
     }
     if !matches!(input.q_input, 1 | 2) {
@@ -101,7 +102,7 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 
     let input = read_input(work_dir)?;
     let output_path = work_dir.join("mdff.dat");
-    let data = if output_path.is_file() {
+    let data = if output_path.is_artifact() {
         match read_mdff_dat(&output_path)
             .with_context(|| format!("failed to read {}", output_path.display()))
         {
@@ -130,7 +131,7 @@ fn generate_mdff_if_stale_against_source(
     cached: &MdffDatData,
 ) -> Result<Option<MdffDatData>> {
     validate_declared_mdff_source_handoffs(work_dir, input)?;
-    if !matches!(input.q_input, 1 | 2) || !work_dir.join("eels.inp").is_file() {
+    if !matches!(input.q_input, 1 | 2) || !work_dir.join("eels.inp").is_artifact() {
         return Ok(None);
     }
     let generated = match generate_mdff_output(work_dir, input) {
@@ -167,7 +168,7 @@ fn mdff_dat_matches_source(cached: &MdffDatData, source: &MdffDatData) -> bool {
 }
 
 fn validate_declared_mdff_source_handoffs(work_dir: &Path, input: &MdffInput) -> Result<()> {
-    if !matches!(input.q_input, 1 | 2) || !work_dir.join("eels.inp").is_file() {
+    if !matches!(input.q_input, 1 | 2) || !work_dir.join("eels.inp").is_artifact() {
         return Ok(());
     }
     let eels_input = match read_eels_input(work_dir) {
@@ -188,7 +189,11 @@ fn validate_declared_mdff_source_handoffs(work_dir: &Path, input: &MdffInput) ->
 
 fn any_eels_source_handoff_file(work_dir: &Path) -> bool {
     ["xmu", "opconsKK"].iter().any(|prefix| {
-        (1..=10).any(|index| work_dir.join(eels_source_filename(prefix, index)).is_file())
+        (1..=10).any(|index| {
+            work_dir
+                .join(eels_source_filename(prefix, index))
+                .is_artifact()
+        })
     })
 }
 
@@ -203,7 +208,7 @@ fn eels_source_filename(prefix: &str, index: usize) -> String {
 
 fn global_requests_mdff(work_dir: &Path) -> Result<bool> {
     let path = work_dir.join("global.inp");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(true);
     }
     Ok(read_global_input(&path)?.q_control.imdff == 3)
@@ -214,7 +219,7 @@ fn global_requests_mdff_for_discovery(work_dir: &Path) -> bool {
 }
 
 fn read_global_input(path: &Path) -> Result<GlobalInput> {
-    let text = std::fs::read_to_string(path)
+    let text = refeff_io::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     GlobalInput::parse_str(path, &text)
         .with_context(|| format!("failed to parse {}", path.display()))
@@ -222,7 +227,7 @@ fn read_global_input(path: &Path) -> Result<GlobalInput> {
 
 fn read_input(work_dir: &Path) -> Result<MdffInput> {
     let input_path = work_dir.join("mdff.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     MdffInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -230,7 +235,7 @@ fn read_input(work_dir: &Path) -> Result<MdffInput> {
 
 fn read_eels_input(work_dir: &Path) -> Result<EelsInput> {
     let input_path = work_dir.join("eels.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     EelsInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -321,7 +326,7 @@ struct ManualMdffBeam {
 
 fn manual_mdff_beam(work_dir: &Path) -> Result<ManualMdffBeam> {
     let global_path = work_dir.join("global.inp");
-    if global_path.is_file() {
+    if global_path.is_artifact() {
         let global = read_global_input(&global_path)?;
         if let Some(beam) = manual_mdff_beam_from_global(&global)? {
             return Ok(beam);
@@ -464,7 +469,7 @@ fn write_cached_output(path: &Path, data: &MdffDatData) -> Result<()> {
 }
 
 fn write_optional_module_log(path: &Path) -> Result<usize> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(0);
     }
     let data =
@@ -476,7 +481,7 @@ fn write_optional_module_log(path: &Path) -> Result<usize> {
 }
 
 fn write_or_generate_module_log(path: &Path, input: &MdffInput) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         write_optional_module_log(path)?;
         return Ok(());
     }

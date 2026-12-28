@@ -839,118 +839,66 @@ pub fn mkgtr_green_trace(
 
     let mut traces = Array2::zeros((input.transition_matrices.len(), shape[0]).f());
     for (spectrum, matrix) in input.transition_matrices.iter().enumerate() {
-        for energy in 0..shape[0] {
-            traces[(spectrum, energy)] = mkgtr_green_trace_energy(&input, matrix, energy)?;
-        }
-    }
-    Ok(MkgtrGreenTraceResult { traces })
-}
-
-fn mkgtr_green_trace_energy(
-    input: &MkgtrGreenTraceInput<'_>,
-    transition_matrix: &TransitionBMatrix,
-    energy: usize,
-) -> Result<Complex, FmsError> {
-    let mut trace = Complex::new(0.0, 0.0);
-    for transition1 in 0..8 {
-        let angular1 = transition_matrix.orbital_momenta[transition1];
-        if angular1 < 0 {
-            continue;
-        }
-        let angular1 = usize::try_from(angular1).map_err(|_| FmsError::InvalidAngularLimit {
-            name: "lnd",
-            value: 0,
-            lx: transition_matrix.l_offset,
-        })?;
-        for spin1 in 0..input.active_spin_channels {
-            let rkk1 = input.transition_moments[(energy, transition1, spin1)];
-            validate_finite_complex_value(
-                "rkk",
-                flat_index3(input.transition_moments.shape(), energy, transition1, spin1),
-                rkk1,
-            )?;
-            for transition2 in 0..8 {
-                let angular2 = transition_matrix.orbital_momenta[transition2];
-                if angular2 < 0 {
-                    continue;
-                }
-                let angular2 =
-                    usize::try_from(angular2).map_err(|_| FmsError::InvalidAngularLimit {
-                        name: "lnd",
-                        value: 0,
-                        lx: transition_matrix.l_offset,
-                    })?;
-                for spin2 in 0..input.active_spin_channels {
-                    let rkk2 = input.transition_moments[(energy, transition2, spin2)];
+        // B coefficients and channel indices are independent of energy.
+        // Keep the FEFF contraction order within each trace while streaming
+        // the contiguous energy axis of gg and rkk.
+        let mut trace = traces.row_mut(spectrum);
+        let mut active = Vec::new();
+        for (transition, &angular) in matrix.orbital_momenta.iter().enumerate() {
+            let Ok(angular) = usize::try_from(angular) else {
+                continue;
+            };
+            for spin in 0..input.active_spin_channels {
+                for energy in 0..shape[0] {
                     validate_finite_complex_value(
                         "rkk",
-                        flat_index3(input.transition_moments.shape(), energy, transition2, spin2),
-                        rkk2,
+                        flat_index3(input.transition_moments.shape(), energy, transition, spin),
+                        input.transition_moments[(energy, transition, spin)],
                     )?;
-                    for magnetic1 in signed_magnetic_range(angular1)? {
-                        let row = mkgtr_channel_index(
-                            input.active_spin_channels,
-                            angular1,
-                            magnetic1,
-                            spin1,
+                }
+                active.push((transition, spin, angular));
+            }
+        }
+        // m runs from -l through +l. The checks above cover both endpoints
+        // of the shifted magnetic indices and spin-interleaved gg channels.
+        let channels = |angular: usize, spin: usize| {
+            (0..=2 * angular).map(move |m| {
+                let shifted = matrix.l_offset - angular + m;
+                let channel = (angular * angular + m) * input.active_spin_channels + spin;
+                (shifted, channel)
+            })
+        };
+        for &(transition1, spin1, angular1) in &active {
+            for &(transition2, spin2, angular2) in &active {
+                for (ml1, row) in channels(angular1, spin1) {
+                    for (ml2, column) in channels(angular2, spin2) {
+                        let axes = [ml2, spin2, transition2, ml1, spin1, transition1];
+                        let bmat = matrix.matrix[axes];
+                        validate_finite_complex_value(
+                            "bmat",
+                            flat_index6(matrix.matrix.shape(), axes),
+                            bmat,
                         )?;
-                        for magnetic2 in signed_magnetic_range(angular2)? {
-                            let column = mkgtr_channel_index(
-                                input.active_spin_channels,
-                                angular2,
-                                magnetic2,
-                                spin2,
-                            )?;
+                        for (energy, sum) in trace.iter_mut().enumerate() {
                             let green = input.green_functions[(energy, row, column)];
                             validate_finite_complex32_value(
                                 "gg",
-                                flat_index3(input.green_functions.shape(), energy, row, column),
+                                flat_index3(shape, energy, row, column),
                                 green,
                             )?;
-                            let bmat = transition_matrix
-                                .value(
-                                    magnetic2 as isize,
-                                    spin2,
-                                    transition2 + 1,
-                                    magnetic1 as isize,
-                                    spin1,
-                                    transition1 + 1,
-                                )
-                                .ok_or(FmsError::TableIndexOutOfRange {
-                                    table: "bmat",
-                                    axis: "magnetic",
-                                    index: transition_matrix.l_offset,
-                                })?;
-                            validate_finite_complex_value(
-                                "bmat",
-                                flat_index6(
-                                    transition_matrix.matrix.shape(),
-                                    [
-                                        signed_to_shifted_magnetic(
-                                            magnetic2,
-                                            transition_matrix.l_offset,
-                                        )?,
-                                        spin2,
-                                        transition2,
-                                        signed_to_shifted_magnetic(
-                                            magnetic1,
-                                            transition_matrix.l_offset,
-                                        )?,
-                                        spin1,
-                                        transition1,
-                                    ],
-                                ),
-                                bmat,
-                            )?;
-                            trace += widen_complex32(green) * bmat * rkk1 * rkk2;
+                            let rkk1 = input.transition_moments[(energy, transition1, spin1)];
+                            let rkk2 = input.transition_moments[(energy, transition2, spin2)];
+                            *sum += widen_complex32(green) * bmat * rkk1 * rkk2;
                         }
                     }
                 }
             }
         }
+        for (energy, &value) in trace.iter().enumerate() {
+            validate_finite_complex_value("gtr", energy, value)?;
+        }
     }
-    validate_finite_complex_value("gtr", energy, trace)?;
-    Ok(trace)
+    Ok(MkgtrGreenTraceResult { traces })
 }
 
 fn validate_mkgtr_transition_matrix(
@@ -1054,35 +1002,6 @@ fn mkgtr_channel_index(
             value: angular,
             lx: angular,
         })
-}
-
-fn signed_magnetic_range(angular: usize) -> Result<std::ops::RangeInclusive<i32>, FmsError> {
-    let angular = i32::try_from(angular).map_err(|_| FmsError::InvalidAngularLimit {
-        name: "lnd",
-        value: angular,
-        lx: angular,
-    })?;
-    Ok(-angular..=angular)
-}
-
-fn signed_to_shifted_magnetic(magnetic: i32, offset: usize) -> Result<usize, FmsError> {
-    let offset_i32 = i32::try_from(offset).map_err(|_| FmsError::InvalidAngularLimit {
-        name: "bmat",
-        value: offset,
-        lx: offset,
-    })?;
-    let shifted = magnetic
-        .checked_add(offset_i32)
-        .ok_or(FmsError::InvalidAngularLimit {
-            name: "bmat",
-            value: offset,
-            lx: offset,
-        })?;
-    usize::try_from(shifted).map_err(|_| FmsError::TableIndexOutOfRange {
-        table: "bmat",
-        axis: "magnetic",
-        index: 0,
-    })
 }
 
 fn validate_finite_complex32_value(

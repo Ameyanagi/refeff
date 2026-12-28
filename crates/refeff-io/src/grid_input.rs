@@ -185,13 +185,13 @@ pub fn parse_grid_inp(text: &str) -> Result<GridInput> {
 /// Write FEFF `grid.inp` text to a file.
 pub fn write_grid_inp(path: impl AsRef<Path>, input: &GridInput) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, grid_inp_string(input)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, grid_inp_string(input)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `grid.inp` text from a file.
 pub fn read_grid_inp(path: impl AsRef<Path>) -> Result<GridInput> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_grid_inp(&text)
 }
 

@@ -9,7 +9,6 @@ use crate::error::{IoError, Result};
 use crate::format::write_fortran_zero_scaled_exp;
 
 use super::common::invalid_apot_bin;
-use super::parse::parse_apot_bin;
 use super::types::{
     ApotBinData, ApotBinMatrix, ApotBinMatrixValues, ApotBinPayload, ApotBinRecords,
     ApotBinSection, ApotBinType, ApotBinValue,
@@ -40,16 +39,13 @@ pub fn apot_bin_string(data: &ApotBinData) -> Result<String> {
 
 /// Read FEFF `apot.bin` from a file.
 pub fn read_apot_bin(path: impl AsRef<Path>) -> Result<ApotBinData> {
-    let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| IoError::io(path, source))?;
-    let text = String::from_utf8_lossy(&bytes);
-    parse_apot_bin(&text)
+    crate::handoffs::read_apot_bin(path).map(std::sync::Arc::unwrap_or_clone)
 }
 
 /// Write FEFF `apot.bin` TXT section-stream text to a file.
 pub fn write_apot_bin(path: impl AsRef<Path>, data: &ApotBinData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, apot_bin_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, apot_bin_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 fn write_records_section(

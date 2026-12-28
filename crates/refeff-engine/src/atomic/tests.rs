@@ -1,5 +1,5 @@
 use super::{
-    has_cached_atomic_output, has_supported_atomic_source_handoff, has_supported_config_handoff,
+    has_cached_atomic_output, has_supported_config_handoff, prepare_atomic_source_handoff,
     run_in_dir,
 };
 use anyhow::{Context, Result};
@@ -29,6 +29,41 @@ use refeff_io::{
     write_fpf0_dat, write_module_log_dat, write_mtdp, write_pot_bin,
 };
 use std::path::{Path, PathBuf};
+
+#[test]
+fn scf_provenance_distinguishes_solver_policies_and_rejects_pre_correction_records() -> Result<()> {
+    use super::{
+        FmsBackend, PotScfCacheProvenance, pot_scf_cache_digest_bytes,
+        pot_scf_cache_provenance_string, read_pot_scf_cache_provenance,
+    };
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join(".refeff-pot-scf-cache");
+    let digest = pot_scf_cache_digest_bytes(b"payload");
+    for backend in [FmsBackend::Dense, FmsBackend::Auto, FmsBackend::Gpu] {
+        let provenance = PotScfCacheProvenance {
+            backend,
+            pot_inp: digest,
+            geom_dat: digest,
+            config_inp: None,
+            reciprocal_inp: Some(digest),
+            klist_override: false,
+            external_mtdp: None,
+            external_sort: None,
+            pot_bin: digest,
+            apot_bin: digest,
+        };
+        let text = pot_scf_cache_provenance_string(&provenance);
+        assert!(text.contains("fms_backend="));
+        std::fs::write(
+            &path,
+            text.replacen("refeff-pot-scf-cache-v2", "refeff-pot-scf-cache-v1", 1),
+        )?;
+        assert!(read_pot_scf_cache_provenance(&path).is_err());
+        std::fs::write(&path, text)?;
+        assert_eq!(read_pot_scf_cache_provenance(&path)?, provenance);
+    }
+    Ok(())
+}
 
 #[test]
 fn atomic_starting_radius_matches_native_wfirdf_precision() {
@@ -189,7 +224,7 @@ fn atomic_module_does_not_claim_malformed_input_during_discovery() -> Result<()>
     std::fs::write(temp.path().join("pot.inp"), "not a pot.inp handoff\n")?;
 
     assert!(!has_cached_atomic_output(temp.path())?);
-    assert!(!has_supported_atomic_source_handoff(temp.path())?);
+    assert!(prepare_atomic_source_handoff(temp.path()).is_none());
     assert!(!has_supported_config_handoff(temp.path())?);
 
     let error = run_in_dir(temp.path())
@@ -268,7 +303,7 @@ fn atomic_module_generates_supported_config_handoff_from_pot_input_without_pot_b
     let temp = tempfile::tempdir()?;
     write_pot_input(temp.path(), 1)?;
 
-    assert!(!has_supported_atomic_source_handoff(temp.path())?);
+    assert!(prepare_atomic_source_handoff(temp.path()).is_none());
     assert!(has_supported_config_handoff(temp.path())?);
 
     let count = super::run_supported_config_handoff_in_dir(temp.path())?;
@@ -290,7 +325,7 @@ fn atomic_module_generates_full_apot_from_source_handoffs_without_cached_apot() 
     let temp = tempfile::tempdir()?;
     write_beryllium_atomic_source_handoffs(temp.path())?;
 
-    assert!(has_supported_atomic_source_handoff(temp.path())?);
+    assert!(prepare_atomic_source_handoff(temp.path()).is_some());
 
     let count = run_in_dir(temp.path())?;
 
@@ -321,10 +356,19 @@ fn atomic_module_generates_full_apot_from_geometry_source_handoff_without_pot_bi
     let temp = tempfile::tempdir()?;
     write_beryllium_atomic_geometry_source_handoffs(temp.path())?;
 
-    assert!(has_supported_atomic_source_handoff(temp.path())?);
+    let prepared = prepare_atomic_source_handoff(temp.path()).context("missing ATOM handoff")?;
     assert!(!temp.path().join("pot.bin").exists());
 
-    let count = run_in_dir(temp.path())?;
+    let count = super::run_in_dir_with_prepared(temp.path(), None, Some(&prepared))?;
+    let reference = tempfile::tempdir()?;
+    write_beryllium_atomic_geometry_source_handoffs(reference.path())?;
+    run_in_dir(reference.path())?;
+    for name in ["apot.bin", "config.dat", "log1.dat"] {
+        assert_eq!(
+            std::fs::read(temp.path().join(name))?,
+            std::fs::read(reference.path().join(name))?
+        );
+    }
 
     assert_eq!(count, 3);
     assert_eq!(
@@ -374,7 +418,7 @@ fn atomic_module_generates_finite_nucleus_apot_from_geometry_source_handoff_with
         &input,
     )?;
 
-    assert!(has_supported_atomic_source_handoff(temp.path())?);
+    assert!(prepare_atomic_source_handoff(temp.path()).is_some());
     assert!(!temp.path().join("pot.bin").exists());
 
     let count = run_in_dir(temp.path())?;
@@ -865,6 +909,12 @@ fn atomic_module_builds_iterative_pot_scf_initial_state_from_sources() -> Result
         )
     });
     assert!(initial.fovrg_grid_unavailable.is_none());
+    assert!(
+        fovrg_grid
+            .phase_amplitudes
+            .iter()
+            .all(|&value| value != Complex64::new(0.0, 0.0))
+    );
     assert_eq!(fovrg_grid.rholie_active_counts, initial.last_indices);
     assert!(
         fovrg_grid
@@ -1382,18 +1432,6 @@ fn atomic_module_runs_iterative_pot_scf_loop_from_sources() -> Result<()> {
 
     let caches = super::AtomicCachePaths::new(temp.path());
     let run = super::generated_scf_pot_run_from_sources(&caches, &input)?;
-    let initial_fovrg = run
-        .initial
-        .fovrg_grid
-        .as_ref()
-        .expect("missing initial POT SCF FOVRG source grid");
-    assert!(
-        initial_fovrg
-            .phase_amplitudes
-            .iter()
-            .all(|&value| value != Complex64::new(0.0, 0.0))
-    );
-
     assert!(super::can_write_scf_pot_bin_from_sources_in_dir(
         temp.path()
     )?);
@@ -1414,30 +1452,19 @@ fn atomic_module_runs_iterative_pot_scf_loop_from_sources() -> Result<()> {
         "unexpected terminal POT SCF boundary: {:?}",
         run.terminal_unavailable
     );
-    let (final_contour_rows, final_advance) = run
-        .prepared_iterations
-        .last()
-        .and_then(|prepared| {
-            prepared
-                .contour_rows
-                .as_ref()
-                .zip(prepared.state_advance.as_ref())
-        })
-        .or_else(|| {
-            run.initial
-                .contour_rows
-                .as_ref()
-                .zip(run.initial.state_advance.as_ref())
-        })
-        .expect("missing final POT SCF contour source rows");
+    let final_step = run.prepared_iterations.last().unwrap_or(&run.initial);
+    let final_advance = final_step
+        .state_advance
+        .as_ref()
+        .expect("missing final POT SCF advance");
     assert!(
-        final_contour_rows.source_energies.len() < super::POT_SCMT_MAX_ADAPTIVE_SOURCE_POINTS,
+        final_step.source_points < super::POT_SCMT_MAX_ADAPTIVE_SOURCE_POINTS,
         "corrected core-valence contour should avoid exhausting the adaptive source grid"
     );
-    assert!(!final_contour_rows.source_energies.is_empty());
+    assert!(final_step.source_points > 0);
     assert_eq!(
         final_advance.iteration.contour.energy_points_used,
-        final_contour_rows.source_energies.len()
+        final_step.source_points
     );
     if let Some(iteration) = run.final_iteration {
         assert!(iteration >= 1 && iteration <= input.run.nscmt as usize);
@@ -1552,6 +1579,26 @@ fn atomic_module_builds_true_scf_istprm_from_positive_totvol_reference() -> Resu
                 && *norman > *muffin_tin)
     );
     Ok(())
+}
+
+#[test]
+fn direct_pot_execution_keeps_the_callers_in_memory_workspace() -> Result<()> {
+    use crate::{ModuleName, execute_module};
+    use refeff_io::fs::Workspace;
+
+    let Some(reference_dir) = reference_bn_true_scf_dir()? else {
+        crate::require_fixture!("POT direct workspace test, XANES/BN source not found");
+    };
+    let input = reference_dir.join("feff.inp");
+    Workspace::run(|workspace| {
+        for module in [ModuleName::Rdinp, ModuleName::Atomic, ModuleName::Pot] {
+            execute_module(module, &input, workspace.path())?;
+        }
+        let pot = read_pot_bin(workspace.path().join("pot.bin"))?;
+        assert_eq!(pot.potential_count(), 3);
+        assert!(!workspace.path().exists());
+        Ok(())
+    })
 }
 
 #[test]
@@ -1803,7 +1850,7 @@ fn atomic_module_keeps_second_istprm_density_projection_positive() -> Result<()>
     )?;
 
     let caches = super::AtomicCachePaths::new(temp.path());
-    let context = super::scf_pot_source_context_from_sources(&caches, &input, true)?;
+    let context = super::scf_pot_source_context_from_sources(&caches, &input, true, None)?;
     let mut fms_cache = crate::fms::PotScfFmsPipelineCache::default();
     let initial = super::scf_pot_initial_state_from_generated_pot(
         temp.path(),
@@ -2128,7 +2175,21 @@ fn atomic_module_lifts_fovrg_fms_grids_into_pot_contour_source_rows() -> Result<
         ),
     };
 
-    let rows = super::scf_pot_contour_source_rows_from_initial_state(&pot, &fovrg_grid, &fms_grid)?;
+    let assemble = |grid| {
+        super::scf_pot_contour_source_rows_from_initial_state(&pot, &fovrg_grid, || Ok(grid))
+    };
+    let mut wrong_energy = fms_grid.clone();
+    wrong_energy.energies_hartree[0].re += 1.0;
+    assert!(assemble(wrong_energy).is_err());
+    let mut missing_trace = fms_grid.clone();
+    missing_trace.scattering_trace =
+        Array3::zeros((point_count - 1, angular_count, potential_count));
+    assert!(assemble(missing_trace).is_err());
+    let (fms_grid, rows) = assemble(fms_grid)?;
+    assert_eq!(
+        rows.scattering_trace,
+        super::pot_scf_scattering_trace_as_complex32(fms_grid.scattering_trace.view())?
+    );
 
     assert_eq!(rows.source_energies, fovrg_grid.energies_hartree);
     assert_eq!(
@@ -2340,6 +2401,7 @@ fn atomic_module_advances_initial_pot_scf_state_from_contour_rows() -> Result<()
         &state,
         1,
         true,
+        None,
     )?;
 
     assert_eq!(
@@ -2365,6 +2427,7 @@ fn atomic_module_advances_initial_pot_scf_state_from_contour_rows() -> Result<()
         &state,
         2,
         false,
+        None,
     )?;
     assert_eq!(
         second.iteration.status,
@@ -2501,7 +2564,7 @@ fn atomic_module_replaces_malformed_apot_from_source_handoffs() -> Result<()> {
     write_beryllium_atomic_source_handoffs(temp.path())?;
     std::fs::write(temp.path().join("apot.bin"), "not apot.bin\n")?;
 
-    assert!(has_supported_atomic_source_handoff(temp.path())?);
+    assert!(prepare_atomic_source_handoff(temp.path()).is_some());
     assert!(!has_cached_atomic_output(temp.path())?);
 
     let count = run_in_dir(temp.path())?;

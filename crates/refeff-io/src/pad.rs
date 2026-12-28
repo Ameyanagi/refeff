@@ -33,9 +33,15 @@ fn pad_byte(value: i32) -> Result<u8> {
 pub fn encode_f64(value: f64, npack: usize) -> Result<String> {
     check_width(npack)?;
 
+    let mut out = vec![0; npack];
+    encode_field(value, &mut out)?;
+    String::from_utf8(out).map_err(|source| IoError::PadUtf8 { source })
+}
+
+fn encode_field(value: f64, out: &mut [u8]) -> Result<()> {
+    let npack = out.len();
     let huge = 10_f64.powi(IHUGE);
     let tiny = 1.0 / huge;
-    let mut out = vec![b' '; npack];
     let xsave = value.clamp(-huge, huge);
     let isgn = i32::from(xsave > 0.0);
     let mut xwork = xsave.abs();
@@ -89,7 +95,7 @@ pub fn encode_f64(value: f64, npack: usize) -> Result<String> {
         }
     }
 
-    String::from_utf8(out).map_err(|source| IoError::PadUtf8 { source })
+    Ok(())
 }
 
 /// Strict opt-in PAD encoding. Legacy `encode_f64` keeps FEFF's byte behavior.
@@ -143,9 +149,23 @@ pub fn decode_f64(encoded: &str, npack: usize) -> Result<f64> {
 
     let base = f64::from(IBASE);
     let mut sum = f64::from(itmp) / base.powi(2);
-    for i in (2..npack).rev() {
+    // All standard FEFF widths use exactly representable integer powers.
+    // Keep the original last-digit-first additions and divisions.
+    const POWERS: [f64; 6] = {
+        let mut powers = [0.0; 6];
+        let mut i = 0;
+        while i < powers.len() {
+            powers[i] = (IBASE as u64).pow(i as u32 + 3) as f64;
+            i += 1;
+        }
+        powers
+    };
+    for i in (8..npack).rev() {
         let exponent = i32::try_from(i + 1).map_err(|_| IoError::PadIndex { index: i + 1 })?;
         sum += f64::from(i32::from(bytes[i]) - IOFF) / base.powi(exponent);
+    }
+    for (&digit, power) in bytes[2..].iter().zip(POWERS).rev() {
+        sum += f64::from(i32::from(digit) - IOFF) / power;
     }
 
     Ok(2.0 * f64::from(isgn) * f64::from(IBASE) * sum * 10_f64.powi(iexp))
@@ -153,43 +173,42 @@ pub fn decode_f64(encoded: &str, npack: usize) -> Result<f64> {
 
 /// Encode a real array into FEFF PAD lines beginning with `!`.
 pub fn encode_reals(values: &[f64], npack: usize) -> Result<String> {
-    check_width(npack)?;
-    let mut out = String::new();
-    let mut payload = String::new();
-    let max_payload = MAXLEN - npack + 1;
-
-    for (idx, value) in values.iter().enumerate() {
-        payload.push_str(&encode_f64(*value, npack)?);
-        if payload.len() >= max_payload || idx == values.len() - 1 {
-            out.push(CPADR);
-            out.push_str(&payload);
-            out.push('\n');
-            payload.clear();
-        }
-    }
-
-    Ok(out)
+    encode_lines(values, npack, CPADR, |value, field| {
+        encode_field(*value, field)
+    })
 }
 
 /// Encode a complex array into FEFF PAD lines beginning with `$`.
 pub fn encode_complex(values: &[Complex64], npack: usize) -> Result<String> {
     check_width(npack)?;
-    let mut out = String::new();
-    let mut payload = String::new();
-    let max_payload = MAXLEN - 2 * npack + 1;
+    encode_lines(values, 2 * npack, CPADC, |value, field| {
+        let (real, imag) = field.split_at_mut(npack);
+        encode_field(value.re, real)?;
+        encode_field(value.im, imag)
+    })
+}
 
-    for (idx, value) in values.iter().enumerate() {
-        payload.push_str(&encode_f64(value.re, npack)?);
-        payload.push_str(&encode_f64(value.im, npack)?);
-        if payload.len() >= max_payload || idx == values.len() - 1 {
-            out.push(CPADC);
-            out.push_str(&payload);
-            out.push('\n');
-            payload.clear();
+// Fill the final byte buffer directly. FEFF never splits a complex pair
+// across records, even when the line has room for its real component.
+fn encode_lines<T>(
+    values: &[T],
+    width: usize,
+    marker: char,
+    encode: impl Fn(&T, &mut [u8]) -> Result<()>,
+) -> Result<String> {
+    check_width(width)?;
+    let per_line = (MAXLEN / width).max(1);
+    let mut out = Vec::with_capacity(values.len() * width + 2 * values.len().div_ceil(per_line));
+    for row in values.chunks(per_line) {
+        out.push(marker as u8);
+        let start = out.len();
+        out.resize(start + row.len() * width, 0);
+        for (value, field) in row.iter().zip(out[start..].chunks_exact_mut(width)) {
+            encode(value, field)?;
         }
+        out.push(b'\n');
     }
-
-    Ok(out)
+    String::from_utf8(out).map_err(|source| IoError::PadUtf8 { source })
 }
 
 /// Decode `expected` real values from FEFF PAD lines.
@@ -277,6 +296,35 @@ mod tests {
             let decoded = decode_f64(&encoded, 8).unwrap();
             assert!((decoded - value).abs() <= value.abs() * 1e-10 + 1e-30);
         }
+    }
+
+    #[test]
+    fn bulk_encoding_preserves_field_bytes_and_record_boundaries() -> Result<()> {
+        let values = (0..37).map(|i| (i as f64 - 18.0) / 7.0).collect::<Vec<_>>();
+        for width in 4..=10 {
+            let fields = values
+                .iter()
+                .map(|&v| encode_f64(v, width))
+                .collect::<Result<Vec<_>>>()?;
+            let expected = fields
+                .chunks(82 / width)
+                .map(|row| format!("!{}\n", row.concat()))
+                .collect::<String>();
+            assert_eq!(encode_reals(&values, width)?, expected);
+            let pairs = values
+                .iter()
+                .map(|&v| Complex64::new(v, v))
+                .collect::<Vec<_>>();
+            let expected = fields
+                .chunks(82 / (2 * width))
+                .map(|row| {
+                    let payload = row.iter().map(|s| s.repeat(2)).collect::<String>();
+                    format!("${payload}\n")
+                })
+                .collect::<String>();
+            assert_eq!(encode_complex(&pairs, width)?, expected);
+        }
+        Ok(())
     }
 
     #[test]

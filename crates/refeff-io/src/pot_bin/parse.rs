@@ -308,9 +308,7 @@ fn pad_orbital_axis3(field: &'static str, values: Array3<f64>) -> Result<Array3<
 
 /// Read FEFF `pot.bin` text from a file.
 pub fn read_pot_bin(path: impl AsRef<Path>) -> Result<PotBinData> {
-    let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
-    parse_pot_bin(&text)
+    crate::handoffs::read_pot_bin(path).map(std::sync::Arc::unwrap_or_clone)
 }
 
 struct PotBinLines<'a> {

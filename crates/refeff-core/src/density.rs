@@ -11,9 +11,8 @@ use num_complex::Complex32;
 
 use crate::fovrg::{FovrgDiracSolverInput, FovrgError};
 use crate::grid::{
-    CoulombPotentialSlwInput, GridError, LoucksSphericalOverlapInput, NormanRadius,
-    NormanRadiusInput, coulomb_potential_slw, norman_radius_from_density,
-    sum_loucks_spherical_overlap,
+    CoulombPotentialSlwInput, GridError, NormanRadius, NormanRadiusInput, coulomb_potential_slw,
+    norman_radius_from_density,
 };
 use crate::interpolation::InterpolationError;
 use crate::quadrature::{QuadratureError, somm2};
@@ -45,8 +44,8 @@ pub use ldos::{
     ldos_hubbard_magnetic_ff2rho_tables, ldos_hubbard_step1, ldos_rhol_assemble_radial_components,
     ldos_rhol_channel, ldos_rhol_density, ldos_rhol_density_grid, ldos_rhol_exact_radial_tail,
     ldos_rhol_table_driver, ldos_rhol_wavefunction_tables, ldos_spin_ff2rho_tables,
-    pot_rholie_density, pot_rholie_density_grid, pot_scf_contour_source_rows,
-    pot_scf_energy_density,
+    pot_rholie_assemble_radial_components, pot_rholie_density, pot_rholie_density_grid,
+    pot_scf_contour_source_rows, pot_scf_energy_density,
 };
 pub use overlap::overlap_potential_density;
 pub use scf::{

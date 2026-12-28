@@ -1,3 +1,4 @@
+use refeff_io::fs::WorkspacePath as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -56,7 +57,7 @@ pub(crate) fn run_for_input(input: &Path) -> Result<usize> {
 
 /// Whether a FEFF SCREEN run can be satisfied from an existing `wscrn.dat`.
 pub(crate) fn has_cached_screen_output(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("screen.inp").is_file() || !work_dir.join("wscrn.dat").is_file() {
+    if !work_dir.join("screen.inp").is_artifact() || !work_dir.join("wscrn.dat").is_artifact() {
         return Ok(false);
     }
     let Ok(input) = read_input(work_dir) else {
@@ -78,13 +79,13 @@ pub(crate) fn has_completed_screen_output(work_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let log_path = work_dir.join("logscreen.dat");
-    Ok(log_path.is_file() && prepare_module_log_cache(&log_path).is_ok())
+    Ok(log_path.is_artifact() && prepare_module_log_cache(&log_path).is_ok())
 }
 
 /// Whether a usable cached `wscrn.dat` can complete the SCREEN stage by
 /// regenerating the optional `vtot.dat` handoff.
 pub(crate) fn has_recoverable_cached_screen_stage(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("screen.inp").is_file() {
+    if !work_dir.join("screen.inp").is_artifact() {
         return Ok(false);
     }
     let input = match read_input(work_dir) {
@@ -98,13 +99,13 @@ pub(crate) fn has_recoverable_cached_screen_stage(work_dir: &Path) -> Result<boo
         return Ok(false);
     };
     Ok(optional_vtot_needs_generation_from_pot_bin(work_dir, &data)
-        || !work_dir.join("logscreen.dat").is_file())
+        || !work_dir.join("logscreen.dat").is_artifact())
 }
 
 /// Whether SCREEN can recover `wscrn.dat` from `vtot.dat` and `apot.bin`
 /// before the remaining screened-core-hole solver boundary.
 pub(crate) fn has_supported_wscrn_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("screen.inp").is_file() || has_cached_screen_output(work_dir)? {
+    if !work_dir.join("screen.inp").is_artifact() || has_cached_screen_output(work_dir)? {
         return Ok(false);
     }
     if read_input(work_dir).is_err() {
@@ -116,7 +117,7 @@ pub(crate) fn has_supported_wscrn_handoff(work_dir: &Path) -> Result<bool> {
 /// Whether SCREEN can generate full `wscrn.dat` output from complete Rust
 /// source handoffs instead of a cached table or recovery-only sidecar.
 pub(crate) fn has_supported_screen_source_handoff(work_dir: &Path) -> Result<bool> {
-    if !work_dir.join("screen.inp").is_file()
+    if !work_dir.join("screen.inp").is_artifact()
         || has_cached_screen_output(work_dir)?
         || has_usable_wscrn_handoff_in_dir(work_dir)
     {
@@ -142,7 +143,7 @@ pub(crate) fn has_supported_screen_source_handoff(work_dir: &Path) -> Result<boo
 /// This intentionally does not write `logscreen.dat` or report the full SCREEN
 /// module as complete.
 pub(crate) fn run_supported_wscrn_handoff_in_dir(work_dir: &Path) -> Result<usize> {
-    if !work_dir.join("screen.inp").is_file() || has_cached_screen_output(work_dir)? {
+    if !work_dir.join("screen.inp").is_artifact() || has_cached_screen_output(work_dir)? {
         return Ok(0);
     }
     read_input(work_dir)?;
@@ -181,39 +182,97 @@ pub(crate) fn run_recoverable_cached_screen_stage_in_dir(work_dir: &Path) -> Res
 /// handoffs, and complete `pot.bin`/`config.dat`/FMS source bundles generate
 /// `wscrn.dat` directly.
 pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
+    run_with_pot(work_dir, false)
+}
+
+/// A new POT and a complete geometry can generate SCREEN before XSPH.
+/// A prior screened potential must not override the new SCF result.
+#[cfg(feature = "full")]
+pub(crate) fn has_inline_sources(work_dir: &Path, managed_scf: bool) -> Result<bool> {
+    Ok(
+        ["screen.inp", "pot.bin", "config.dat", "fms.inp", "geom.dat"]
+            .iter()
+            .all(|name| work_dir.join(name).is_artifact())
+            && (managed_scf
+                || ["wscrn.dat", "vtot.dat", "phase.bin", "logscreen.dat"]
+                    .iter()
+                    .all(|name| !work_dir.join(name).is_artifact()))
+            && screen_enabled(work_dir)?,
+    )
+}
+
+pub(crate) fn run_with_pot(work_dir: &Path, managed_scf: bool) -> Result<usize> {
     let input = read_input(work_dir)?;
     if !screen_enabled(work_dir)? {
         return Ok(0);
     }
 
     let output_path = work_dir.join("wscrn.dat");
-    let generated_source_rows = if !can_use_cached_wscrn_output_for_input(work_dir, &input) {
-        write_source_screen_outputs(work_dir, &input)
-            .context("failed to generate SCREEN wscrn.dat from source handoffs")?
+    let mut prepared = if !managed_scf && output_path.is_artifact() {
+        prepare_cached_wscrn_output_for_input(work_dir, &input).ok()
     } else {
-        0
+        None
     };
-    let generated_wscrn_rows = if !can_use_cached_wscrn_output(work_dir) {
-        write_generated_wscrn_from_vtot_and_apot(work_dir)
-            .context("failed to generate SCREEN wscrn.dat from vtot.dat and apot.bin")?
-    } else {
-        0
-    };
-    if !output_path.is_file() {
-        validate_optional_source_potential_kernel_handoff(work_dir, &input)?;
-        validate_optional_source_fms_trace_handoff(work_dir, &input)?;
-        bail!(SCREEN_SOURCE_REQUIREMENT_ERROR);
+    let mut generated = false;
+    // Standalone SCREEN can recover the native grid and screened values
+    // from XSPH. If POT has changed, regenerate from the current sources.
+    if !managed_scf
+        && !output_path.is_artifact()
+        && work_dir.join("apot.bin").is_artifact()
+        && let Ok(vtot) = read_vtot_dat(work_dir.join("vtot.dat"))
+        && let Ok(data) = wscrn_from_vtot_and_apot(work_dir, &vtot)
+        && (!work_dir.join("pot.bin").is_artifact()
+            || generated_optional_vtot_from_pot_bin(work_dir, &data).is_some_and(|source| {
+                columns_match(
+                    &vtot.total_potential,
+                    &source.total_potential,
+                    SCREEN_VTOT_HANDOFF_TOLERANCE,
+                )
+            }))
+    {
+        generated = true;
+        prepared = Some(data);
     }
-
-    let mut data = read_wscrn_dat(&output_path)
-        .with_context(|| format!("failed to read {}", output_path.display()))?;
-    refresh_wscrn_core_hole_from_apot(work_dir, &mut data)
-        .with_context(|| format!("failed to refresh {}", output_path.display()))?;
+    if prepared.is_none() {
+        if let Some(data) = generated_source_wscrn_data(work_dir, &input, managed_scf)
+            .context("failed to generate SCREEN wscrn.dat from source handoffs")?
+        {
+            // Match the original decimal round trip, then derive both files
+            // from the same source. Comparing with an older vtot.dat here
+            // would restore the previous screened potential.
+            write_cached_output(&output_path, &data)?;
+            let mut rounded = read_wscrn_dat(&output_path)?;
+            refresh_wscrn_core_hole_from_apot(work_dir, &mut rounded)?;
+            write_cached_output(&output_path, &rounded)?;
+            let vtot_rows = write_generated_vtot_from_pot_bin(work_dir, &rounded)?;
+            write_generated_module_log(&work_dir.join("logscreen.dat"))?;
+            return Ok(rounded.row_count() + vtot_rows);
+        }
+        if has_recoverable_screen_output(work_dir) {
+            generated = write_generated_wscrn_from_vtot_and_apot(work_dir)
+                .context("failed to generate SCREEN wscrn.dat from vtot.dat and apot.bin")?
+                > 0;
+        }
+    }
+    let data = if let Some(data) = prepared {
+        data
+    } else {
+        if !output_path.is_artifact() {
+            validate_optional_source_potential_kernel_handoff(work_dir, &input)?;
+            validate_optional_source_fms_trace_handoff(work_dir, &input)?;
+            bail!(SCREEN_SOURCE_REQUIREMENT_ERROR);
+        }
+        let mut data = read_wscrn_dat(&output_path)
+            .with_context(|| format!("failed to read {}", output_path.display()))?;
+        refresh_wscrn_core_hole_from_apot(work_dir, &mut data)
+            .with_context(|| format!("failed to refresh {}", output_path.display()))?;
+        data
+    };
     let row_count = data.row_count();
     write_cached_output(&output_path, &data)?;
     let vtot_source_handoff = optional_vtot_needs_generation_from_pot_bin(work_dir, &data);
     let vtot_rows = write_optional_vtot_cache(work_dir, &data)?;
-    if generated_source_rows > 0 || generated_wscrn_rows > 0 {
+    if generated {
         write_generated_module_log(&work_dir.join("logscreen.dat"))?;
     } else {
         write_or_recover_module_log(&work_dir.join("logscreen.dat"), vtot_source_handoff)?;
@@ -227,6 +286,9 @@ pub(crate) fn run_in_dir(work_dir: &Path) -> Result<usize> {
 /// SCREEN stage is not being reported, so keep this recovery step available
 /// without requiring `screen.inp` parsing.
 pub(crate) fn recover_wscrn_from_vtot_and_apot_in_dir(work_dir: &Path) -> Result<usize> {
+    if can_use_cached_wscrn_output(work_dir) || !has_recoverable_screen_output(work_dir) {
+        return Ok(0);
+    }
     write_generated_wscrn_from_vtot_and_apot(work_dir)
 }
 
@@ -257,7 +319,7 @@ fn validate_optional_source_potential_kernel_handoff(
     input: &ScreenInput,
 ) -> Result<()> {
     let pot_path = work_dir.join("pot.bin");
-    if !pot_path.is_file() {
+    if !pot_path.is_artifact() {
         return Ok(());
     }
 
@@ -280,7 +342,7 @@ fn validate_optional_source_potential_kernel_handoff(
 fn validate_optional_source_fms_trace_handoff(work_dir: &Path, input: &ScreenInput) -> Result<()> {
     let phase_path = work_dir.join("phase.bin");
     let green_path = work_dir.join("gg.bin");
-    if !(phase_path.is_file() && green_path.is_file()) {
+    if !(phase_path.is_artifact() && green_path.is_artifact()) {
         return Ok(());
     }
 
@@ -306,21 +368,12 @@ fn validate_optional_source_fms_trace_handoff(work_dir: &Path, input: &ScreenInp
     Ok(())
 }
 
-fn write_source_screen_outputs(work_dir: &Path, input: &ScreenInput) -> Result<usize> {
-    let Some(data) = generated_source_wscrn_data(work_dir, input)? else {
-        return Ok(0);
-    };
-
-    let row_count = data.row_count();
-    write_cached_output(&work_dir.join("wscrn.dat"), &data)?;
-    Ok(row_count)
-}
-
 fn generated_source_wscrn_data(
     work_dir: &Path,
     input: &ScreenInput,
+    managed_scf: bool,
 ) -> Result<Option<WscrnDatData>> {
-    let components = match build_source_screen_response_components(work_dir, input) {
+    let components = match prepare_screen_response(work_dir, input, managed_scf) {
         Ok(Some(components)) => components,
         Ok(None) => return Ok(None),
         Err(error) if screen_source_response_unsupported(&error) => return Ok(None),
@@ -373,15 +426,30 @@ pub(crate) fn build_source_screen_response_components(
     work_dir: &Path,
     input: &ScreenInput,
 ) -> Result<Option<ScreenSourceResponseComponents>> {
+    prepare_screen_response(work_dir, input, false)
+}
+
+fn prepare_screen_response(
+    work_dir: &Path,
+    input: &ScreenInput,
+    managed_scf: bool,
+) -> Result<Option<ScreenSourceResponseComponents>> {
     let pot_path = work_dir.join("pot.bin");
     let config_path = work_dir.join("config.dat");
     let phase_path = work_dir.join("phase.bin");
     let green_path = work_dir.join("gg.bin");
-    let has_source_fms = work_dir.join("fms.inp").is_file() && work_dir.join("geom.dat").is_file();
-    let has_phase = phase_path.is_file();
-    let has_cached_green = green_path.is_file();
-    if !(pot_path.is_file()
-        && config_path.is_file()
+    let has_source_fms =
+        work_dir.join("fms.inp").is_artifact() && work_dir.join("geom.dat").is_artifact();
+    // XSPH runs later. Its old phase.bin can describe a different potential
+    // set, or be incomplete after an interrupted run. Only spring damping
+    // needs phase metadata unavailable from the current POT and geometry.
+    let has_phase = phase_path.is_artifact()
+        && (!managed_scf
+            || !has_source_fms
+            || matches!(crate::fms::read_input(work_dir)?.control.idwopt, 1 | 2));
+    let has_cached_green = green_path.is_artifact();
+    if !(pot_path.is_artifact()
+        && config_path.is_artifact()
         && (has_source_fms || (has_phase && has_cached_green)))
     {
         return Ok(None);
@@ -635,7 +703,7 @@ fn screen_angular_count(input: &ScreenInput) -> Result<usize> {
 
 fn read_input(work_dir: &Path) -> Result<ScreenInput> {
     let input_path = work_dir.join("screen.inp");
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     ScreenInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))
@@ -643,7 +711,7 @@ fn read_input(work_dir: &Path) -> Result<ScreenInput> {
 
 fn screen_enabled(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(!crpa_enabled(work_dir)?);
     }
 
@@ -652,11 +720,11 @@ fn screen_enabled(work_dir: &Path) -> Result<bool> {
 
 fn crpa_enabled(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("crpa.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
 
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     let input = CrpaInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))?;
@@ -665,11 +733,11 @@ fn crpa_enabled(work_dir: &Path) -> Result<bool> {
 
 fn screen_requested(work_dir: &Path) -> Result<bool> {
     let input_path = work_dir.join("pot.inp");
-    if !input_path.is_file() {
+    if !input_path.is_artifact() {
         return Ok(false);
     }
 
-    let input_text = std::fs::read_to_string(&input_path)
+    let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;
     let input = PotInput::parse_str(&input_path, &input_text)
         .with_context(|| format!("failed to parse {}", input_path.display()))?;
@@ -688,10 +756,6 @@ fn can_use_screen_output(work_dir: &Path, input: &ScreenInput) -> bool {
 
 fn can_use_cached_wscrn_output(work_dir: &Path) -> bool {
     prepare_cached_wscrn_output(work_dir).is_ok()
-}
-
-fn can_use_cached_wscrn_output_for_input(work_dir: &Path, input: &ScreenInput) -> bool {
-    prepare_cached_wscrn_output_for_input(work_dir, input).is_ok()
 }
 
 fn prepare_cached_wscrn_output(work_dir: &Path) -> Result<WscrnDatData> {
@@ -733,7 +797,7 @@ fn cached_wscrn_output_is_stale_against_source(
     input: &ScreenInput,
     cached: &WscrnDatData,
 ) -> Result<bool> {
-    let Some(generated) = generated_source_wscrn_data(work_dir, input)? else {
+    let Some(generated) = generated_source_wscrn_data(work_dir, input, false)? else {
         return Ok(false);
     };
     Ok(!wscrn_matches_generated_handoff(cached, &generated))
@@ -769,29 +833,14 @@ fn wscrn_matches_generated_handoff(actual: &WscrnDatData, expected: &WscrnDatDat
 }
 
 fn can_recover_wscrn_from_vtot_and_apot(work_dir: &Path) -> bool {
-    if !has_recoverable_screen_output(work_dir) {
-        return false;
-    }
-
-    let vtot_path = work_dir.join("vtot.dat");
-    let vtot = match read_vtot_dat(&vtot_path) {
-        Ok(vtot) => vtot,
-        Err(_) => return false,
-    };
-    let row_count = vtot.row_count();
-    let mut data = WscrnDatData {
-        header_lines: vec!["# r       w_scrn(r)      v_ch(r)".to_string()],
-        radius_bohr: vtot.radius_bohr,
-        screened_potential: vtot.screened_core_hole_potential,
-        core_hole_potential: Array1::zeros(row_count),
-    };
-    refresh_wscrn_core_hole_from_apot(work_dir, &mut data).is_ok()
-        && can_prepare_optional_vtot_cache(work_dir, &data)
+    has_recoverable_screen_output(work_dir)
+        && generated_wscrn_from_vtot_and_apot(work_dir)
+            .is_ok_and(|data| can_prepare_optional_vtot_cache(work_dir, &data))
 }
 
 fn can_prepare_optional_vtot_cache(work_dir: &Path, wscrn: &WscrnDatData) -> bool {
     let vtot_path = work_dir.join("vtot.dat");
-    if vtot_path.is_file() {
+    if vtot_path.is_artifact() {
         return match read_vtot_dat(&vtot_path) {
             Ok(vtot) if vtot_matches_current_handoff(work_dir, wscrn, &vtot) => true,
             Ok(_) | Err(_) => can_generate_optional_vtot_from_pot_bin(work_dir, wscrn),
@@ -801,7 +850,7 @@ fn can_prepare_optional_vtot_cache(work_dir: &Path, wscrn: &WscrnDatData) -> boo
     if can_generate_optional_vtot_from_pot_bin(work_dir, wscrn) {
         return true;
     }
-    !work_dir.join("pot.bin").is_file()
+    !work_dir.join("pot.bin").is_artifact()
 }
 
 fn can_generate_optional_vtot_from_pot_bin(work_dir: &Path, wscrn: &WscrnDatData) -> bool {
@@ -813,7 +862,7 @@ fn generated_optional_vtot_from_pot_bin(
     wscrn: &WscrnDatData,
 ) -> Option<VtotDatData> {
     let pot_path = work_dir.join("pot.bin");
-    if !pot_path.is_file() {
+    if !pot_path.is_artifact() {
         return None;
     }
     let pot = match read_pot_bin(&pot_path) {
@@ -871,7 +920,7 @@ fn columns_match(actual: &Array1<f64>, expected: &Array1<f64>, tolerance: f64) -
 
 fn optional_vtot_needs_generation_from_pot_bin(work_dir: &Path, wscrn: &WscrnDatData) -> bool {
     let vtot_path = work_dir.join("vtot.dat");
-    if vtot_path.is_file() {
+    if vtot_path.is_artifact() {
         match read_vtot_dat(&vtot_path) {
             Ok(vtot) if vtot_matches_current_handoff(work_dir, wscrn, &vtot) => return false,
             Ok(_) | Err(_) => {}
@@ -885,14 +934,10 @@ fn write_cached_output(path: &Path, data: &WscrnDatData) -> Result<()> {
 }
 
 fn has_recoverable_screen_output(work_dir: &Path) -> bool {
-    work_dir.join("vtot.dat").is_file() && work_dir.join("apot.bin").is_file()
+    work_dir.join("vtot.dat").is_artifact() && work_dir.join("apot.bin").is_artifact()
 }
 
 fn write_generated_wscrn_from_vtot_and_apot(work_dir: &Path) -> Result<usize> {
-    if can_use_cached_wscrn_output(work_dir) || !has_recoverable_screen_output(work_dir) {
-        return Ok(0);
-    }
-
     let path = work_dir.join("wscrn.dat");
     let data = generated_wscrn_from_vtot_and_apot(work_dir)?;
     let row_count = data.row_count();
@@ -904,11 +949,15 @@ fn generated_wscrn_from_vtot_and_apot(work_dir: &Path) -> Result<WscrnDatData> {
     let vtot_path = work_dir.join("vtot.dat");
     let vtot = read_vtot_dat(&vtot_path)
         .with_context(|| format!("failed to read {}", vtot_path.display()))?;
+    wscrn_from_vtot_and_apot(work_dir, &vtot)
+}
+
+fn wscrn_from_vtot_and_apot(work_dir: &Path, vtot: &VtotDatData) -> Result<WscrnDatData> {
     let row_count = vtot.row_count();
     let mut data = WscrnDatData {
         header_lines: vec!["# r       w_scrn(r)      v_ch(r)".to_string()],
-        radius_bohr: vtot.radius_bohr,
-        screened_potential: vtot.screened_core_hole_potential,
+        radius_bohr: vtot.radius_bohr.clone(),
+        screened_potential: vtot.screened_core_hole_potential.clone(),
         core_hole_potential: Array1::zeros(row_count),
     };
     refresh_wscrn_core_hole_from_apot(work_dir, &mut data)?;
@@ -917,7 +966,7 @@ fn generated_wscrn_from_vtot_and_apot(work_dir: &Path) -> Result<WscrnDatData> {
 
 fn write_optional_vtot_cache(work_dir: &Path, wscrn: &WscrnDatData) -> Result<usize> {
     let path = work_dir.join("vtot.dat");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return write_generated_vtot_from_pot_bin(work_dir, wscrn);
     }
     let data = match read_vtot_dat(&path) {
@@ -946,7 +995,7 @@ fn write_vtot_cache(path: &Path, data: &VtotDatData) -> Result<()> {
 
 fn write_generated_vtot_from_pot_bin(work_dir: &Path, wscrn: &WscrnDatData) -> Result<usize> {
     let pot_path = work_dir.join("pot.bin");
-    if !pot_path.is_file() {
+    if !pot_path.is_artifact() {
         return Ok(0);
     }
 
@@ -962,7 +1011,7 @@ fn write_generated_vtot_from_pot_bin(work_dir: &Path, wscrn: &WscrnDatData) -> R
 
 fn refresh_wscrn_core_hole_from_apot(work_dir: &Path, wscrn: &mut WscrnDatData) -> Result<()> {
     let path = work_dir.join("apot.bin");
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
 
@@ -1021,7 +1070,7 @@ fn refresh_wscrn_core_hole_from_apot(work_dir: &Path, wscrn: &mut WscrnDatData) 
 }
 
 fn write_optional_module_log(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if !path.is_artifact() {
         return Ok(());
     }
     let data =
@@ -1030,7 +1079,7 @@ fn write_optional_module_log(path: &Path) -> Result<()> {
 }
 
 fn prepare_module_log_cache(path: &Path) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         read_module_log_dat(path).with_context(|| format!("failed to read {}", path.display()))?;
     }
     Ok(())
@@ -1041,14 +1090,14 @@ fn write_module_log(path: &Path, data: &ModuleLogData) -> Result<()> {
 }
 
 fn write_or_generate_module_log(path: &Path) -> Result<()> {
-    if path.is_file() {
+    if path.is_artifact() {
         return write_optional_module_log(path);
     }
     write_generated_module_log(path)
 }
 
 fn write_or_recover_module_log(path: &Path, source_handoff_written: bool) -> Result<()> {
-    if source_handoff_written && path.is_file() && read_module_log_dat(path).is_err() {
+    if source_handoff_written && path.is_artifact() && read_module_log_dat(path).is_err() {
         return write_generated_module_log(path);
     }
     write_or_generate_module_log(path)
@@ -1242,6 +1291,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_wscrn_recovers_native_grid_only_for_the_current_potential() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_screen_input_with_maxl(dir, 1)?;
+        write_pot_bin(dir.join("pot.bin"), &sample_source_pot_bin())?;
+        write_config_dat(dir.join("config.dat"), &sample_source_config_dat())?;
+        write_phase_bin(dir.join("phase.bin"), &sample_screen_phase_bin(2, 0))?;
+        write_gg_bin(dir.join("gg.bin"), &sample_screen_gg_bin(2, 1))?;
+        let (large, small) = sample_core_hole_components();
+        write_apot_bin(dir.join("apot.bin"), &sample_apot_bin(&large, &small))?;
+        run_in_dir(dir)?;
+        let vtot = dir.join("vtot.dat");
+        let wscrn = dir.join("wscrn.dat");
+        let source = read_vtot_dat(&vtot)?;
+        let mut supplied = source.clone();
+        supplied.radius_bohr *= 1.0 - 1.9e-7;
+        write_vtot_dat(&vtot, &supplied)?;
+        std::fs::remove_file(&wscrn)?;
+        run_in_dir(dir)?;
+        let native = read_vtot_dat(&vtot)?;
+        assert_ne!(native.radius_bohr, source.radius_bohr);
+        assert_eq!(read_wscrn_dat(&wscrn)?.radius_bohr, native.radius_bohr);
+
+        supplied.total_potential[0] += 1.0;
+        supplied.screened_core_hole_potential[0] += 1.0;
+        write_vtot_dat(&vtot, &supplied)?;
+        std::fs::remove_file(&wscrn)?;
+        run_in_dir(dir)?;
+        assert_eq!(read_vtot_dat(&vtot)?, source);
+        Ok(())
+    }
+
+    #[test]
     fn screen_module_regenerates_stale_wscrn_from_source_handoffs() -> Result<()> {
         let temp = tempfile::tempdir()?;
         write_screen_input_with_maxl(temp.path(), 1)?;
@@ -1259,6 +1341,11 @@ mod tests {
         let mut stale = expected_wscrn.clone();
         stale.screened_potential[0] += 1.0;
         write_wscrn_dat(temp.path().join("wscrn.dat"), &stale)?;
+        // Both old files agree with one another but the current source
+        // potential must win over their self-consistent cached values.
+        let mut stale_vtot = expected_vtot.clone();
+        stale_vtot.screened_core_hole_potential[0] = stale.screened_potential[0];
+        write_vtot_dat(temp.path().join("vtot.dat"), &stale_vtot)?;
 
         assert!(!has_cached_screen_output(temp.path())?);
         let repaired_count = run_in_dir(temp.path())?;

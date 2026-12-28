@@ -149,13 +149,13 @@ pub fn parse_mtdp(text: &str) -> Result<MtdpData> {
 /// Write FEFF `m_mtdp` text to a file.
 pub fn write_mtdp(path: impl AsRef<Path>, data: &MtdpData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, mtdp_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, mtdp_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `m_mtdp` text from a file.
 pub fn read_mtdp(path: impl AsRef<Path>) -> Result<MtdpData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_mtdp(&text)
 }
 

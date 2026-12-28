@@ -790,52 +790,52 @@ pub fn fullspectrum_ldos_from_ldos_dat(data: &LdosDatData) -> Result<FullSpectru
 /// Write FEFF `ldosNN.dat` text to a file.
 pub fn write_ldos_dat(path: impl AsRef<Path>, data: &LdosDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, ldos_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, ldos_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF `rhocNN.dat` text to a file.
 pub fn write_rhoc_dat(path: impl AsRef<Path>, data: &RhocDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhoc_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, rhoc_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF Hubbard `lmdosNN.dat` text to a file.
 pub fn write_lmdos_dat(path: impl AsRef<Path>, data: &LmdosDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, lmdos_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, lmdos_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Write FEFF Hubbard `rhocmNN.dat` text to a file.
 pub fn write_rhocm_dat(path: impl AsRef<Path>, data: &RhocmDatData) -> Result<()> {
     let path = path.as_ref();
-    std::fs::write(path, rhocm_dat_string(data)?).map_err(|source| IoError::io(path, source))
+    crate::fs::write(path, rhocm_dat_string(data)?).map_err(|source| IoError::io(path, source))
 }
 
 /// Read FEFF `ldosNN.dat` text from a file.
 pub fn read_ldos_dat(path: impl AsRef<Path>) -> Result<LdosDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_ldos_dat(&text)
 }
 
 /// Read FEFF `rhocNN.dat` embedded-density text from a file.
 pub fn read_rhoc_dat(path: impl AsRef<Path>) -> Result<RhocDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rhoc_dat(&text)
 }
 
 /// Read FEFF Hubbard `lmdosNN.dat` text from a file.
 pub fn read_lmdos_dat(path: impl AsRef<Path>) -> Result<LmdosDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_lmdos_dat(&text)
 }
 
 /// Read FEFF Hubbard `rhocmNN.dat` text from a file.
 pub fn read_rhocm_dat(path: impl AsRef<Path>) -> Result<RhocmDatData> {
     let path = path.as_ref();
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
+    let text = crate::fs::read_to_string(path).map_err(|source| IoError::io(path, source))?;
     parse_rhocm_dat(&text)
 }
 
@@ -1188,14 +1188,11 @@ fn ldos_magnetic_density_columns(angular_limit: usize) -> Result<usize> {
 }
 
 fn parse_f64(line: usize, field: &'static str, token: &str) -> Result<f64> {
-    token
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| IoError::LdosDatParse {
-            field,
-            line,
-            token: token.to_string(),
-        })
+    crate::format::parse_fortran_f64(token).map_err(|_| IoError::LdosDatParse {
+        field,
+        line,
+        token: token.to_string(),
+    })
 }
 
 fn parse_usize(line: usize, field: &'static str, token: &str) -> Result<usize> {
@@ -1233,7 +1230,7 @@ fn invalid_ldos_dat(field: &'static str, message: impl Into<String>) -> IoError 
 }
 
 fn is_numeric_token(token: &str) -> bool {
-    token.replace(['D', 'd'], "E").parse::<f64>().is_ok()
+    crate::format::parse_fortran_f64(token).is_ok()
 }
 
 fn is_usize_token(token: &str) -> bool {
