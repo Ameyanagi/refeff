@@ -490,6 +490,14 @@ includes the SCF solver policy, `reciprocal.inp` and the presence of a
 stops before downstream stages can use the old potential. Imported FEFF
 handoffs without a ReFEFF cache record can still be used on their own.
 
+When validating an existing independent-center Hubbard calculation, the
+engine rebuilds both magnetic LDOS passes from the current potential before
+refreshing the spectrum. This covers a change in Hubbard parameters or an
+interruption after POT. The engine recognizes its generated bundle by the
+managed SCF record, the shared `gtr_m00.bin` and `gtr_off00.bin` traces
+and a Hubbard potential or transformation. Ordinary and center-specific
+trace imports keep their original precedence.
+
 ## License
 
 Copyright interests held by ReFEFF contributors in the Rust port and other

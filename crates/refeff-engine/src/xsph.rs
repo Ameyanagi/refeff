@@ -11556,7 +11556,7 @@ fn mpse_header_line(wigner_seitz_radius: f64, plasma_frequency_ev: f64) -> Resul
     Ok(line)
 }
 
-fn read_input(work_dir: &Path) -> Result<XsphInput> {
+pub(super) fn read_input(work_dir: &Path) -> Result<XsphInput> {
     let input_path = work_dir.join("xsph.inp");
     let input_text = refeff_io::fs::read_to_string(&input_path)
         .with_context(|| format!("failed to read {}", input_path.display()))?;

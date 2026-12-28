@@ -27,6 +27,9 @@ The `refeff` library is 0.5.0. The CLI and component crates are 0.4.0.
   tolerances and commands to reproduce them.
 - Made the synthetic Dirac source consistent between native and WASI
   tests without changing the numerical assertions.
+- Rebuild magnetic LDOS when validating managed independent-center Hubbard
+  calculations. This prevents stale NiO and CeO₂ tables after a cache
+  upgrade, a backend switch or an interrupted calculation.
 
 When constructing `refeff_engine::execution::ExecutionOptions` directly,
 set the new `fms_backend` field or use `..Default::default()` to select

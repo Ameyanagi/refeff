@@ -481,3 +481,145 @@ fn screened_scf_backend_switch_recovers_after_cancellation_and_corrupt_phase() {
         assert!(repaired[index] == clean_auto[index], "repaired auto {name}");
     }
 }
+
+#[cfg(feature = "full")]
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the two-pass Hubbard calculation runs in the release gate"
+)]
+fn managed_hubbard_refresh_matches_fresh_after_an_interrupted_upgrade() {
+    use refeff::{MemoryRunRequest, StageAction, io};
+    use std::fs;
+
+    let root = refeff_engine::execution::temporary_workspace("refeff-hubbard-test-").unwrap();
+    let input = root.path().join("feff.inp");
+    let reused = root.path().join("reused");
+    let fresh = root.path().join("fresh");
+    let nio = "TITLE Magnetic LDOS cache
+EDGE K
+S02 1
+CONTROL 1 1 1 1 1 1
+EXCHANGE 0 -1 0
+SCF 3 0 3
+XANES 4
+FMS 3.3 0
+DEBYE 300 315 4
+LDOS -18 12 0.1
+HUBBARD 8 0 0 2
+RPATH 0.1
+POTENTIALS
+0 8 O 1 1 0.001 0
+1 28 Ni 2 2 4 2
+2 8 O 1 1 4 0
+ATOMS
+0 0 0 1
+2 0 0 0
+-2 0 0 2
+0 2 0 2
+0 -2 0 2
+0 0 2 2
+0 0 -2 2
+END
+";
+    let runner = || Runner::new().with_threads(NonZeroUsize::new(4).unwrap());
+    // Both magnetic passes need the pair damping table in their own workspace.
+    let pairs = (1..=7)
+        .flat_map(|i| (i + 1..=7).map(move |j| format!("{i} {j} 0.002 1.4\n")))
+        .collect::<String>();
+    for dir in [&reused, &fresh] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("sig2.dat"), &pairs).unwrap();
+    }
+    fs::write(&input, nio).unwrap();
+    runner()
+        .run_files(FileRunRequest::new(&input, &reused))
+        .unwrap();
+
+    // A previous calculation left a valid magnetic grid but different values.
+    let path = reused.join("lmdos00.dat");
+    let mut old = io::read_lmdos_dat(&path).unwrap();
+    old.density[(0, 0)] += 1e-5;
+    io::write_lmdos_dat(&path, &old).unwrap();
+    let previous = fs::read(&path).unwrap();
+    let marker = reused.join(".refeff-pot-scf-cache");
+    fs::write(&marker, "refeff-pot-scf-cache-v1\n").unwrap();
+    fs::write(&input, nio.replace("HUBBARD 8", "HUBBARD 4")).unwrap();
+    runner()
+        .run_files(FileRunRequest::new(&input, &fresh))
+        .unwrap();
+    assert!(previous != fs::read(fresh.join("lmdos00.dat")).unwrap());
+    assert!(
+        fs::read(reused.join("v_hubbard.bin")).unwrap()
+            != fs::read(fresh.join("v_hubbard.bin")).unwrap()
+    );
+
+    let token = CancellationToken::default();
+    let error = runner()
+        .with_progress_sink(Arc::new(Sink {
+            token: token.clone(),
+            events: Mutex::new(Vec::new()),
+            cancel_at: "ldos",
+        }))
+        .with_cancellation(token)
+        .run_files(FileRunRequest::new(&input, &reused))
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Pipeline { code: "interrupted", module: Some(module), stages, .. }
+                if module == "ldos" && stages.iter().any(|stage| stage.name == "pot")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        fs::read(fresh.join(".refeff-pot-scf-cache")).unwrap()
+    );
+    assert!(previous == fs::read(&path).unwrap());
+
+    let mut request = MemoryRunRequest::new(fs::read(&input).unwrap());
+    for entry in fs::read_dir(&reused).unwrap() {
+        let entry = entry.unwrap();
+        request
+            .insert_artifact(entry.file_name(), fs::read(entry.path()).unwrap())
+            .unwrap();
+    }
+    let memory = runner().run_in_memory(request).unwrap();
+    let report = runner()
+        .run_files(FileRunRequest::new(&input, &reused))
+        .unwrap();
+    assert!(
+        report
+            .stages
+            .iter()
+            .any(|s| s.name == "pot" && s.action == StageAction::Reused)
+    );
+    for name in [
+        "v_hubbard.bin",
+        "transformation_hubbard.bin",
+        "aphase_hubbard.bin",
+        "gtr_m00.bin",
+        "gtr_off00.bin",
+        "ldos00.dat",
+        "lmdos00.dat",
+        "rhocm00.dat",
+        "lmdos01.dat",
+        "rhocm01.dat",
+        "lmdos02.dat",
+        "rhocm02.dat",
+        "phase.bin",
+        "gg.bin",
+        "xmu.dat",
+    ] {
+        let expected = fs::read(fresh.join(name)).unwrap();
+        assert!(
+            fs::read(reused.join(name)).unwrap() == expected,
+            "disk {name}"
+        );
+        assert!(
+            memory.artifacts.get(name).unwrap() == expected,
+            "RAM {name}"
+        );
+    }
+}
