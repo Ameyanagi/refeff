@@ -5,6 +5,20 @@ project README under "Current Status". README.md now carries a condensed,
 generated per-module support table instead; this file preserves the detailed
 history verbatim for reference.
 
+## 0.6.0 — Bounded EXAFS gradient fitting
+
+The `refeff` library is 0.6.0. The CLI and component crates are 0.5.0.
+
+- Added an opt-in [single-scattering model and optimizer](EXAFS_GRADIENT.md)
+  for fixed electronic inputs. A radial histogram and its Cartesian derivatives
+  let callers fit many atomic positions without storing a full Jacobian.
+- Added a [runnable example](../crates/refeff/examples/exafs_gradient.rs)
+  that checks the result against an independently evaluated toy signal.
+- Added `GenfmtOrdinaryPathEvaluator` for repeated ordinary EXAFS path
+  calculations at fixed electronic inputs. It precomputes the scattering
+  amplitudes for each spin, energy, potential and angular momentum.
+  Existing FEFF stage calculations and file outputs are unchanged.
+
 ## 0.5.0 — Faster fresh calculations and BN LDOS corrections (2026-12-28)
 
 The `refeff` library is 0.5.0. The CLI and component crates are 0.4.0.

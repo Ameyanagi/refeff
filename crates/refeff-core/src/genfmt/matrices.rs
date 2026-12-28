@@ -15,6 +15,13 @@ use crate::{wigner_3j, wigner_rotation};
 pub fn scattering_amplitude_matrix(
     input: ScatteringAmplitudeMatrixInput<'_>,
 ) -> Result<Array2<Complex>, GenfmtError> {
+    scattering_amplitude_matrix_with_t(input, None)
+}
+
+pub(super) fn scattering_amplitude_matrix_with_t(
+    input: ScatteringAmplitudeMatrixInput<'_>,
+    t_matrices: Option<ArrayView1<'_, Complex>>,
+) -> Result<Array2<Complex>, GenfmtError> {
     let phase_offset = validate_scattering_amplitude_input(input)?;
     let angular_count = checked_count("angular_limit", input.angular_limit)?;
     let max_lambda_count = input.left_lambda_count.max(input.right_lambda_count);
@@ -52,7 +59,10 @@ pub fn scattering_amplitude_matrix(
     let (gam, gamtl) = work.split_at_mut(left_len);
 
     for l in 0..=input.angular_limit {
-        let t_matrix = averaged_t_matrix(input.phase_shifts, phase_offset, l)?;
+        let t_matrix = match t_matrices {
+            Some(values) => values[l],
+            None => averaged_t_matrix(input.phase_shifts, phase_offset, l)?,
+        };
         for (lambda, &(magnetic, order, combined_mn)) in indices.iter().enumerate() {
             if magnetic > l {
                 continue;
@@ -2159,7 +2169,7 @@ fn jas_q_sums(
     Ok(sums)
 }
 
-fn averaged_t_matrix(
+pub(super) fn averaged_t_matrix(
     phase_shifts: ArrayView1<'_, Complex>,
     phase_offset: usize,
     angular_momentum: usize,

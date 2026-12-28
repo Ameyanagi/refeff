@@ -34,6 +34,7 @@ pub mod density;
 pub mod eels;
 pub mod elam;
 pub mod error;
+pub mod exafs_gradient;
 pub mod exchange;
 pub mod execution;
 pub mod fms;
@@ -471,6 +472,9 @@ pub use genfmt::{
     jas_scattering_amplitude_matrices, jas_spin_transition_matrix, lambda_indices,
     path_rotation_angles, polarized_scattering_amplitude_matrix, scattering_amplitude_matrix,
     xstar,
+};
+pub use genfmt::{
+    GenfmtOrdinaryPathEvaluator, GenfmtOrdinaryPathEvaluatorInput, GenfmtOrdinaryPathInput,
 };
 pub use grid::{
     AtomicQuantitiesGrid, AtomicQuantitiesGridInput, CoulombPotentialSlw, CoulombPotentialSlwInput,
