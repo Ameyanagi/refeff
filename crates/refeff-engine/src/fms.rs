@@ -2795,7 +2795,14 @@ pub(crate) fn build_pot_scf_fms_source_grid_handoff_with_cache(
     let workers = rayon::current_num_threads();
     let parallel_centers = geometry.centers.len() > 1
         && workers > 1
-        && (energy_count == 1 || solver.backend() == FmsBackend::Auto)
+        && (energy_count == 1
+            || solver.backend() == FmsBackend::Auto
+            || (solver.backend() == FmsBackend::Gpu
+                && geometry
+                    .centers
+                    .iter()
+                    .flatten()
+                    .all(|center| center.state_count() < FmsSolver::PARALLEL_GPU_MIN_STATES)))
         && geometry
             .centers
             .iter()

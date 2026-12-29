@@ -7,7 +7,8 @@ const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub(super) struct Solver {
     pub(super) name: String,
-    augmented: Mutex<Option<wgpu::Buffer>>,
+    pub(super) metal: bool,
+    input: Mutex<Option<wgpu::Buffer>>,
     failure: Arc<OnceLock<String>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -110,7 +111,8 @@ impl Solver {
         }
         Ok(Self {
             name,
-            augmented: Default::default(),
+            metal: info.backend == Backend::Metal,
+            input: Default::default(),
             failure,
             device,
             queue,
@@ -133,34 +135,125 @@ impl Solver {
     // create_buffer_init maps even an invalid allocation. Check the device
     // before touching the mapped range so the caller can retry on the CPU.
     fn upload(&self, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+        self.mapped_input(contents.len(), usage, |dst| dst.copy_from_slice(contents))
+    }
+
+    fn mapped_input(
+        &self,
+        size: usize,
+        usage: wgpu::BufferUsages,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<wgpu::Buffer, String> {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("FMS input"),
-            size: contents.len() as u64,
+            size: size as u64,
             usage,
             mapped_at_creation: true,
         });
         self.check_device()?;
-        buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(contents);
+        write(&mut buffer.slice(..).get_mapped_range_mut());
         buffer.unmap();
         Ok(buffer)
     }
 
-    /// Multiply the original block dictionary by T X, without allocating
-    /// the large dense G0. Only the offsets are independent of energy.
+    // A batch owns the mapped buffer from preparation through readback.
+    // Overlapping submissions get independent storage without holding the lock.
+    fn input_buffer(&self, size: u64) -> Result<wgpu::Buffer, String> {
+        let previous = self.input.lock().map_err(|e| e.to_string())?.take();
+        let input = previous.filter(|b| b.size() >= size).unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("FMS scratch"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+                mapped_at_creation: true,
+            })
+        });
+        self.check_device()?;
+        Ok(input)
+    }
+
+    fn output_buffer(&self, size: u64) -> Result<wgpu::Buffer, String> {
+        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FMS output"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.check_device()?;
+        Ok(output)
+    }
+
+    fn submit(
+        &self,
+        commands: wgpu::CommandBuffer,
+        input: wgpu::Buffer,
+        output: &wgpu::Buffer,
+        while_running: impl FnOnce(),
+    ) -> Result<(), String> {
+        use wgpu::{MapMode, PollType};
+        // Map both primary buffers on the same submission. The mapped input
+        // can be overwritten once the prior GPU work completes.
+        self.check_device()?;
+        let ticket = self.queue.submit([commands]);
+        self.check_device()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        input.slice(..).map_async(MapMode::Write, move |s| {
+            let _ = tx2.send(s);
+        });
+        output.slice(..).map_async(MapMode::Read, move |s| {
+            let _ = tx.send(s);
+        });
+        // The queue is executing this batch while the CPU assembles the next one.
+        while_running();
+        // wgpu 27 waits for Metal by sleeping a millisecond per poll.
+        // Check more frequently for short batches without busy-waiting.
+        if self.metal {
+            for _ in 0..24 {
+                if self
+                    .device
+                    .poll(PollType::Poll)
+                    .map_err(|e| e.to_string())?
+                    .is_queue_empty()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(40));
+            }
+        }
+        self.device
+            .poll(PollType::Wait {
+                submission_index: Some(ticket),
+                timeout: Some(POLL_TIMEOUT),
+            })
+            .map_err(|e| e.to_string())?;
+        for _ in 0..2 {
+            rx.recv_timeout(POLL_TIMEOUT)
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+        self.check_device()?;
+        self.input.lock().map_err(|e| e.to_string())?.replace(input);
+        Ok(())
+    }
+
+    /// Each energy supplies its own block dictionary and T X. Only the
+    /// offsets are shared. Pack directly into two mapped storage buffers.
     pub(super) fn product(
         &self,
         width: usize,
         offsets: &OnceLock<Result<wgpu::Buffer, String>>,
         starts: &[usize],
-        blocks: &[Complex32],
-        weights: &[Complex32],
+        systems: &[(&[Complex32], &[Complex32])],
+        while_running: impl FnOnce(),
     ) -> Result<Vec<Complex32>, String> {
         use wgpu::*;
         self.check_device()?;
+        let (blocks, weights) = systems[0];
         let atoms = weights.len() / (width * width);
+        let batch = systems.len();
+        let block_bytes = size_of_val(blocks) * batch;
+        let rhs_bytes = size_of_val(weights) * batch;
         // The d kernel reads individual complex entries. The f kernel
         // reads adjacent pairs of entries as one vec4.
         let (pipeline, column_stride) = match width {
@@ -169,8 +262,8 @@ impl Solver {
             _ => unreachable!("only d and f shells have GPU residual kernels"),
         };
         let limits = self.device.limits();
-        if atoms > limits.max_compute_workgroups_per_dimension as usize
-            || [size_of_val(blocks), size_of_val(weights), 4 * starts.len()]
+        if atoms.max(batch) > limits.max_compute_workgroups_per_dimension as usize
+            || [block_bytes, rhs_bytes, 4 * starts.len()]
                 .into_iter()
                 .any(|size| size > limits.max_storage_buffer_binding_size as usize)
         {
@@ -186,24 +279,49 @@ impl Solver {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let dictionary = self.upload(bytemuck::cast_slice(blocks), BufferUsages::STORAGE)?;
-        let rhs = self.upload(bytemuck::cast_slice(weights), BufferUsages::STORAGE)?;
-        let output = self.device.create_buffer(&BufferDescriptor {
-            label: Some("FMS residual product"),
-            size: size_of_val(weights) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        self.check_device()?;
+        let dictionary = self.input_buffer(block_bytes as u64)?;
+        {
+            let mut dst = dictionary
+                .slice(..block_bytes as u64)
+                .get_mapped_range_mut();
+            dst.par_chunks_exact_mut(size_of_val(blocks))
+                .zip(systems)
+                .for_each(|(chunk, (src, _))| chunk.copy_from_slice(bytemuck::cast_slice(src)));
+        }
+        dictionary.unmap();
+        let rhs = self.mapped_input(rhs_bytes, BufferUsages::STORAGE, |dst| {
+            for (chunk, (_, src)) in dst.chunks_exact_mut(size_of_val(weights)).zip(systems) {
+                chunk.copy_from_slice(bytemuck::cast_slice(src));
+            }
+        })?;
+        let output = self.output_buffer(rhs_bytes as u64)?;
         let group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("FMS residual"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[(0, indices), (1, &dictionary), (2, &rhs), (3, &output)].map(
-                |(binding, buffer)| BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
+            // The shader derives its dictionary stride from the binding size.
+            // Exclude any spare capacity from a larger preceding batch.
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: indices.as_entire_binding(),
                 },
-            ),
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &dictionary,
+                        offset: 0,
+                        size: BufferSize::new(block_bytes as u64),
+                    }),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: rhs.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: output.as_entire_binding(),
+                },
+            ],
         });
         let mut encoder = self
             .device
@@ -212,33 +330,20 @@ impl Solver {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(atoms as u32, 1, 1);
+            pass.dispatch_workgroups(atoms as u32, batch as u32, 1);
         }
-        let commands = encoder.finish();
-        self.check_device()?;
-        let ticket = self.queue.submit([commands]);
-        self.check_device()?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        output.slice(..).map_async(MapMode::Read, move |s| {
-            let _ = tx.send(s);
-        });
-        self.device
-            .poll(PollType::Wait {
-                submission_index: Some(ticket),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|e| e.to_string())?;
-        rx.recv_timeout(POLL_TIMEOUT)
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        self.check_device()?;
+        self.submit(encoder.finish(), dictionary, &output, while_running)?;
         Ok(bytemuck::cast_slice(&output.slice(..).get_mapped_range()).to_vec())
+    }
+
+    pub(super) fn max_binding_bytes(&self) -> usize {
+        self.device.limits().max_storage_buffer_binding_size as usize
     }
 
     pub(super) fn max_batch(&self, n: usize, cols: usize) -> usize {
         let m = n.next_multiple_of(16);
         let stride = m * (m + cols.next_multiple_of(16));
-        self.device.limits().max_storage_buffer_binding_size as usize / (8 * stride)
+        self.max_binding_bytes() / (size_of::<Complex32>() * stride)
     }
 
     pub(super) fn solve_packed(
@@ -255,7 +360,7 @@ impl Solver {
             return Ok(Vec::new());
         }
         if n == 0
-            || n > 2048
+            || n > super::MAX_STATES
             || cols == 0
             || cols > self.device.limits().max_compute_workgroups_per_dimension as usize
         {
@@ -272,31 +377,7 @@ impl Solver {
         {
             return Err("FMS batch too large for GPU".into());
         }
-        let buf = |name, size, usage, mapped_at_creation| {
-            d.create_buffer(&BufferDescriptor {
-                label: Some(name),
-                size,
-                usage,
-                mapped_at_creation,
-            })
-        };
-        // Keep the previous batch's mapped storage for the next call. Only
-        // the used prefix is bound logically by the dispatched batch size.
-        let augmented = self
-            .augmented
-            .lock()
-            .map_err(|e| e.to_string())?
-            .take()
-            .filter(|b| b.size() >= size)
-            .unwrap_or_else(|| {
-                buf(
-                    "augmented",
-                    size,
-                    BufferUsages::STORAGE | BufferUsages::MAP_WRITE,
-                    true,
-                )
-            });
-        self.check_device()?;
+        let augmented = self.input_buffer(size)?;
         {
             let mut range = augmented.slice(..size).get_mapped_range_mut();
             let values: &mut [Complex32] = bytemuck::cast_slice_mut(&mut range);
@@ -320,12 +401,7 @@ impl Solver {
                 });
         }
         augmented.unmap();
-        let output = buf(
-            "solutions",
-            out_bytes,
-            BufferUsages::STORAGE | BufferUsages::MAP_READ,
-            false,
-        );
+        let output = self.output_buffer(out_bytes)?;
 
         let alignment = (d.limits().min_uniform_buffer_offset_alignment as usize).max(16);
         let mut params = vec![0u32; m / 16 * alignment / 4];
@@ -380,37 +456,7 @@ impl Solver {
             pass.set_pipeline(&self.backward);
             pass.dispatch_workgroups(cols as u32, batch as u32, 1);
         }
-        // Map both primary buffers on the same submission. The mapped input
-        // can be overwritten once the prior GPU work completes.
-        let commands = encoder.finish();
-        self.check_device()?;
-        let ticket = self.queue.submit([commands]);
-        self.check_device()?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx2 = tx.clone();
-        augmented.slice(..).map_async(MapMode::Write, move |s| {
-            let _ = tx2.send(s);
-        });
-        output.slice(..).map_async(MapMode::Read, move |s| {
-            let _ = tx.send(s);
-        });
-        // The queue is executing this batch while the CPU assembles the next one.
-        while_running();
-        d.poll(PollType::Wait {
-            submission_index: Some(ticket),
-            timeout: Some(POLL_TIMEOUT),
-        })
-        .map_err(|e| e.to_string())?;
-        for _ in 0..2 {
-            rx.recv_timeout(POLL_TIMEOUT)
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-        }
-        self.check_device()?;
-        self.augmented
-            .lock()
-            .map_err(|e| e.to_string())?
-            .replace(augmented);
+        self.submit(encoder.finish(), augmented, &output, while_running)?;
         let range = output.slice(..).get_mapped_range();
         let out: &[Complex32] = bytemuck::cast_slice(&range);
         Ok(out
@@ -466,8 +512,8 @@ fn invalid_upload_returns_a_device_error_before_mapping() {
         16,
         &offsets,
         &[0],
-        &[Complex32::default(); 256],
-        &[Complex32::default(); 256],
+        &[(&[Complex32::default(); 256], &[Complex32::default(); 256])],
+        || {},
     );
     assert!(product.is_err());
     assert!(offsets.get().is_none());

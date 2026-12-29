@@ -1,14 +1,16 @@
-//! Large independent compact LU systems on a native compute device.
+//! Batched LU solves and verification of symmetry reductions on a native GPU.
 //!
 //! FEFF gglu already uses single-complex arithmetic. Each block-pivoted
 //! solution must satisfy the unmodified CPU system before any columns are
 //! packed into gg. A rejected energy is retried with full CPU pivoting.
 mod device;
+mod projected;
+use projected::ProjectedSweep;
 
 use super::compact::{CompactLu, SolveCounts};
 use super::driver::PreparedEnergy;
-use super::{FmsError, FmsRealSpacePlan};
-use ndarray::{Array2, Array3, ArrayView2, ShapeBuilder};
+use super::{FmsError, FmsRealSpaceEnergyPoint, FmsRealSpacePlan, FmsSolver};
+use ndarray::{Array3, ArrayView2, ShapeBuilder};
 use num_complex::Complex32 as C;
 use rayon::prelude::*;
 
@@ -95,6 +97,29 @@ impl Products {
         }
     }
 
+    fn multiply(
+        &self,
+        width: usize,
+        starts: &[usize],
+        systems: &[(&[C], &[C])],
+        while_running: impl FnOnce(),
+    ) -> Option<Vec<C>> {
+        if self.context.failure.get().is_some() {
+            return None;
+        }
+        match self
+            .context
+            .solver
+            .product(width, &self.offsets, starts, systems, while_running)
+        {
+            Ok(data) => Some(data),
+            Err(error) => {
+                let _ = self.context.failure.set(error);
+                None
+            }
+        }
+    }
+
     pub(super) fn verify(
         &self,
         g0: &super::pairs::RotatedBlocks<'_>,
@@ -106,57 +131,94 @@ impl Products {
             return None;
         }
         let (n, r) = weighted.dim();
-        let result = self.context.solver.product(
-            r,
-            &self.offsets,
-            g0.starts,
-            &g0.blocks,
-            weighted.as_slice_memory_order()?,
-        );
-        let verified = match result {
-            Ok(data) => {
-                let product = Array2::from_shape_vec((n, r).f(), data).ok()?;
-                layout.check_product(solution, product.view(), |i, j| g0.entry(i, j, n))
-            }
-            Err(error) => {
-                let _ = self.context.failure.set(error);
-                None
-            }
-        };
+        let systems = [(&g0.blocks[..], weighted.as_slice_memory_order()?)];
+        let data = self.multiply(r, g0.starts, &systems, || {});
+        let verified = data.as_deref().and_then(|values| {
+            let product = ArrayView2::from_shape((n, r).f(), values).ok()?;
+            layout.check_product(solution, product, |i, j| g0.entry(i, j, n))
+        });
         self.context.products.record(verified.is_some());
         verified
     }
 }
 
-pub(super) struct Sweep {
+const MAX_STATES: usize = 3072;
+
+pub(super) struct Sweep<'a> {
     context: Arc<Context>,
-    layout: CompactLu,
+    pub(super) layout: CompactLu,
+    pub(super) projected: Option<ProjectedSweep<'a>>,
     capacity: usize,
 }
 
-impl Sweep {
+impl<'a> Sweep<'a> {
     pub(super) fn new(
         context: Arc<Context>,
-        plan: &FmsRealSpacePlan<'_>,
-        limit: usize,
+        plan: &'a FmsRealSpacePlan<'_>,
+        energies: &[FmsRealSpaceEnergyPoint<'_>],
+        compact: bool,
+        mut limit: usize,
+        budget: Option<usize>,
     ) -> Option<Self> {
         let n = plan.state_count();
-        if !(288..=2048).contains(&n) || limit < 2 || context.failure.get().is_some() {
+        let small = n < FmsSolver::PARALLEL_GPU_MIN_STATES;
+        if !(192..=MAX_STATES).contains(&n)
+            || (small && rayon::current_num_threads() > 1)
+            || energies.len() < 2
+            || context.failure.get().is_some()
+        {
             return None;
         }
         let layout = CompactLu::new(plan)?;
+        let r = layout.columns.len();
+        // Only extend the original range for compact, asymmetric d/f systems.
+        // A symmetric cluster outside this range should keep its CPU reduction.
+        if (small || n > 2048)
+            && (!context.solver.metal
+                || !compact
+                || r > 16
+                || plan.global_lmax > 3
+                || n < 9 * plan.atoms.len()
+                || plan
+                    .symmetry
+                    .get_or_init(|| super::symmetry::SymmetryPlan::new(plan))
+                    .is_some())
+        {
+            return None;
+        }
+        if n > 2048 {
+            // Reserve the entire mapped input binding, including unused capacity.
+            // Each lane holds G0, its prefetched successor and at most 1.5 more
+            // matrices for pair assembly or verification. A retry reuses G0.
+            let bytes = budget
+                .unwrap_or(usize::MAX)
+                .saturating_sub(context.solver.max_binding_bytes());
+            limit = bytes / (7 * n * n * size_of::<C>() / 2);
+        } else if limit < 2 {
+            return None;
+        }
         let capacity = limit
-            .min(context.solver.max_batch(n, layout.columns.len()))
-            .min(16);
-        (capacity > 0).then_some(Self {
+            .min(energies.len())
+            .min(context.solver.max_batch(n, r))
+            // With one worker a wider batch amortizes submission on small matrices.
+            .min(if small { 48 } else { 16 });
+        if capacity == 0 {
+            return None;
+        }
+        let mut sweep = Self {
             context,
             layout,
             capacity,
-        })
+            projected: None,
+        };
+        if compact && let [wave] = energies[0].wave_numbers {
+            sweep.projected = ProjectedSweep::new(&sweep, plan, *wave, budget);
+        }
+        Some(sweep)
     }
 
     pub(super) fn capacity(&self) -> usize {
-        self.capacity
+        self.projected.as_ref().map_or(self.capacity, |p| p.batch)
     }
 
     pub(super) fn solve(
@@ -219,11 +281,15 @@ impl Sweep {
             .par_iter()
             .zip(results)
             .map(|(energy, x)| {
-                let x = ArrayView2::from_shape((n, columns.len()).f(), &x).ok()?;
                 let prepared = energy.as_ref().ok()?;
-                let checked =
-                    self.layout
-                        .check(prepared.free_propagator.view(), prepared.t_matrix.view(), x);
+                let g0 = prepared.free_propagator.view();
+                let t = prepared.t_matrix.view();
+                let x = ndarray::Array2::from_shape_vec((n, columns.len()).f(), x).ok()?;
+                let checked = if columns.len() <= 16 {
+                    self.layout.check_refined(g0, t, x)
+                } else {
+                    self.layout.check(g0, t, x.view())
+                };
                 self.context.counts.record(checked.is_some());
                 checked
             })
@@ -254,6 +320,25 @@ mod tests {
     }
 
     #[test]
+    fn kernels_validate_without_a_hardware_adapter() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+
+        for source in [
+            include_str!("gpu/solve.wgsl"),
+            include_str!("gpu/product.wgsl"),
+            include_str!("gpu/product_d.wgsl"),
+        ] {
+            let module = wgsl::parse_str(source).unwrap();
+            Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+                .validate(&module)
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn residual_kernel_uses_every_block_and_refreshes_energy_data() {
         let Ok(context) = Context::new() else {
             return;
@@ -267,7 +352,7 @@ mod tests {
                 .collect::<Vec<_>>();
             // Binary fractions keep every sum exact. Include repeated,
             // nonsymmetric blocks and a zero block for excluded pairs.
-            for wave in [1, 3] {
+            let matrices = [1, 3, 7, 2, 5].map(|wave| {
                 let blocks = (0..7 * width * width)
                     .map(|i| {
                         if i < width * width {
@@ -284,18 +369,26 @@ mod tests {
                 let weighted = Array2::from_shape_fn((n, width).f(), |(i, j)| {
                     C::new((j * wave) as f32 - 9., (i % 17) as f32 - 7.) / 64.
                 });
+                let product = complex32_matmul(matrix.view(), weighted.view());
+                (blocks, weighted, product)
+            });
+            // Reuse a larger mapped buffer for the short tail. Offsets
+            // depend on the current binding length, not the buffer capacity.
+            for batch in [&matrices[..], &matrices[3..], &matrices[2..3]] {
+                let inputs = batch
+                    .iter()
+                    .map(|(blocks, weights, _)| {
+                        (&blocks[..], weights.as_slice_memory_order().unwrap())
+                    })
+                    .collect::<Vec<_>>();
                 let actual = context
                     .solver
-                    .product(
-                        width,
-                        &offsets,
-                        &starts,
-                        &blocks,
-                        weighted.as_slice_memory_order().unwrap(),
-                    )
+                    .product(width, &offsets, &starts, &inputs, || {})
                     .unwrap();
-                let expected = complex32_matmul(matrix.view(), weighted.view());
-                assert_eq!(actual, expected.as_slice_memory_order().unwrap());
+                assert_eq!(actual.len(), batch.len() * n * width);
+                for (values, (_, _, expected)) in actual.chunks_exact(n * width).zip(batch) {
+                    assert_eq!(values, expected.as_slice_memory_order().unwrap());
+                }
             }
         }
     }
@@ -386,6 +479,43 @@ mod tests {
     }
 
     #[test]
+    fn back_substitution_crosses_the_old_workgroup_limit() {
+        let Ok(context) = Context::new() else {
+            return;
+        };
+        // An upper triangular chain connects every panel to the next.
+        // Dyadic coefficients and distinct complex columns make this exact.
+        let n = 2049;
+        let expected = Array2::from_shape_fn((n, 2).f(), |(i, j)| {
+            C::new((i % 13) as f32, (i % 7 + j) as f32) / 16.
+        });
+        let mut matrix = Array2::zeros((n, n).f());
+        let mut rhs = expected.clone();
+        let factor = C::new(0., 0.5);
+        for i in 0..n {
+            matrix[(i, i)] = C::new(1., 0.);
+            if i + 16 < n {
+                matrix[(i, i + 16)] = factor;
+                for j in 0..2 {
+                    rhs[(i, j)] += factor * expected[(i + 16, j)];
+                }
+            }
+        }
+        let result = context
+            .solver
+            .solve(
+                n,
+                2,
+                &[(
+                    matrix.as_slice_memory_order().unwrap(),
+                    rhs.as_slice_memory_order().unwrap(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(result[0], expected.as_slice_memory_order().unwrap());
+    }
+
+    #[test]
     fn panel_pivots_padding_and_cpu_retry() {
         let Ok(context) = Context::new() else {
             // No hardware adapter on most CI machines. Host-side acceptance
@@ -393,7 +523,16 @@ mod tests {
             return;
         };
         let solver = context.solver;
-        for (n, columns) in [(131, 17), (65, 9), (61, 1), (64, 16), (17, 3)] {
+        for (n, columns) in [
+            (255, 9),
+            (256, 16),
+            (257, 17),
+            (131, 17),
+            (65, 9),
+            (61, 1),
+            (64, 16),
+            (17, 3),
+        ] {
             let mut matrix = Array2::from_shape_fn((n, n).f(), |(i, j)| {
                 let angle = (i * n + j) as f32;
                 C::new(angle.cos(), angle.sin()) / (n as f32)
@@ -401,9 +540,12 @@ mod tests {
             for i in 0..n {
                 matrix[(i, i)].re += 2.;
             }
-            for i in (0..n - 1).step_by(16) {
-                for j in 0..n {
-                    matrix.swap((i, j), (i + 1, j));
+            // Rotate rows within each panel to require several pivot swaps.
+            for start in (0..n).step_by(16) {
+                for i in start + 1..(start + 16).min(n) {
+                    for j in 0..n {
+                        matrix.swap((i - 1, j), (i, j));
+                    }
                 }
             }
             let expected = Array2::from_shape_fn((n, columns).f(), |(i, j)| {

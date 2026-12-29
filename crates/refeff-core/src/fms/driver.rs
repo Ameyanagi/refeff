@@ -173,7 +173,18 @@ pub(super) struct PreparedEnergy {
     pair_tables: Option<FmsSpinPairTables>,
 }
 
-fn validate_energy(
+impl PreparedEnergy {
+    // A checked projection needs only the T-matrix to finish a compact result.
+    fn compact(t_matrix: Array2<Complex32>) -> Self {
+        Self {
+            free_propagator: Array2::zeros((0, 0)),
+            t_matrix,
+            pair_tables: None,
+        }
+    }
+}
+
+pub(super) fn validate_energy(
     plan: &FmsRealSpacePlan<'_>,
     point: FmsRealSpaceEnergyPoint<'_>,
 ) -> Result<(), FmsError> {
@@ -197,7 +208,7 @@ fn validate_energy(
     Ok(())
 }
 
-fn energy_t_matrix(
+pub(super) fn energy_t_matrix(
     plan: &FmsRealSpacePlan<'_>,
     point: FmsRealSpaceEnergyPoint<'_>,
 ) -> Result<Array2<Complex32>, FmsError> {
@@ -399,6 +410,10 @@ pub struct FmsSolver {
 }
 
 impl FmsSolver {
+    /// With multiple workers, smaller sweeps always run on the CPU.
+    /// Their centers can run concurrently without queuing device work.
+    pub const PARALLEL_GPU_MIN_STATES: usize = 288;
+
     fn dense() -> Self {
         Self {
             backend: FmsBackend::Dense,
@@ -428,7 +443,8 @@ impl FmsSolver {
     }
 
     /// Symmetry solves accepted after verification, and full CPU retries.
-    /// Dense and GPU solves do not contribute to these two counts.
+    /// Includes projections checked on the GPU. Full-size LU solves
+    /// without an attempted projection do not contribute.
     pub fn symmetry_counts(&self) -> (usize, usize) {
         self.reductions.totals()
     }
@@ -496,7 +512,9 @@ impl FmsSolver {
         let gpu = (self.backend == FmsBackend::Gpu)
             .then(|| self.gpu.context().ok())
             .flatten()
-            .and_then(|context| super::gpu::Sweep::new(context, plan, energies.len().min(limit)));
+            .and_then(|context| {
+                super::gpu::Sweep::new(context, plan, energies, compact, limit, memory_budget_bytes)
+            });
         let cpu = self.backend != FmsBackend::Dense && !energies.is_empty();
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         let cpu = cpu && gpu.is_none();
@@ -604,6 +622,36 @@ impl FmsSolver {
         energies.chunks(batch).flat_map(move |points| {
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             if let Some(sweep) = &gpu {
+                if let Some(projection) = &sweep.projected {
+                    let checked = projection.solve(sweep, plan, points);
+                    return points
+                        .par_iter()
+                        .zip(checked)
+                        .map(|(&point, result)| {
+                            if let Some(checked) = result? {
+                                reductions.record(true);
+                                finish_energy(
+                                    plan,
+                                    PreparedEnergy::compact(checked.t),
+                                    &mut EnergyScratch::default(),
+                                    Some(checked.scattering),
+                                )
+                            } else {
+                                let mut scratch = retry
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let mut energy = prepare_energy(plan, point, &mut scratch)?;
+                                reductions.record(false);
+                                let scattering = sweep.layout.solve_dense(
+                                    &mut energy.free_propagator,
+                                    energy.t_matrix.view(),
+                                    None,
+                                )?;
+                                finish_energy(plan, energy, &mut scratch, Some(scattering))
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                }
                 let prepare = |points: &[FmsRealSpaceEnergyPoint<'_>]| {
                     points
                         .par_iter()
@@ -621,7 +669,17 @@ impl FmsSolver {
                     .into_par_iter()
                     .zip(solutions)
                     .map(|(energy, result)| {
-                        finish_energy(plan, energy?, &mut EnergyScratch::default(), result)
+                        let mut energy = energy?;
+                        let result = if result.is_none() && compact {
+                            Some(sweep.layout.solve_dense(
+                                &mut energy.free_propagator,
+                                energy.t_matrix.view(),
+                                None,
+                            )?)
+                        } else {
+                            result
+                        };
+                        finish_energy(plan, energy, &mut EnergyScratch::default(), result)
                     })
                     .collect::<Vec<_>>();
             }
@@ -641,11 +699,7 @@ impl FmsSolver {
                         );
                         reductions.record(result.is_some());
                         if let Some(scattering) = result {
-                            let energy = PreparedEnergy {
-                                t_matrix,
-                                free_propagator: Array2::zeros((0, 0)),
-                                pair_tables: None,
-                            };
+                            let energy = PreparedEnergy::compact(t_matrix);
                             return finish_energy(plan, energy, scratch, Some(scattering));
                         }
                     }

@@ -205,10 +205,26 @@ impl CompactLu {
         Some(self.pack(solution))
     }
 
-    /// A nearly converged symmetry solve can often avoid a full LU with
+    /// Check a candidate from a symmetry reduction or GPU LU against the
+    /// original dense matrix. Use the same correction as the packed path.
+    pub(super) fn check_refined(
+        &self,
+        g0: ArrayView2<'_, C>,
+        t: ArrayView2<'_, C>,
+        solution: Array2<C>,
+    ) -> Option<Array3<C>> {
+        self.check_refined_with(
+            t,
+            solution,
+            |rhs| Some(complex32_matmul(g0, rhs)),
+            |i, j| g0[(i, j)],
+        )
+    }
+
+    /// A nearly converged solve can often avoid a full CPU LU with
     /// at most two preconditioned minimum-residual steps in the original basis.
     /// The final check uses a fresh product and the same two tolerances.
-    pub(super) fn check_reduced(
+    pub(super) fn check_refined_with(
         &self,
         t: ArrayView2<'_, C>,
         mut solution: Array2<C>,
@@ -347,7 +363,7 @@ mod tests {
         assert!(layout.check(g0.view(), t.view(), x.view()).is_none());
         for perturb in [false, true] {
             let mut calls = 0;
-            let result = layout.check_reduced(
+            let result = layout.check_refined_with(
                 t.view(),
                 x.clone(),
                 |rhs| {
@@ -380,7 +396,7 @@ mod tests {
         for error in [0.01, f32::NAN] {
             x[(1, 0)].re = error;
             let mut calls = 0;
-            let result = layout.check_reduced(
+            let result = layout.check_refined_with(
                 t.view(),
                 x.clone(),
                 |rhs| {
@@ -415,7 +431,7 @@ mod tests {
         x[(3, 0)].re = 9e-6;
         let mut calls = 0;
         let output = layout
-            .check_reduced(
+            .check_refined_with(
                 t.view(),
                 x,
                 |rhs| {

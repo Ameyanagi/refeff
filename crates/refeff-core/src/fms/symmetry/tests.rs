@@ -188,6 +188,64 @@ fn panel_sweep_checks_non_seed_rows_and_retries_in_full() -> Result<(), Box<dyn 
                 if perturb { (0, 3) } else { (3, 0) }
             );
             let reference = fms_real_space_energy_with_plan(&plan, point)?;
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            if let Ok(gpu) = crate::fms::FmsSolver::new(crate::fms::FmsBackend::Gpu) {
+                let budget = 2 * 8 * n * n * size_of::<C>();
+                let checked = gpu
+                    .spectrum_batched(&plan, &[point; 3], Some(budget))
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(gpu.symmetry_counts(), solver.symmetry_counts());
+                let expected = if perturb {
+                    "Verified 0 symmetry solves with GPU products and rechecked 1"
+                } else {
+                    "Verified 1 symmetry solves with GPU products and rechecked 0"
+                };
+                let summary = gpu.gpu_summary().unwrap();
+                assert!(summary.contains(expected), "{summary}");
+                for (result, cpu) in checked.iter().zip(&results) {
+                    assert_eq!(result.t_matrix, cpu.t_matrix);
+                    assert_eq!(result.scattering.scattering, cpu.scattering.scattering);
+                }
+                if !perturb && exterior == 0 && missing == 0 {
+                    // The first six energies contain errors on a GPU job
+                    // and a CPU neighbor. Submission must be skipped without
+                    // losing the good jobs or the final two-energy batch.
+                    let waves: [_; 8] =
+                        std::array::from_fn(|i| [C::new(2. + 0.15 * i as f32, 0.15)]);
+                    let mut points = waves.each_ref().map(|wave| FmsRealSpaceEnergyPoint {
+                        wave_numbers: wave,
+                        phase_shifts: phases.view(),
+                    });
+                    points[3].wave_numbers = &[];
+                    let invalid = [C::default()];
+                    points[4].wave_numbers = &invalid;
+                    let actual = gpu
+                        .spectrum_batched(&plan, &points, Some(budget))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual.len(), points.len());
+                    for (point, output) in points.iter().zip(actual) {
+                        let dense = fms_real_space_energy_with_plan(&plan, *point);
+                        if point.wave_numbers.is_empty() || point.wave_numbers == invalid {
+                            assert_eq!(output.unwrap_err(), dense.unwrap_err());
+                            continue;
+                        }
+                        let dense = dense?;
+                        let output = output?;
+                        assert_eq!(output.t_matrix, dense.t_matrix);
+                        for (got, want) in output
+                            .scattering
+                            .scattering
+                            .iter()
+                            .zip(&dense.scattering.scattering)
+                        {
+                            assert!((*got - *want).norm() < 2e-5 * (1. + want.norm()));
+                        }
+                    }
+                    assert_eq!(gpu.symmetry_counts(), (9, 0));
+                    let summary = gpu.gpu_summary().unwrap();
+                    assert!(summary.contains("Verified 2 symmetry solves"), "{summary}");
+                }
+            }
             if let Some(full) = dense_input {
                 let from_full = symmetry
                     .solve(full.view(), reference.t_matrix.as_ref().unwrap().view())
