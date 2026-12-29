@@ -1,5 +1,9 @@
 # Fresh XANES, LDOS and EXAFS calculations
 
+The measurements below predate the batched symmetry checks and larger
+Metal solves. See [Metal performance](METAL_PERFORMANCE.md) for a separate
+comparison of the original and updated GPU paths on the same inputs.
+
 The standard BN example took **0.479 s** from a fresh start. This was **11.14× faster** than the previous optimized Rust CLI and **64.03× faster** than serial FEFF10 on the same Apple M4. A 100× speedup over that Rust baseline would require 53.4 ms. The standard BN run fell short of that speedup.
 
 ## Five-round measurements

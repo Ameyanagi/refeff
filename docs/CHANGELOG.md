@@ -5,6 +5,15 @@ project README under "Current Status". README.md now carries a condensed,
 generated per-module support table instead; this file preserves the detailed
 history verbatim for reference.
 
+## Unreleased
+
+- Explicit GPU mode now preserves eligible crystal symmetry reductions.
+  It batches verification products while the CPU processes other energies.
+- Metal can solve larger asymmetric systems with up to 3,072 states.
+  Dense GPU solves with up to 16 columns can use the same checked residual
+  correction as symmetry solves. The acceptance limits are unchanged.
+  See [benchmarks and numerical checks](METAL_PERFORMANCE.md).
+
 ## 0.6.0 — Bounded EXAFS gradient fitting
 
 The `refeff` library is 0.6.0. The CLI and component crates are 0.5.0.
