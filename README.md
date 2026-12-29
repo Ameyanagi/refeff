@@ -99,7 +99,7 @@ their precision. Factorization order can change low digits.
 | --- | --- |
 | `auto` | Use symmetry, angular elimination and blocked LU where applicable. GPU builds can also verify large reduced systems on the device. |
 | `dense` | Use the original full CPU LU factorization to isolate the effect of the solver. |
-| `gpu` | Also batch eligible compact single-spin solves with 288–2,048 states on the GPU. Other solves follow `auto`. |
+| `gpu` | Batch eligible single-spin systems on the GPU. Use symmetry when available and verify the reduced solutions. Other solves follow `auto`. |
 
 All three modes reuse identical directions and radial shells within the
 calculation. The radial table keeps up to four distinct shells per atom
@@ -134,6 +134,20 @@ memory-limited sweeps can use the GPU for every energy. Omit the build
 feature for CPU-only use. The SCF step for DANES, FPRIME and COMPTON
 always uses full CPU LU because these spectra are sensitive to SCF rounding.
 
+Explicit `gpu` mode batches eligible systems with 288–2,048 states.
+For compact, uniform d or f shells with a usable symmetry reduction and
+one requested site, the CPU solves smaller blocks. The GPU checks every
+third energy in batches while the CPU solves and checks the others. The
+checks cover the full original cluster. Other eligible systems use
+block-pivoted LU on the GPU.
+
+Metal can also batch asymmetric compact systems with 2,049–3,072 states,
+or 192–287 states with one CPU worker. These additional cases require at
+most 16 requested columns, a maximum angular momentum of ℓ ≤ 3 and at
+least nine states per atom on average. The sweep must fit the memory
+budget and the device's buffer limit. With multiple CPU workers, small
+SCF centers can run concurrently on the CPU.
+
 On Apple Silicon, CPU LU can use Accelerate to update the trailing matrix
 after each pivoted panel. Eligible reduced blocks start at order 192.
 Full-size compact systems without a symmetry reduction use this approach
@@ -145,8 +159,9 @@ be at most 32 single-precision epsilons times the combined norm of the
 right-hand side and solution. A second limit of 128 epsilons times the
 right-hand side norm guards against large solutions near resonances.
 A failed GPU product check is repeated on the CPU. For symmetry solves
-with at least 384 states, a residual within twice both limits can trigger
-up to two minimum-residual corrections. Full-size blocked LU can reuse
+and GPU LU with up to 16 requested columns, a residual within twice
+both limits can trigger up to two minimum-residual corrections on the
+CPU when there are at least 384 states. Full-size blocked LU can reuse
 its factors for one refinement when a residual is within eight times
 both limits. After either correction, a fresh product must pass both
 original limits for every column. If verification fails, the original CPU
@@ -158,16 +173,20 @@ features or hardware at startup. A device error during a sweep redirects the
 remaining work to the CPU. Use `--verbose` or `--json` to see accepted
 systems and retries for symmetry reduction (`fms_symmetry`), angular
 elimination (`fms_schur`), full-size blocked LU (`fms_blocked_lu`) and GPU
-solves (`fms_gpu`). GPU diagnostics
-include the device name and separate counts for verification products.
+solves (`fms_gpu`). GPU diagnostics include the device name and separate
+counts for full LU solves and verification products. A GPU-verified
+symmetry solve also appears in the symmetry count. A GPU LU solution
+that passes after correction counts as accepted. A CPU retry means the
+full system had to be solved again.
 
 ```sh
 target/release/refeff run -i feff.inp -o run/gpu --existing error \
   --threads 8 --in-memory --fms-backend gpu --verbose
 ```
 
-For symmetric clusters, factoring smaller CPU systems can be faster than
-sending the full systems to a GPU. Measure both on the intended input.
+The best backend depends on the cluster and worker count. See the
+[Metal and CPU timings](docs/METAL_PERFORMANCE.md) for fresh calculations
+and the corresponding FEFF10 accuracy checks.
 
 For reciprocal-space calculations, the KKR solver keeps all sites in the
 lattice operator. It solves only the columns of the Green function needed
@@ -197,7 +216,7 @@ CI checks this dependency boundary with `cargo tree`.
 Embedded EXAFS consumers can also exclude the full/XANES scheduler:
 
 ```toml
-refeff = { version = "0.6.0", default-features = false, features = ["exafs"] }
+refeff = { version = "0.6.1", default-features = false, features = ["exafs"] }
 ```
 
 The `full` feature remains the default for compatibility. `sfconv` is additive

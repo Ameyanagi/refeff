@@ -1,5 +1,5 @@
 // Verify the original FEFF equations for one f-shell absorber (16 RHS).
-// A workgroup handles one atom row. The block offsets index pairs of
+// A workgroup handles one atom row at one energy. The block offsets index pairs of
 // consecutive complex values, including a real zero block for the cutoff.
 @group(0) @binding(0) var<storage, read> starts: array<u32>;
 @group(0) @binding(1) var<storage, read> blocks: array<vec4f>;
@@ -16,6 +16,8 @@ fn dot_rows(@builtin(workgroup_id) tile: vec3u,
             @builtin(num_workgroups) count: vec3u) {
     let atoms = count.x;
     let n = 16u * atoms;
+    let dictionary = tile.y * (arrayLength(&blocks) / count.y);
+    let base = tile.y * 16u * n;
     // Keep real and imaginary sums separate, as in the CPU SGEMM.
     // Each invocation accumulates two rows and four columns.
     var r0 = vec4f(0.);
@@ -27,10 +29,10 @@ fn dot_rows(@builtin(workgroup_id) tile: vec3u,
     var r3 = vec4f(0.);
     var i3 = vec4f(0.);
     for (var t = 0u; t < atoms; t++) {
-        let offset = starts[t * atoms + tile.x];
+        let offset = dictionary + starts[t * atoms + tile.x];
         for (var k = 0u; k < 16u; k++) {
             let a = blocks[offset + 8u * k + local.x];
-            let q = local.y * n + 16u * t + k;
+            let q = base + local.y * n + 16u * t + k;
             let b0 = weights[q];
             r0 = fma(a, b0.xxxx, r0);
             i0 = fma(a, b0.yyyy, i0);
@@ -45,7 +47,7 @@ fn dot_rows(@builtin(workgroup_id) tile: vec3u,
             i3 = fma(a, b3.yyyy, i3);
         }
     }
-    let dst = (local.y * atoms + tile.x) * 8u + local.x;
+    let dst = base / 2u + (local.y * atoms + tile.x) * 8u + local.x;
     result[dst] = combine(r0, i0);
     result[dst + 2u * n] = combine(r1, i1);
     result[dst + 4u * n] = combine(r2, i2);

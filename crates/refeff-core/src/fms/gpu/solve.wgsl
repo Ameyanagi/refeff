@@ -119,113 +119,107 @@ fn normalize(@builtin(workgroup_id) group: vec3u,
     }
 }
 
+// The update kernel accesses the same aligned storage in pairs of
+// adjacent complex rows. A panel always contains an even number of rows.
+@group(0) @binding(0) var<storage, read_write> pairs: array<vec4f>;
+
+fn subtract_pair(x: vec4f, y: vec4f, z: vec2f) -> vec4f {
+    return fma(vec4f(y.y, -y.x, y.w, -y.z), z.yyyy, fma(-y, z.xxxx, x));
+}
+
 // Delay updates to the interior for four panels. Between full updates,
 // only the next block row and column are needed. Each tile is written
 // once, but each panel's 16 products are still accumulated separately.
 @compute @workgroup_size(4, 8)
 fn update(@builtin(workgroup_id) group: vec3u,
           @builtin(local_invocation_id) local: vec3u) {
-    let offset = p.stride * group.z;
+    let offset = (p.stride / 2u) * group.z;
+    let ld = p.n / 2u;
     let end = p.first + 16u;
     let height = (p.n - end) / 16u;
     let horizontal = (end % 64u != 0u) && group.x >= height;
     let tx = select(group.x, 0u, horizontal);
     let ty = select(group.y, group.x + 1u - height, horizontal);
-    let row = end + 16u * tx + local.x;
+    let row = end / 2u + 8u * tx + local.x;
     let col = end + 16u * ty + local.y;
-    let first = offset + row + col * p.n;
-    let second = first + 8u * p.n;
+    let first = offset + row + col * ld;
+    let second = first + 8u * ld;
 
-    // One invocation owns four rows of two columns in a 16x16 tile.
-    var d00 = a[first];
-    var d01 = a[first + 4u];
-    var d02 = a[first + 8u];
-    var d03 = a[first + 12u];
-    var d10 = a[second];
-    var d11 = a[second + 4u];
-    var d12 = a[second + 8u];
-    var d13 = a[second + 12u];
+    // Four rows by two columns. Load adjacent upper factors together
+    // and accumulate k then k+1, preserving the single-complex order.
+    var d00 = pairs[first];
+    var d01 = pairs[first + 4u];
+    var d10 = pairs[second];
+    var d11 = pairs[second + 4u];
     for (var panel = p.first - p.first % 64u; panel <= p.first; panel += 16u) {
-        var v00 = vec2f(0.);
-        var v01 = vec2f(0.);
-        var v02 = vec2f(0.);
-        var v03 = vec2f(0.);
-        var v10 = vec2f(0.);
-        var v11 = vec2f(0.);
-        var v12 = vec2f(0.);
-        var v13 = vec2f(0.);
-        for (var k = 0u; k < 16u; k++) {
-            let left = offset + row + (panel + k) * p.n;
-            let right = offset + panel + k + col * p.n;
-            let l0 = a[left];
-            let l1 = a[left + 4u];
-            let l2 = a[left + 8u];
-            let l3 = a[left + 12u];
-            let u0 = a[right];
-            let u1 = a[right + 8u * p.n];
-            v00 = subtract_product(v00, l0, u0);
-            v01 = subtract_product(v01, l1, u0);
-            v02 = subtract_product(v02, l2, u0);
-            v03 = subtract_product(v03, l3, u0);
-            v10 = subtract_product(v10, l0, u1);
-            v11 = subtract_product(v11, l1, u1);
-            v12 = subtract_product(v12, l2, u1);
-            v13 = subtract_product(v13, l3, u1);
+        var v00 = vec4f(0.);
+        var v01 = vec4f(0.);
+        var v10 = vec4f(0.);
+        var v11 = vec4f(0.);
+        for (var k = 0u; k < 16u; k += 2u) {
+            let left = offset + row + (panel + k) * ld;
+            let right = offset + (panel + k) / 2u + col * ld;
+            let u0 = pairs[right];
+            let u1 = pairs[right + 8u * ld];
+            let l0 = pairs[left];
+            let l1 = pairs[left + 4u];
+            v00 = subtract_pair(v00, l0, u0.xy);
+            v01 = subtract_pair(v01, l1, u0.xy);
+            v10 = subtract_pair(v10, l0, u1.xy);
+            v11 = subtract_pair(v11, l1, u1.xy);
+            let l2 = pairs[left + ld];
+            let l3 = pairs[left + ld + 4u];
+            v00 = subtract_pair(v00, l2, u0.zw);
+            v01 = subtract_pair(v01, l3, u0.zw);
+            v10 = subtract_pair(v10, l2, u1.zw);
+            v11 = subtract_pair(v11, l3, u1.zw);
         }
         d00 += v00;
         d01 += v01;
-        d02 += v02;
-        d03 += v03;
         d10 += v10;
         d11 += v11;
-        d12 += v12;
-        d13 += v13;
     }
-    a[first] = d00;
-    a[first + 4u] = d01;
-    a[first + 8u] = d02;
-    a[first + 12u] = d03;
-    a[second] = d10;
-    a[second + 4u] = d11;
-    a[second + 8u] = d12;
-    a[second + 12u] = d13;
+    pairs[first] = d00;
+    pairs[first + 4u] = d01;
+    pairs[second] = d10;
+    pairs[second + 4u] = d11;
 }
 
-var<workgroup> rhs: array<vec2f, 2048>;
-
-// The diagonal blocks are now identity. Solve one column per workgroup.
+// Each workgroup owns one output column. Keep it in the output buffer
+// so the matrix order is independent of the workgroup memory limit.
+// The barrier publishes the next solved panel to every lane in the group.
 @compute @workgroup_size(128)
 fn backward(@builtin(workgroup_id) group: vec3u,
             @builtin(local_invocation_index) lane: u32) {
     let offset = p.stride * group.y;
-    let base = offset + (p.n + group.x)*p.n;
-    for (var i = lane; i < p.n; i += 128u) { rhs[i] = a[base+i]; }
+    let base = offset + (p.n + group.x) * p.n;
+    let out = (group.y * p.rhs + group.x) * p.n;
+    for (var i = lane; i < p.n; i += 128u) { result[out + i] = a[base + i]; }
     for (var end = p.n; end > 16u; end -= 16u) {
-        workgroupBarrier();
+        storageBarrier();
         let start = end - 16u;
         for (var i = lane; i < start; i += 128u) {
-            var x = rhs[i];
+            var x = result[out + i];
             // Consume the entire solved panel in the original column order.
             let index = offset + i + start * p.n;
-            x = subtract_product(x, a[index], rhs[start]);
-            x = subtract_product(x, a[index + p.n], rhs[start + 1u]);
-            x = subtract_product(x, a[index + 2u * p.n], rhs[start + 2u]);
-            x = subtract_product(x, a[index + 3u * p.n], rhs[start + 3u]);
-            x = subtract_product(x, a[index + 4u * p.n], rhs[start + 4u]);
-            x = subtract_product(x, a[index + 5u * p.n], rhs[start + 5u]);
-            x = subtract_product(x, a[index + 6u * p.n], rhs[start + 6u]);
-            x = subtract_product(x, a[index + 7u * p.n], rhs[start + 7u]);
-            x = subtract_product(x, a[index + 8u * p.n], rhs[start + 8u]);
-            x = subtract_product(x, a[index + 9u * p.n], rhs[start + 9u]);
-            x = subtract_product(x, a[index + 10u * p.n], rhs[start + 10u]);
-            x = subtract_product(x, a[index + 11u * p.n], rhs[start + 11u]);
-            x = subtract_product(x, a[index + 12u * p.n], rhs[start + 12u]);
-            x = subtract_product(x, a[index + 13u * p.n], rhs[start + 13u]);
-            x = subtract_product(x, a[index + 14u * p.n], rhs[start + 14u]);
-            x = subtract_product(x, a[index + 15u * p.n], rhs[start + 15u]);
-            rhs[i] = x;
+            let panel = out + start;
+            x = subtract_product(x, a[index], result[panel]);
+            x = subtract_product(x, a[index + p.n], result[panel + 1u]);
+            x = subtract_product(x, a[index + 2u * p.n], result[panel + 2u]);
+            x = subtract_product(x, a[index + 3u * p.n], result[panel + 3u]);
+            x = subtract_product(x, a[index + 4u * p.n], result[panel + 4u]);
+            x = subtract_product(x, a[index + 5u * p.n], result[panel + 5u]);
+            x = subtract_product(x, a[index + 6u * p.n], result[panel + 6u]);
+            x = subtract_product(x, a[index + 7u * p.n], result[panel + 7u]);
+            x = subtract_product(x, a[index + 8u * p.n], result[panel + 8u]);
+            x = subtract_product(x, a[index + 9u * p.n], result[panel + 9u]);
+            x = subtract_product(x, a[index + 10u * p.n], result[panel + 10u]);
+            x = subtract_product(x, a[index + 11u * p.n], result[panel + 11u]);
+            x = subtract_product(x, a[index + 12u * p.n], result[panel + 12u]);
+            x = subtract_product(x, a[index + 13u * p.n], result[panel + 13u]);
+            x = subtract_product(x, a[index + 14u * p.n], result[panel + 14u]);
+            x = subtract_product(x, a[index + 15u * p.n], result[panel + 15u]);
+            result[out + i] = x;
         }
     }
-    let out = (group.y * p.rhs + group.x) * p.n;
-    for (var i = lane; i < p.n; i += 128u) { result[out+i] = rhs[i]; }
 }

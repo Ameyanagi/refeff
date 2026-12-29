@@ -231,3 +231,8 @@ jobs:
           fi
           cargo check -p refeff --locked "${flags[@]}"
           cargo test -p refeff-engine --test feature_selection --locked "${flags[@]}"
+      - name: Parse and validate all FMS shaders without a GPU
+        if: matrix.features == 'all'
+        run: |
+          cargo test -p refeff-core --lib --locked --features gpu \
+            fms::gpu::tests::kernels_validate_without_a_hardware_adapter -- --exact

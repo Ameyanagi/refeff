@@ -193,16 +193,14 @@ impl SymmetryPlan {
         data
     }
 
-    pub(super) fn solve_packed(
+    pub(super) fn project_packed(
         &self,
         rows: &SeedRows,
         g0: &super::pairs::RotatedBlocks<'_>,
         t: ArrayView2<'_, C>,
         scratch: &mut Vec<C>,
-        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))] index: usize,
-    ) -> Option<Array3<C>> {
+    ) -> Option<Array2<C>> {
         let n = self.physical;
-        let r = self.layout.columns.len();
         scratch.resize(rows.workspace(n), C::default());
         let height = rows.atoms.len() * rows.width;
         let (selected, columns) = scratch.split_at_mut(n * height);
@@ -215,8 +213,18 @@ impl SymmetryPlan {
         }
         let submatrix = ArrayView2::from_shape((height, n).f(), selected).ok()?;
         let auxiliary = self.auxiliary_columns(height, Some(rows), |i, j| g0.entry(i, j, n));
-        let solution = self.project(submatrix, t, Some((rows, columns)), &auxiliary)?;
-        drop(auxiliary);
+        self.project(submatrix, t, Some((rows, columns)), &auxiliary)
+    }
+
+    pub(super) fn solve_packed(
+        &self,
+        rows: &SeedRows,
+        g0: &super::pairs::RotatedBlocks<'_>,
+        t: ArrayView2<'_, C>,
+        scratch: &mut Vec<C>,
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))] index: usize,
+    ) -> Option<Array3<C>> {
+        let solution = self.project_packed(rows, g0, t, scratch)?;
         // Every original row participates in the check, including the
         // rotations that differ from their symmetry images after rounding.
         // If the device fails, or the product is inconclusive, check the
@@ -226,12 +234,28 @@ impl SymmetryPlan {
             // Leave two out of three d-shell checks on the CPU to avoid
             // saturating the device. The batch size is a multiple of three,
             // so scheduling and thread count never choose the arithmetic.
-            && (r == 16 || index.is_multiple_of(3))
+            && (rows.width == 16 || index.is_multiple_of(3))
         {
-            let weighted = Array2::from_shape_fn((n, r).f(), |(i, j)| t[(0, i)] * solution[(i, j)]);
+            let weighted =
+                Array2::from_shape_fn(solution.dim().f(), |(i, j)| t[(0, i)] * solution[(i, j)]);
             if let Some(checked) = gpu.verify(g0, weighted.view(), &self.layout, solution.view()) {
                 return Some(checked);
             }
+        }
+        self.check_packed(rows, g0, t, solution, scratch)
+    }
+
+    pub(super) fn check_packed(
+        &self,
+        rows: &SeedRows,
+        g0: &super::pairs::RotatedBlocks<'_>,
+        t: ArrayView2<'_, C>,
+        solution: Array2<C>,
+        scratch: &mut Vec<C>,
+    ) -> Option<Array3<C>> {
+        let (n, r) = solution.dim();
+        if scratch.len() < rows.panel * n {
+            scratch.resize(rows.panel * n, C::default());
         }
         let product = |weighted: ArrayView2<'_, C>| {
             let multiply = refeff_linalg::complex32_matmul_rhs(weighted);
@@ -248,19 +272,14 @@ impl SymmetryPlan {
             Some(product)
         };
         self.layout
-            .check_reduced(t, solution, product, |i, j| g0.entry(i, j, n))
+            .check_refined_with(t, solution, product, |i, j| g0.entry(i, j, n))
     }
 
     pub(super) fn solve(&self, g0: ArrayView2<'_, C>, t: ArrayView2<'_, C>) -> Option<Array3<C>> {
         let auxiliary = self.auxiliary_columns(self.physical, None, |i, j| g0[(i, j)]);
         let solution = self.project(g0, t, None, &auxiliary)?;
         drop(auxiliary);
-        self.layout.check_reduced(
-            t,
-            solution,
-            |rhs| Some(complex32_matmul(g0, rhs)),
-            |i, j| g0[(i, j)],
-        )
+        self.layout.check_refined(g0, t, solution)
     }
 
     // Gather the four half turns and, if present, the four images under

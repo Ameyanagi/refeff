@@ -1,6 +1,6 @@
 [package]
 name = "refeff-engine"
-version = "0.5.0"
+version = "0.5.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Clap-free computational engine for the pure-Rust FEFF10 port"
@@ -34,9 +34,9 @@ anyhow.workspace = true
 ndarray.workspace = true
 num-complex.workspace = true
 rayon.workspace = true
-refeff-core = { path = "../refeff-core", version = "0.5.0" }
-refeff-io = { path = "../refeff-io", version = "0.5.0" }
-refeff-linalg = { path = "../refeff-linalg", version = "0.5.0" }
+refeff-core = { path = "../refeff-core", version = "0.5.1" }
+refeff-io = { path = "../refeff-io", version = "0.5.1" }
+refeff-linalg = { path = "../refeff-linalg", version = "0.5.1" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
